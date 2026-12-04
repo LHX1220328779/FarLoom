@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=远岚
+GenericName=远程桌面
+Comment=连接已保存的 Sunshine 桌面
+Exec=farloom gui
+Icon=farloom
+Terminal=false
+StartupNotify=true
+StartupWMClass=farloom
+Categories=Network;RemoteAccess;
+Keywords=Sunshine;Moonlight;Desktop;串流;远程桌面;

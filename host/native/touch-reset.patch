@@ -1,0 +1,53 @@
+diff --git a/src/input.cpp b/src/input.cpp
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -396,12 +396,41 @@
+   }
+ 
+   /**
++   * @brief Cancel absolute pointers owned by one retained stream.
++   */
++  void reset_client_pointers(const std::shared_ptr<input_t> &input) {
++    if (!input->client_context) {
++      return;
++    }
++    platf::touch_input_t touch {};
++    touch.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
++    platf::touch_update(input->client_context.get(), input->touch_port, touch);
++
++    auto &context = platf::virtualhid::get_client_context(input->client_context.get());
++    if (context.pen && context.pen->submit_count() > 0) {
++      const auto last = context.pen->last_submitted_tool();
++      platf::pen_input_t pen {};
++      pen.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
++      pen.toolType = LI_TOOL_TYPE_UNKNOWN;
++      pen.tilt = LI_TILT_UNKNOWN;
++      pen.rotation = LI_ROT_UNKNOWN;
++      // Cancelling an owned pen must not reposition it at the desktop origin.
++      pen.x = last.x;
++      pen.y = last.y;
++      pen.pressureOrDistance = 1.0F;
++      platf::pen_update(input->client_context.get(), input->touch_port, pen);
++    }
++  }
++
++  /**
+    * @brief Rebind retained input state to a resumed stream mailbox.
+    *
+    * @param input Retained input state.
+    * @param mail Mailbox for the resumed stream connection.
+    */
+   void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
++    // The previous transport may have disappeared before its UP/CANCEL arrived.
++    reset_client_pointers(input);
+     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+ 
+@@ -2200,6 +2229,7 @@
+    * @param input Retained stream input state to reset.
+    */
+   void reset_input_state(const std::shared_ptr<input_t> &input) {
++    reset_client_pointers(input);
+     reset_mouse_buttons();
+     reset_keyboard_keys();
+     reset_gamepads(input);

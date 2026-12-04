@@ -1,0 +1,4 @@
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/fl_surface"/>
+    <corners android:radius="@dimen/fl_ui_card_corner"/>
+</shape>

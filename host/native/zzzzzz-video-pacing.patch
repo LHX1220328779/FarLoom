@@ -1,0 +1,82 @@
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1656,24 +1656,19 @@
+       }
+ 
+       try {
+-        // Use around 80% of 1Gbps          1Gbps            percent    ms     packet      byte
+-        size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
++        // Bound frame bursts to the session bitrate on wireless and cellular paths.
++        // Pace using the negotiated bitrate plus FEC and packet overhead.
++        const double wire_bps = std::max(1000000.0, session->config.monitor.bitrate * 1000.0 *
++            (100.0 + config::stream.fec_percentage) / 100.0 * 1.12);
++        const double ratecontrol_packets_in_1ms = wire_bps / 1000.0 / blocksize / 8.0;
+ 
+         // Send less than 64K in a single batch.
+         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
+         // appear in "Other I/O" and begin waiting for interrupts.
+         // This gives inconsistent performance so we'd rather avoid it.
+         size_t send_batch_size = 64 * 1024 / blocksize;
+-        // Also don't exceed 64 packets, which can happen when Moonlight requests
+-        // unusually small packet size.
+-        // Generic Segmentation Offload on Linux can't do more than 64.
+-        send_batch_size = std::min<size_t>(64, send_batch_size);
+-
+-        // Don't ignore the last ratecontrol group of the previous frame
+-        auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, std::chrono::steady_clock::now());
+-
+-        size_t ratecontrol_frame_packets_sent = 0;
+-        size_t ratecontrol_group_packets_sent = 0;
++        // Keep each send burst small even when the transport supports larger batches.
++        send_batch_size = std::min<size_t>(8, send_batch_size);
+ 
+         auto blockIndex = 0;
+         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
+@@ -1767,23 +1762,16 @@
+             }
+ 
+             if (x - next_shard_to_send + 1 >= send_batch_size || x + 1 == shards.size()) {
+-              // Do pacing within the frame.
+-              // Also trigger pacing before the first send_batch() of the frame
+-              // to account for the last send_batch() of the previous frame.
+-              if (ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms || ratecontrol_frame_packets_sent == 0) {
+-                auto due = ratecontrol_frame_start +
+-                           std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
+-                             ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
+-
+-                auto now = std::chrono::steady_clock::now();
+-                if (now < due) {
+-                  timer->sleep_for(due - now);
+-                }
+-
+-                ratecontrol_group_packets_sent = 0;
++              // Pace every batch, including the first batch of a new frame.
++              // A late wakeup must not turn accumulated budget into another burst.
++              auto now = std::chrono::steady_clock::now();
++              if (now < ratecontrol_next_frame_start) {
++                timer->sleep_for(ratecontrol_next_frame_start - now);
+               }
+ 
+               size_t current_batch_size = x - next_shard_to_send + 1;
++              ratecontrol_next_frame_start = std::chrono::steady_clock::now() +
++                  std::chrono::nanoseconds(static_cast<int64_t>(1000000.0 * current_batch_size / ratecontrol_packets_in_1ms));
+               batch_info.block_offset = next_shard_to_send;
+               batch_info.block_count = current_batch_size;
+ 
+@@ -1809,16 +1797,9 @@
+               }
+               frame_send_batch_latency_logger.second_point_now_and_log();
+ 
+-              ratecontrol_group_packets_sent += current_batch_size;
+-              ratecontrol_frame_packets_sent += current_batch_size;
+               next_shard_to_send = x + 1;
+             }
+           }
+-
+-          // remember this in case the next frame comes immediately
+-          ratecontrol_next_frame_start = ratecontrol_frame_start +
+-                                         std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
+-                                           ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
+ 
+           frame_network_latency_logger.second_point_now_and_log();
+ 

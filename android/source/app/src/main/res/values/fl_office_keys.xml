@@ -1,0 +1,29 @@
+<resources>
+    <string name="flk_common">Ctrl+</string>
+    <string name="flk_navigation">↔</string>
+    <string name="flk_function">F1–12</string>
+    <string name="flk_group_selected">，当前按键组</string>
+    <string name="flk_group_open">，切换按键组</string>
+    <string name="flk_copy">Ctrl+C</string>
+    <string name="flk_paste">Ctrl+V</string>
+    <string name="flk_cut">Ctrl+X</string>
+    <string name="flk_select_all">Ctrl+A</string>
+    <string name="flk_undo">Ctrl+Z</string>
+    <string name="flk_redo">Ctrl+Y</string>
+    <string name="flk_redo_shift">Ctrl+Shift+Z</string>
+    <string name="flk_save">Ctrl+S</string>
+    <string name="flk_find">Ctrl+F</string>
+    <string name="flk_switch_window">Alt+Tab</string>
+    <string name="flk_close_window">Alt+F4</string>
+    <string name="flk_print_screen">PrtSc</string>
+    <string name="flk_input_text">手机键盘</string>
+    <string name="flk_input_shortcuts">桌面快捷键</string>
+    <string name="flk_finish_input_composition">请先提交或取消正在输入的候选，再切换输入方式</string>
+    <item type="id" name="flInputTextMode" />
+    <item type="id" name="flInputShortcutMode" />
+    <item type="id" name="flInputKeyPalette" />
+    <item type="id" name="flKeysCommon" />
+    <item type="id" name="flKeysNavigation" />
+    <item type="id" name="flKeysFunction" />
+    <item type="id" name="flKeysHide" />
+</resources>

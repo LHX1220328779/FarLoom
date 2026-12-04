@@ -1,0 +1,476 @@
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+index 46a2d68..234e4f2 100644
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -238,12 +238,17 @@ endif()
+ if(X11_FOUND)
+     add_compile_definitions(SUNSHINE_BUILD_X11)
+     include_directories(SYSTEM ${X11_INCLUDE_DIR})
+-    list(APPEND PLATFORM_LIBRARIES ${X11_LIBRARIES})
++    if(NOT X11_xcb_FOUND)
++        message(FATAL_ERROR "X11 touch mapping requires the XCB development library")
++    endif()
++    list(APPEND PLATFORM_LIBRARIES ${X11_LIBRARIES} ${X11_xcb_LIB})
+     list(APPEND PLATFORM_TARGET_FILES
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/x11grab.h"
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/x11grab.cpp"
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/fcitx_text.h"
+-            "${CMAKE_SOURCE_DIR}/src/platform/linux/fcitx_text.cpp")
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/fcitx_text.cpp"
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/touch_coordinate.h"
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/touch_coordinate.cpp")
+ endif()
+ 
+ # GIO
+diff --git a/src/platform/linux/touch_coordinate.cpp b/src/platform/linux/touch_coordinate.cpp
+new file mode 100644
+index 0000000..f85a86f
+--- /dev/null
++++ b/src/platform/linux/touch_coordinate.cpp
+@@ -0,0 +1,246 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "touch_coordinate.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <sys/uio.h>
++#include <xcb/xcb.h>
++#include <xcb/xcbext.h>
++#include <X11/extensions/XI2proto.h>
++
++namespace farloom::touch_input {
++  std::optional<Matrix> matrix(Viewport viewport, int root_width, int root_height) {
++    if (root_width <= 0 || root_height <= 0 ||
++        viewport.width <= 0 || viewport.height <= 0 || viewport.x < 0 || viewport.y < 0 ||
++        static_cast<std::int64_t>(viewport.x) + viewport.width > root_width ||
++        static_cast<std::int64_t>(viewport.y) + viewport.height > root_height) {
++      return std::nullopt;
++    }
++    return Matrix {static_cast<float>(viewport.width) / root_width, 0,
++                   static_cast<float>(viewport.x) / root_width,
++                   0, static_cast<float>(viewport.height) / root_height,
++                   static_cast<float>(viewport.y) / root_height, 0, 0, 1};
++  }
++
++  std::optional<int> owned_device(const std::vector<std::string> &owned_nodes,
++                                  const std::vector<DeviceNode> &devices) {
++    if (owned_nodes.size() != 1) {
++      return std::nullopt;
++    }
++    const auto &path = owned_nodes.front();
++    constexpr auto prefix = "/dev/input/event";
++    constexpr auto prefix_size = sizeof("/dev/input/event") - 1;
++    if (path.compare(0, prefix_size, prefix) != 0 || path.size() == prefix_size ||
++        !std::all_of(path.begin() + prefix_size, path.end(), [](char c) { return c >= '0' && c <= '9'; })) {
++      return std::nullopt;
++    }
++    std::optional<int> found;
++    for (const auto &device : devices) {
++      if (device.path == path) {
++        if (found || device.id <= 1 || device.id > 65535) {
++          return std::nullopt;
++        }
++        found = device.id;
++      }
++    }
++    return found;
++  }
++
++  namespace {
++    struct Free {
++      void operator()(void *pointer) const { std::free(pointer); }
++    };
++    template<class T>
++    using Reply = std::unique_ptr<T, Free>;
++
++    // XI2 wire structures come from the installed X.Org protocol headers.
++    // Using checked XCB requests avoids Xlib's fatal default BadDevice handler
++    // if an input device disappears between enumeration and property access.
++    unsigned int request(xcb_connection_t *connection, void *header, std::size_t size,
++                         std::uint8_t opcode, bool no_reply,
++                         void *data = nullptr, std::size_t data_size = 0) {
++      static xcb_extension_t extension {"XInputExtension", 0};
++      iovec parts[4] {};
++      parts[2] = {header, size};
++      parts[3] = {data, data_size};
++      const xcb_protocol_request_t protocol {
++        data_size ? 2U : 1U, &extension, opcode, static_cast<std::uint8_t>(no_reply)
++      };
++      return xcb_send_request(connection, XCB_REQUEST_CHECKED, parts + 2, &protocol);
++    }
++
++    template<class Result, class Request>
++    Reply<Result> query(xcb_connection_t *connection, Request header, std::uint8_t opcode) {
++      const auto sequence = request(connection, &header, sizeof(header), opcode, false);
++      if (!sequence) {
++        return {};
++      }
++      xcb_generic_error_t *error = nullptr;
++      Reply<Result> result {static_cast<Result *>(xcb_wait_for_reply(connection, sequence, &error))};
++      if (error) {
++        std::free(error);
++        return {};
++      }
++      return result;
++    }
++
++    xcb_atom_t atom(xcb_connection_t *connection, const char *name) {
++      Reply<xcb_intern_atom_reply_t> result {
++        xcb_intern_atom_reply(connection,
++          xcb_intern_atom(connection, true, std::strlen(name), name), nullptr)
++      };
++      return result ? result->atom : static_cast<xcb_atom_t>(XCB_ATOM_NONE);
++    }
++
++    Reply<xXIGetPropertyReply> property(xcb_connection_t *connection, int id, xcb_atom_t name) {
++      xXIGetPropertyReq header {};
++      header.deviceid = id;
++      header.property = name;
++      header.len = 256;  // At most 1024 bytes, with truncation rejected below.
++      return query<xXIGetPropertyReply>(connection, header, X_XIGetProperty);
++    }
++
++    bool complete(const xXIGetPropertyReply &value, xcb_atom_t type, int format,
++                  std::uint32_t count) {
++      return value.type == type && value.format == format &&
++             value.bytes_after == 0 && value.num_items == count &&
++             static_cast<std::uint64_t>(count) * (format / 8) <=
++               static_cast<std::uint64_t>(value.length) * 4;
++    }
++
++    std::optional<std::vector<int>> pointer_devices(xcb_connection_t *connection) {
++      xXIQueryDeviceReq header {};
++      header.deviceid = XIAllDevices;
++      auto result = query<xXIQueryDeviceReply>(connection, header, X_XIQueryDevice);
++      if (!result) {
++        return std::nullopt;
++      }
++      auto cursor = reinterpret_cast<const unsigned char *>(result.get() + 1);
++      const auto end = cursor + static_cast<std::size_t>(result->length) * 4;
++      std::vector<int> ids;
++      for (unsigned int index = 0; index < result->num_devices; ++index) {
++        if (static_cast<std::size_t>(end - cursor) < sizeof(xXIDeviceInfo)) {
++          return std::nullopt;
++        }
++        xXIDeviceInfo info;
++        std::memcpy(&info, cursor, sizeof(info));
++        cursor += sizeof(info);
++        const auto name_size = (static_cast<std::size_t>(info.name_len) + 3) & ~std::size_t(3);
++        if (static_cast<std::size_t>(end - cursor) < name_size) {
++          return std::nullopt;
++        }
++        cursor += name_size;
++        for (unsigned int category = 0; category < info.num_classes; ++category) {
++          if (static_cast<std::size_t>(end - cursor) < sizeof(xXIAnyInfo)) {
++            return std::nullopt;
++          }
++          xXIAnyInfo item;
++          std::memcpy(&item, cursor, sizeof(item));
++          const auto size = static_cast<std::size_t>(item.length) * 4;
++          if (size < sizeof(item) || size > static_cast<std::size_t>(end - cursor)) {
++            return std::nullopt;
++          }
++          cursor += size;
++        }
++        if (info.enabled && (info.use == XISlavePointer || info.use == XIFloatingSlave)) {
++          ids.push_back(info.deviceid);
++        }
++      }
++      return ids;
++    }
++  }
++
++  bool map_owned_device(const std::vector<std::string> &owned_nodes, Viewport viewport) {
++    // Validate ownership shape before opening the display.
++    if (owned_nodes.size() != 1 ||
++        !owned_device(owned_nodes, {{2, owned_nodes.front()}})) {
++      return false;
++    }
++    int screen_number = 0;
++    std::unique_ptr<xcb_connection_t, decltype(&xcb_disconnect)> connection {
++      xcb_connect(nullptr, &screen_number), &xcb_disconnect
++    };
++    auto *c = connection.get();
++    if (!c || xcb_connection_has_error(c)) {
++      return false;
++    }
++    auto screen = xcb_setup_roots_iterator(xcb_get_setup(c));
++    for (int index = 0; index < screen_number && screen.rem; ++index) {
++      xcb_screen_next(&screen);
++    }
++    if (!screen.rem) {
++      return false;
++    }
++    Reply<xcb_get_geometry_reply_t> geometry {
++      xcb_get_geometry_reply(c, xcb_get_geometry(c, screen.data->root), nullptr)
++    };
++    const auto transform = geometry ? matrix(viewport, geometry->width, geometry->height) : std::nullopt;
++    if (!transform) {
++      return false;
++    }
++    xXIQueryVersionReq version {};
++    version.major_version = 2;
++    version.minor_version = 0;
++    auto supported = query<xXIQueryVersionReply>(c, version, X_XIQueryVersion);
++    if (!supported || supported->major_version < 2) {
++      return false;
++    }
++    const auto node_atom = atom(c, "Device Node");
++    const auto matrix_atom = atom(c, "Coordinate Transformation Matrix");
++    const auto float_atom = atom(c, "FLOAT");
++    if (!node_atom || !matrix_atom || !float_atom) {
++      return false;
++    }
++    const auto pointers = pointer_devices(c);
++    if (!pointers) {
++      return false;
++    }
++    std::vector<DeviceNode> devices;
++    for (const auto id : *pointers) {
++      auto node = property(c, id, node_atom);
++      if (node && node->num_items > 0 && complete(*node, XCB_ATOM_STRING, 8, node->num_items)) {
++        devices.push_back({id, {reinterpret_cast<const char *>(node.get() + 1), node->num_items}});
++      }
++    }
++    const auto id = owned_device(owned_nodes, devices);
++    if (!id) {
++      return false;
++    }
++    auto previous = property(c, *id, matrix_atom);
++    if (!previous || !complete(*previous, float_atom, 32, transform->size())) {
++      return false;
++    }
++    if (std::memcmp(previous.get() + 1, transform->data(), sizeof(Matrix)) == 0) {
++      return true;
++    }
++    // Re-check the node immediately before the write; a reused numeric XInput
++    // ID must never be treated as proof that this is still the owned device.
++    auto node = property(c, *id, node_atom);
++    if (!node || !complete(*node, XCB_ATOM_STRING, 8, owned_nodes.front().size()) ||
++        std::memcmp(node.get() + 1, owned_nodes.front().data(), owned_nodes.front().size()) != 0) {
++      return false;
++    }
++    xXIChangePropertyReq change {};
++    change.deviceid = *id;
++    change.mode = XCB_PROP_MODE_REPLACE;
++    change.format = 32;
++    change.property = matrix_atom;
++    change.type = float_atom;
++    change.num_items = transform->size();
++    auto copy = *transform;
++    const auto sequence = request(c, &change, sizeof(change), X_XIChangeProperty, true,
++                                  copy.data(), sizeof(copy));
++    if (!sequence) {
++      return false;
++    }
++    Reply<xcb_generic_error_t> error {xcb_request_check(c, {sequence})};
++    if (error || xcb_connection_has_error(c)) {
++      return false;
++    }
++    auto actual = property(c, *id, matrix_atom);
++    return actual && complete(*actual, float_atom, 32, transform->size()) &&
++           std::memcmp(actual.get() + 1, transform->data(), sizeof(Matrix)) == 0;
++  }
++}
+diff --git a/src/platform/linux/touch_coordinate.h b/src/platform/linux/touch_coordinate.h
+new file mode 100644
+index 0000000..955cebc
+--- /dev/null
++++ b/src/platform/linux/touch_coordinate.h
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace farloom::touch_input {
++  struct Viewport {
++    int x, y, width, height;
++    bool operator==(const Viewport &other) const {
++      return x == other.x && y == other.y && width == other.width && height == other.height;
++    }
++  };
++
++  using Matrix = std::array<float, 9>;
++  std::optional<Matrix> matrix(Viewport viewport, int root_width, int root_height);
++
++  struct DeviceNode {
++    int id;
++    std::string path;
++  };
++  std::optional<int> owned_device(const std::vector<std::string> &owned_nodes,
++                                  const std::vector<DeviceNode> &devices);
++
++  // The nodes must come from the client's owned libevdev device handle.
++  // Opens a private XCB connection; protocol errors are returned, never passed
++  // to a process-wide Xlib error handler. No device names or shell commands.
++  bool map_owned_device(const std::vector<std::string> &owned_nodes, Viewport viewport);
++
++  class MappingCache {
++  public:
++    using Clock = std::chrono::steady_clock;
++
++    // Revalidate at the first contact of a gesture, after a viewport change,
++    // and after an unresolved device retry. Moves use the established map.
++    template<class Cancel, class Apply>
++    bool ensure(Viewport viewport, bool first_contact, Clock::time_point now,
++                Cancel cancel, Apply apply) {
++      const bool changed = !viewport_ || !(*viewport_ == viewport);
++      if (!changed && ready_ && !first_contact) {
++        return true;
++      }
++      if (!changed && !ready_ && now < retry_at_) {
++        return false;
++      }
++      cancel();
++      viewport_ = viewport;
++      ready_ = false;
++      retry_at_ = now + std::chrono::milliseconds(250);
++      ready_ = apply();
++      return ready_;
++    }
++
++    bool should_log(Clock::time_point now) {
++      if (logged_ && now < log_at_) {
++        return false;
++      }
++      logged_ = true;
++      log_at_ = now + std::chrono::seconds(5);
++      return true;
++    }
++
++  private:
++    std::optional<Viewport> viewport_;
++    bool ready_ = false;
++    bool logged_ = false;
++    Clock::time_point retry_at_ {};
++    Clock::time_point log_at_ {};
++  };
++}
+diff --git a/src/platform/virtualhid_input.cpp b/src/platform/virtualhid_input.cpp
+index 0e2dd79..dd84539 100644
+--- a/src/platform/virtualhid_input.cpp
++++ b/src/platform/virtualhid_input.cpp
+@@ -901,6 +901,35 @@ namespace platf::virtualhid {
+       case LI_TOUCH_EVENT_DOWN:
+       case LI_TOUCH_EVENT_MOVE:
+         {
++#if defined(__linux__) && defined(SUNSHINE_BUILD_X11)
++          const farloom::touch_input::Viewport viewport {
++            touch_port.offset_x, touch_port.offset_y, touch_port.width, touch_port.height
++          };
++          const auto now = farloom::touch_input::MappingCache::Clock::now();
++          const bool first_contact = context.active_touches.empty() && touch.eventType != LI_TOUCH_EVENT_MOVE;
++          if (!context.touch_mapping.ensure(viewport, first_contact, now,
++                [&context] { cancel_all_touches(context); },
++                [&context, viewport] {
++                  std::vector<std::string> nodes;
++                  for (const auto &node : context.touch->device_nodes()) {
++                    if (node.kind == lvh::DeviceNodeKind::input_event) {
++                      nodes.push_back(node.path);
++                    }
++                  }
++                  return farloom::touch_input::map_owned_device(nodes, viewport);
++                })) {
++            if (context.touch_mapping.should_log(now)) {
++              BOOST_LOG(warning) << "Touch input paused: owned XInput device or display mapping is not ready"sv;
++            }
++            return;
++          }
++          // A cancelled or unresolved DOWN must not resume as an unrelated
++          // contact in the newly selected display during the same gesture.
++          if (touch.eventType == LI_TOUCH_EVENT_MOVE &&
++              !context.active_touches.contains(static_cast<std::int32_t>(touch.pointerId))) {
++            return;
++          }
++#endif
+           lvh::TouchContact contact;
+           contact.id = static_cast<std::int32_t>(touch.pointerId);
+           contact.x = std::clamp(touch.x, 0.0F, 1.0F);
+@@ -911,8 +940,11 @@ namespace platf::virtualhid {
+           contact.viewport = pointer_viewport(touch_port);
+           contact.contact_major_axis = touch.contactAreaMajor;
+           contact.contact_minor_axis = touch.contactAreaMinor;
+-          log_failure("submit libvirtualhid touch contact"sv, context.touch->place_contact(contact));
+-          context.active_touches.insert(contact.id);
++          const auto status = context.touch->place_contact(contact);
++          log_failure("submit libvirtualhid touch contact"sv, status);
++          if (status.ok()) {
++            context.active_touches.insert(contact.id);
++          }
+           return;
+         }
+       default:
+diff --git a/src/platform/virtualhid_input.h b/src/platform/virtualhid_input.h
+index d6302b2..18c70c6 100644
+--- a/src/platform/virtualhid_input.h
++++ b/src/platform/virtualhid_input.h
+@@ -17,6 +17,9 @@
+ 
+ // local includes
+ #include "src/platform/common.h"
++#if defined(__linux__) && defined(SUNSHINE_BUILD_X11)
++#include "linux/touch_coordinate.h"
++#endif
+ 
+ namespace platf::virtualhid {
+ 
+@@ -67,6 +70,9 @@ namespace platf::virtualhid {
+     std::unique_ptr<lvh::Touchscreen> touch;  ///< Per-client touchscreen.
+     std::unique_ptr<lvh::PenTablet> pen;  ///< Per-client pen tablet.
+     std::set<std::int32_t> active_touches;  ///< Active touchscreen contacts.
++#if defined(__linux__) && defined(SUNSHINE_BUILD_X11)
++    farloom::touch_input::MappingCache touch_mapping;  ///< Owned XInput touchscreen mapping.
++#endif
+     std::set<lvh::PenButton> pressed_pen_buttons;  ///< Active pen tablet buttons.
+   };
+ 
+diff --git a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+index b2e0a2c..20ed3d9 100644
+--- a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
++++ b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+@@ -1350,6 +1350,7 @@ namespace lvh::detail {
+       );
+ 
+       std::vector<DeviceNode> uinput_device_nodes(const std::string &device_name) const;
++      std::vector<DeviceNode> owned_uinput_device_nodes() const;
+ 
+       OperationStatus emit_event(std::uint16_t type, std::uint16_t code, std::int32_t value) {
+         std::lock_guard lock {write_mutex_};
+@@ -1892,6 +1893,17 @@ namespace lvh::detail {
+       return discover_input_nodes_by_name(device_name);
+     }
+ 
++    std::vector<DeviceNode> UinputDevice::owned_uinput_device_nodes() const {
++      if (uinput_device_ != nullptr) {
++        if (const auto *devnode = libevdev_uinput_get_devnode(uinput_device_); devnode != nullptr) {
++          return {{.kind = DeviceNodeKind::input_event, .path = devnode}};
++        }
++      }
++      // Touchscreen profile names are shared by clients; unresolved ownership
++      // must never fall back to another client's identically named device.
++      return {};
++    }
++
+     /**
+      * @brief Backend keyboard backed by one Linux uinput file descriptor.
+      */
+@@ -2242,7 +2254,11 @@ namespace lvh::detail {
+       }
+ 
+       std::vector<DeviceNode> touch_device_nodes() const {
++#if defined(__linux__)
++        return owned_uinput_device_nodes();
++#else
+         return uinput_device_nodes(device_name_);
++#endif
+       }
+ 
+     protected:

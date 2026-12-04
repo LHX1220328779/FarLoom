@@ -1,0 +1,18 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@color/fl_canvas" android:orientation="vertical">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:gravity="center_vertical" android:minHeight="52dp"
+        android:paddingStart="8dp" android:paddingEnd="16dp">
+        <ImageButton android:id="@+id/flAdvancedBack" style="@style/FlBarIcon"
+            android:layout_width="48dp" android:layout_height="48dp"
+            android:src="@drawable/fl_ic_back" android:contentDescription="@string/fl_back"/>
+        <TextView android:id="@+id/flAdvancedTitle" style="@style/FlTitle"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:layout_marginStart="8dp" android:textSize="21sp" android:text="@string/flp_advanced"/>
+    </LinearLayout>
+    <View android:layout_width="match_parent" android:layout_height="1dp"
+        android:background="@color/fl_line" android:importantForAccessibility="no"/>
+    <FrameLayout android:id="@+id/stream_settings" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1"/>
+</LinearLayout>

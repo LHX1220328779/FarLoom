@@ -1,0 +1,40 @@
+<view xmlns:android="http://schemas.android.com/apk/res/android" class="com.limelight.ui.FarLoomUi$PageColumn"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical"
+    android:background="@drawable/fl_workspace" android:paddingTop="@dimen/fl_top_space">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp"
+        android:gravity="center_vertical" android:baselineAligned="false">
+        <ImageView android:layout_width="36dp" android:layout_height="36dp"
+            android:src="@drawable/fl_mark" android:importantForAccessibility="no" />
+        <TextView style="@style/FlTopicTitle" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:layout_marginStart="9dp" android:paddingBottom="0dp" android:text="@string/fl_studio_name" />
+        <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical"
+            android:padding="2dp" android:background="@drawable/fl_glass_nav">
+            <ImageButton android:id="@id/flHomeHistoryEntry" style="@style/FlBarIcon" android:layout_width="48dp" android:layout_height="48dp"
+                android:src="@drawable/fl_ic_history" android:contentDescription="@string/fl_home_history_title"
+                android:tooltipText="@string/fl_home_history_title" />
+            <ImageButton android:id="@+id/settingsButton" style="@style/FlBarIcon" android:layout_width="48dp" android:layout_height="48dp"
+                android:src="@drawable/fl_ic_settings" android:contentDescription="@string/fl_settings" android:tooltipText="@string/fl_settings" />
+        </LinearLayout>
+        <ImageButton android:id="@+id/manuallyAddPc" style="@style/FlBarIcon" android:layout_width="48dp" android:layout_height="48dp"
+            android:visibility="gone" android:layout_marginStart="8dp" android:background="@drawable/fl_quick_action" android:src="@drawable/fl_ic_add"
+            android:contentDescription="@string/fl_add_device" android:tooltipText="@string/fl_add_device" />
+    </LinearLayout>
+    <TextView style="@style/FlTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="24dp" android:layout_marginBottom="7dp" android:text="@string/fl_devices" />
+    <TextView android:id="@+id/flQuickStatus" style="@style/FlBody" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:paddingBottom="8dp" android:visibility="gone" android:accessibilityLiveRegion="polite" android:text="@string/fl_looking_up" />
+    <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:layout_marginTop="8dp">
+        <FrameLayout android:id="@+id/pcFragmentContainer" android:layout_width="match_parent" android:layout_height="match_parent" />
+        <ScrollView android:id="@+id/no_pc_found_layout" android:layout_width="match_parent" android:layout_height="match_parent"
+            android:fillViewport="true">
+            <LinearLayout android:orientation="vertical" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:gravity="start|top" android:paddingTop="24dp" android:paddingBottom="24dp">
+                <ImageView style="@style/FlDeviceGlyph" android:layout_width="64dp" android:layout_height="64dp" android:padding="15dp" />
+                <TextView style="@style/FlTopicTitle" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp" android:paddingBottom="0dp" android:textSize="20sp" android:text="@string/fl_empty" />
+                <Button android:id="@+id/flEmptyAdd" style="@style/FlPrimary" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp" android:text="@string/fl_add_device" />
+            </LinearLayout>
+        </ScrollView>
+    </FrameLayout>
+</view>

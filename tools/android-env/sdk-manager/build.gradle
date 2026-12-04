@@ -1,0 +1,22 @@
+import java.security.MessageDigest
+
+plugins { id 'java' }
+
+repositories {
+    google()
+    mavenCentral()
+}
+dependencies { runtimeOnly 'com.android.tools:sdklib:32.4.0' }
+
+// Resolve the official Apache-licensed CLI; only run its install command in a user's terminal.
+tasks.register('classpath') {
+    doLast {
+        def files = configurations.runtimeClasspath.files
+        def sdkLib = files.find { it.name == 'sdklib-32.4.0.jar' }
+        def sha = MessageDigest.getInstance('SHA-256').digest(sdkLib.bytes).encodeHex().toString()
+        if (sha != 'd0bbe0e03155a7bdd9bac03567b6b26797f81a778f55d5eadc3e71e7a0a27434') {
+            throw new GradleException('Unexpected SHA-256 for Google Maven sdklib-32.4.0.jar')
+        }
+        println files.collect { it.absolutePath }.join(File.pathSeparator)
+    }
+}

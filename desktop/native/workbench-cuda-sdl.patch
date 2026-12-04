@@ -1,0 +1,462 @@
+diff --git a/app/streaming/video/ffmpeg-renderers/lab-cuda-sdl.h b/app/streaming/video/ffmpeg-renderers/lab-cuda-sdl.h
+new file mode 100644
+--- /dev/null
++++ b/app/streaming/video/ffmpeg-renderers/lab-cuda-sdl.h
+@@ -0,0 +1,210 @@
++#pragma once
++
++#include <SDL.h>
++#include <SDL_opengl.h>
++#include <ffnvcodec/dynlink_loader.h>
++#include <cstdlib>
++#include <cstring>
++extern "C" {
++#include <libavutil/frame.h>
++#include <libavutil/hwcontext.h>
++#include <libavutil/hwcontext_cuda.h>
++}
++
++class LabCudaSdl {
++public:
++    explicit LabCudaSdl(bool candidate) : requested(candidate) {
++        const char* switchValue = SDL_getenv("FARLOOM_LAB_CUDA_SDL");
++        mode = switchValue && !std::strcmp(switchValue, "1");
++    }
++
++    bool requested, mode{}, disabled{};
++    int width{}, height{};
++    SDL_GLContext gl{};
++    SDL_Window* window{};
++    unsigned long long cudaFrames{}, copied{}, presented{}, fallbackFrames{}, registrations{}, releases{}, failures{}, cpuFrames{}, cpuPresented{};
++    unsigned long long cpuNv12Presented{}, fallbackPresented{};
++
++    static bool eligible(const AVFrame* frame) {
++        if (!frame || frame->format != AV_PIX_FMT_CUDA || !frame->hw_frames_ctx ||
++            !frame->data[0] || !frame->data[1] || frame->width <= 0 || frame->height <= 0 ||
++            (frame->width & 1) || (frame->height & 1) || frame->crop_top || frame->crop_bottom || frame->crop_left || frame->crop_right ||
++            frame->linesize[0] < frame->width || frame->linesize[1] < frame->width) return false;
++        const auto* pool = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
++        return pool && pool->format == AV_PIX_FMT_CUDA && pool->sw_format == AV_PIX_FMT_NV12 &&
++               pool->width >= frame->width && pool->height >= frame->height &&
++               pool->device_ctx && pool->device_ctx->type == AV_HWDEVICE_TYPE_CUDA &&
++               pool->device_ctx->hwctx && static_cast<AVCUDADeviceContext*>(pool->device_ctx->hwctx)->cuda_ctx;
++    }
++
++    void summary(bool clean) const {
++        if (!cudaFrames && !cpuFrames && clean) return;
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++            "FARLOOM_CUDA_SDL summary cuda_frames=%llu copied=%llu presented=%llu fallback_frames=%llu registrations=%llu releases=%llu failures=%llu clean=%d cpu_frames=%llu cpu_presented=%llu requested=%d mode=%d width=%d height=%d cpu_nv12_presented=%llu fallback_presented=%llu",
++            cudaFrames, copied, presented, fallbackFrames, registrations, releases, failures, int(clean), cpuFrames, cpuPresented, int(requested),
++            int(mode), width, height, cpuNv12Presented, fallbackPresented);
++    }
++
++    bool reject(const char* reason) {
++        ++failures;
++        disabled = true;
++        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "FARLOOM_CUDA_SDL fallback reason=%s cuda_frame=%llu", reason, cudaFrames);
++        return false;
++    }
++
++    [[noreturn]] void unsafeFrame() { fatal("not_eligible"); }
++
++    AVFrame* checkedReadback(const AVFrame* source) {
++        if (!eligible(source)) fatal("invalid_readback_frame");
++        if (!funcs && (cuda_load_functions(&funcs, nullptr) < 0 || !funcs || !ok(funcs->cuInit(0), "readback_init"))) fatal("readback_driver");
++        const auto* pool = reinterpret_cast<const AVHWFramesContext*>(source->hw_frames_ctx->data);
++        const auto* owner = static_cast<const AVCUDADeviceContext*>(pool->device_ctx->hwctx);
++        AVFrame* cpu = av_frame_alloc();
++        if (!cpu) fatal("readback_allocation");
++        cpu->width = source->width;
++        cpu->height = source->height;
++        cpu->format = AV_PIX_FMT_NV12;
++        if (av_frame_get_buffer(cpu, 32) < 0 || av_frame_copy_props(cpu, source) < 0) fatal("readback_storage");
++        if (!ok(funcs->cuCtxPushCurrent(owner->cuda_ctx), "readback_push")) fatal("readback_push");
++        bool complete = ok(funcs->cuStreamSynchronize(owner->stream), "readback_source_fence");
++        for (int plane = 0; complete && plane < 2; ++plane) {
++            CUDA_MEMCPY2D transfer{};
++            transfer.srcMemoryType = CU_MEMORYTYPE_DEVICE;
++            transfer.srcDevice = reinterpret_cast<CUdeviceptr>(source->data[plane]);
++            transfer.srcPitch = size_t(source->linesize[plane]);
++            transfer.dstMemoryType = CU_MEMORYTYPE_HOST;
++            transfer.dstHost = cpu->data[plane];
++            transfer.dstPitch = size_t(cpu->linesize[plane]);
++            transfer.WidthInBytes = size_t(cpu->width);
++            transfer.Height = size_t(cpu->height >> plane);
++            if (!cpu->data[plane] || cpu->linesize[plane] < cpu->width) fatal("readback_cpu_plane");
++            complete = ok(funcs->cuMemcpy2D(&transfer), "readback_device_to_host");
++        }
++        CUcontext popped{};
++        if (!ok(funcs->cuCtxPopCurrent(&popped), "readback_pop") || popped != owner->cuda_ctx) fatal("readback_context_stack");
++        if (!complete) fatal("readback_incomplete");
++        return cpu;
++    }
++
++    void release() {
++        if (!poolRef) return;
++        if (resources[0] || resources[1]) {
++            if (!ok(funcs->cuCtxPushCurrent(context->cuda_ctx), "release_push")) fatal("release_push");
++            for (auto& resource : resources) {
++                if (resource) {
++                    if (!ok(funcs->cuGraphicsUnregisterResource(resource), "unregister")) fatal("unregister");
++                    ++releases;
++                    resource = nullptr;
++                }
++            }
++            pop();
++        }
++        av_buffer_unref(&poolRef);
++        context = nullptr;
++    }
++
++    ~LabCudaSdl() {
++        release();
++        if (funcs) cuda_free_functions(&funcs);
++        summary(registrations == releases);
++    }
++
++    bool copy(SDL_Texture* texture, AVFrame* frame) {
++        if (disabled) return false;
++        if (!eligible(frame)) return reject("frame_format");
++        if (!gl || SDL_GL_GetCurrentContext() != gl || SDL_GL_GetCurrentWindow() != window) return reject("GL_context_affinity");
++        if (poolRef && poolRef->data != frame->hw_frames_ctx->data) release();
++        if (!poolRef && !prepare(texture, frame)) return false;
++        if (!ok(funcs->cuCtxPushCurrent(context->cuda_ctx), "copy_push")) return reject("copy_push");
++        bool mapped = ok(funcs->cuGraphicsMapResources(2, resources, context->stream), "map");
++        bool complete = mapped;
++        for (int plane = 0; complete && plane < 2; ++plane) {
++            CUarray array{};
++            CUDA_MEMCPY2D transfer{};
++            complete = ok(funcs->cuGraphicsSubResourceGetMappedArray(&array, resources[plane], 0, 0), "array");
++            if (!complete) break;
++            transfer.srcMemoryType = CU_MEMORYTYPE_DEVICE;
++            transfer.srcDevice = reinterpret_cast<CUdeviceptr>(frame->data[plane]);
++            transfer.srcPitch = size_t(frame->linesize[plane]);
++            transfer.dstMemoryType = CU_MEMORYTYPE_ARRAY;
++            transfer.dstArray = array;
++            transfer.WidthInBytes = size_t(frame->width);
++            transfer.Height = size_t(frame->height >> plane);
++            complete = ok(funcs->cuMemcpy2DAsync(&transfer, context->stream), "copy_plane");
++        }
++        if (mapped) {
++            if (!ok(funcs->cuGraphicsUnmapResources(2, resources, context->stream), "unmap")) fatal("unmap");
++            if (!ok(funcs->cuStreamSynchronize(context->stream), "unmap_fence")) fatal("unmap_fence");
++        }
++        pop();
++        if (!complete) return reject("map_or_copy");
++        ++copied;
++        return true;
++    }
++
++private:
++    CudaFunctions* funcs{};
++    AVBufferRef* poolRef{};
++    AVCUDADeviceContext* context{};
++    CUgraphicsResource resources[2]{};
++
++    static bool ok(CUresult result, const char* stage) {
++        if (result != CUDA_SUCCESS) SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
++            "FARLOOM_CUDA_SDL cuda_error stage=%s status=%d", stage, int(result));
++        return result == CUDA_SUCCESS;
++    }
++
++    [[noreturn]] void fatal(const char* reason) {
++        ++failures;
++        SDL_LogCritical(SDL_LOG_CATEGORY_APPLICATION, "FARLOOM_CUDA_SDL fatal reason=%s unsafe_to_resume=1", reason);
++        summary(false);
++        std::_Exit(72);
++    }
++
++    void pop() {
++        CUcontext popped{};
++        if (!ok(funcs->cuCtxPopCurrent(&popped), "pop") || popped != context->cuda_ctx) fatal("context_stack");
++    }
++
++    bool prepare(SDL_Texture* texture, AVFrame* frame) {
++        if (!funcs && (cuda_load_functions(&funcs, nullptr) < 0 || !funcs || !ok(funcs->cuInit(0), "init"))) return reject("driver_load");
++        CUdevice adapter{}, decoded{};
++        unsigned count{};
++        if (!ok(funcs->cuGLGetDevices(&count, &adapter, 1, CU_GL_DEVICE_LIST_CURRENT_FRAME), "GL_device") || count != 1) return reject("GL_adapter");
++        poolRef = av_buffer_ref(frame->hw_frames_ctx);
++        if (!poolRef) return reject("frame_pool_reference");
++        auto* pool = reinterpret_cast<AVHWFramesContext*>(poolRef->data);
++        context = static_cast<AVCUDADeviceContext*>(pool->device_ctx->hwctx);
++        if (!ok(funcs->cuCtxPushCurrent(context->cuda_ctx), "register_push")) return reject("register_push");
++        bool matched = ok(funcs->cuCtxGetDevice(&decoded), "decode_device") && adapter == decoded;
++        bool bound = matched && SDL_GL_BindTexture(texture, nullptr, nullptr) == 0;
++        bool success = bound;
++        for (int plane = 0; success && plane < 2; ++plane) {
++            GLint name{}, width{}, height{}, format{};
++            glActiveTexture(GL_TEXTURE0 + plane);
++            glGetIntegerv(GL_TEXTURE_BINDING_2D, &name);
++            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
++            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
++            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
++            success = glGetError() == GL_NO_ERROR && name > 0 && width == (frame->width >> plane) &&
++                      height == (frame->height >> plane) && format == (plane ? GL_LUMINANCE_ALPHA : GL_LUMINANCE);
++            if (!success) break;
++            CUgraphicsResource resource{};
++            success = ok(funcs->cuGraphicsGLRegisterImage(&resource, GLuint(name), GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD), "register_plane");
++            if (success) {
++                resources[plane] = resource;
++                ++registrations;
++            }
++        }
++        if (bound) {
++            glActiveTexture(GL_TEXTURE0);
++            if (SDL_GL_UnbindTexture(texture) != 0) fatal("SDL_unbind");
++        }
++        pop();
++        if (!success) return reject(!matched ? "adapter_mismatch" : !bound ? "bind_texture" : "texture_layout_or_register");
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++            "FARLOOM_CUDA_SDL registered format=cuda sw=nv12 size=%dx%d pitch=%d,%d adapter=%d registrations=%llu",
++            frame->width, frame->height, frame->linesize[0], frame->linesize[1], int(adapter), registrations);
++        return true;
++    }
++};
+diff --git a/app/streaming/video/ffmpeg-renderers/sdlvid.cpp b/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
+index 964f30c..307d4ee 100644
+--- a/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
++++ b/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
+@@ -1,5 +1,6 @@
+ #include "sdlvid.h"
+ #include "sdlvideobackground.h"
++#include "lab-cuda-sdl.h"
+ 
+ #include "streaming/session.h"
+ #include "streaming/streamutils.h"
+@@ -14,8 +15,9 @@ extern "C" {
+ #include <libavutil/opt.h>
+ }
+ 
+-SdlRenderer::SdlRenderer()
++SdlRenderer::SdlRenderer(bool requestDeviceCopy)
+     : IFFmpegRenderer(RendererType::SDL),
++      m_Lab(new LabCudaSdl(requestDeviceCopy)),
+       m_VideoFormat(0),
+       m_Renderer(nullptr),
+       m_Texture(nullptr),
+@@ -31,8 +33,14 @@ SdlRenderer::SdlRenderer()
+ #endif
+ }
+ 
++void SdlRenderer::cleanupRenderContext()
++{
++    m_Lab->release();
++}
++
+ SdlRenderer::~SdlRenderer()
+ {
++    delete m_Lab;
+ #ifdef HAVE_CUDA
+     if (m_CudaGLHelper != nullptr) {
+         delete m_CudaGLHelper;
+@@ -214,6 +222,12 @@ bool SdlRenderer::initialize(PDECODER_PARAMETERS params)
+             const GLubyte* vendor = getString ? getString(GL_VENDOR) : nullptr;
+             const GLubyte* renderer = getString ? getString(GL_RENDERER) : nullptr;
+             const GLubyte* version = getString ? getString(GL_VERSION) : nullptr;
++            if (m_Lab->requested && info.subsystem == SDL_SYSWM_X11 && current && windowMatches &&
++                !SDL_strcmp(rendererInfo.name, "opengl") && vendor &&
++                SDL_strstr(reinterpret_cast<const char*>(vendor), "NVIDIA")) {
++                m_Lab->gl = SDL_GL_GetCurrentContext();
++                m_Lab->window = params->window;
++            }
+             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                         "SDL GL context: backend=%s current=%d window_matches=%d vendor=%.256s renderer=%.256s version=%.256s",
+                         rendererInfo.name, current, windowMatches,
+@@ -245,6 +259,10 @@ bool SdlRenderer::initialize(PDECODER_PARAMETERS params)
+         return false;
+     }
+ 
++    if (m_Lab->requested && !m_Lab->gl) {
++        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "FARLOOM_CUDA_SDL selection_fallback reason=not_current_NVIDIA_X11_GL");
++        return false;
++    }
+     return true;
+ }
+ 
+@@ -302,23 +320,39 @@ void SdlRenderer::renderFrame(AVFrame* frame)
+     int err;
+     AVFrame* swFrame = nullptr;
+ 
+-    if (frame->hw_frames_ctx != nullptr && frame->format != AV_PIX_FMT_CUDA) {
+-#ifdef HAVE_CUDA
++    const bool cudaFrame = frame->format == AV_PIX_FMT_CUDA;
++    bool deviceCopied = false;
++    m_Lab->width = frame->width;
++    m_Lab->height = frame->height;
++    if (cudaFrame) {
++        ++m_Lab->cudaFrames;
++        if (m_Lab->requested && !LabCudaSdl::eligible(frame)) m_Lab->unsafeFrame();
++        if (!m_Lab->requested) {
++            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Got CUDA frame without active CUDA SDL device copy");
++            return;
++        }
++    }
++    else ++m_Lab->cpuFrames;
++
++    if (frame->hw_frames_ctx != nullptr && (!cudaFrame || m_Lab->disabled)) {
+ ReadbackRetry:
+-#endif
++        if (cudaFrame) m_Lab->release();
+         // If we are acting as the frontend for a hardware
+         // accelerated decoder, we'll need to read the frame
+         // back to render it.
+ 
+         // Map or copy this hwframe to a swframe that we can work with
+-        frame = swFrame = m_SwFrameMapper.getSwFrameFromHwFrame(frame);
++        frame = swFrame = cudaFrame ? m_Lab->checkedReadback(frame) : m_SwFrameMapper.getSwFrameFromHwFrame(frame);
+         if (swFrame == nullptr) {
++            if (cudaFrame) SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "FARLOOM_CUDA_SDL readback_failed");
+             return;
+         }
++        if (cudaFrame) ++m_Lab->fallbackFrames;
+     }
+ 
+     // Recreate the texture if the frame format or size changes
+     if (hasFrameFormatChanged(frame)) {
++        m_Lab->release();
+ #ifdef HAVE_CUDA
+         if (m_CudaGLHelper != nullptr) {
+             delete m_CudaGLHelper;
+@@ -453,42 +487,20 @@ ReadbackRetry:
+ 
+         // Never alpha blend this texture when rendering
+         SDL_SetTextureBlendMode(m_Texture, SDL_BLENDMODE_NONE);
+-
+-#ifdef HAVE_CUDA
+-        if (frame->format == AV_PIX_FMT_CUDA) {
+-            SDL_assert(m_CudaGLHelper == nullptr);
+-            m_CudaGLHelper = new CUDAGLInteropHelper(((AVHWFramesContext*)frame->hw_frames_ctx->data)->device_ctx);
+-
+-            SDL_GL_BindTexture(m_Texture, nullptr, nullptr);
+-            if (!m_CudaGLHelper->registerBoundTextures()) {
+-                // If we can't register textures, fall back to normal read-back rendering
+-                delete m_CudaGLHelper;
+-                m_CudaGLHelper = nullptr;
+-            }
+-            SDL_GL_UnbindTexture(m_Texture);
+-        }
+-#endif
+     }
+ 
+     if (frame->format == AV_PIX_FMT_CUDA) {
+-#ifdef HAVE_CUDA
+-        if (m_CudaGLHelper == nullptr || !m_CudaGLHelper->copyCudaFrameToTextures(frame)) {
+-            goto ReadbackRetry;
+-        }
+-#else
+-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+-                     "Got CUDA frame, but not built with CUDA support!");
+-        goto Exit;
+-#endif
++        if (!m_Lab->copy(m_Texture, frame)) goto ReadbackRetry;
++        deviceCopied = true;
+     }
+     else if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+-        SDL_UpdateYUVTexture(m_Texture, nullptr,
+-                             frame->data[0],
+-                             frame->linesize[0],
+-                             frame->data[1],
+-                             frame->linesize[1],
+-                             frame->data[2],
+-                             frame->linesize[2]);
++        if (SDL_UpdateYUVTexture(m_Texture, nullptr,
++                                 frame->data[0],
++                                 frame->linesize[0],
++                                 frame->data[1],
++                                 frame->linesize[1],
++                                 frame->data[2],
++                                 frame->linesize[2]) != 0) goto Exit;
+     }
+     else if (!m_NeedsYuvToRgbConversion) {
+ #if SDL_VERSION_ATLEAST(2, 0, 15)
+@@ -613,7 +625,11 @@ ReadbackRetry:
+     SDL_RenderSetViewport(m_Renderer, &dst);
+ 
+     // Draw the video content itself
+-    SDL_RenderCopy(m_Renderer, m_Texture, nullptr, nullptr);
++    if (SDL_RenderCopy(m_Renderer, m_Texture, nullptr, nullptr) != 0) {
++        SDL_RenderSetViewport(m_Renderer, nullptr);
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "FARLOOM_CUDA_SDL render_copy_failed");
++        goto Exit;
++    }
+ 
+     // Reset the viewport to the full window for overlay rendering
+     SDL_RenderSetViewport(m_Renderer, nullptr);
+@@ -624,6 +640,12 @@ ReadbackRetry:
+     }
+ 
+     SDL_RenderPresent(m_Renderer);
++    if (deviceCopied) ++m_Lab->presented;
++    else {
++        ++m_Lab->cpuPresented;
++        if (frame->format == AV_PIX_FMT_NV12) ++m_Lab->cpuNv12Presented;
++        if (cudaFrame) ++m_Lab->fallbackPresented;
++    }
+ 
+ Exit:
+     if (swFrame != nullptr) {
+@@ -633,6 +655,7 @@ Exit:
+ 
+ bool SdlRenderer::testRenderFrame(AVFrame* frame)
+ {
++    if (m_Lab->requested) return LabCudaSdl::eligible(frame);
+     // If we are acting as the frontend for a hardware
+     // accelerated decoder, we'll need to read the frame
+     // back to render it. Test that this can be done
+diff --git a/app/streaming/video/ffmpeg-renderers/sdlvid.h b/app/streaming/video/ffmpeg-renderers/sdlvid.h
+index 9add3ac..9f30cd8 100644
+--- a/app/streaming/video/ffmpeg-renderers/sdlvid.h
++++ b/app/streaming/video/ffmpeg-renderers/sdlvid.h
+@@ -13,7 +13,7 @@ extern "C" {
+ 
+ class SdlRenderer : public IFFmpegRenderer {
+ public:
+-    SdlRenderer();
++    explicit SdlRenderer(bool requestDeviceCopy = false);
+     virtual ~SdlRenderer() override;
+     virtual bool initialize(PDECODER_PARAMETERS params) override;
+     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary** options) override;
+@@ -21,6 +21,7 @@ public:
+     virtual void renderFrame(AVFrame* frame) override;
+     virtual bool isRenderThreadSupported() override;
+     virtual bool isPixelFormatSupported(int videoFormat, enum AVPixelFormat pixelFormat) override;
++    virtual void cleanupRenderContext() override;
+     virtual bool testRenderFrame(AVFrame* frame) override;
+     virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO) override;
+     virtual int getDecoderColorspace() override;
+@@ -31,6 +32,7 @@ private:
+ 
+     static void ffNoopFree(void *opaque, uint8_t *data);
+ 
++    class LabCudaSdl* m_Lab;
+     int m_VideoFormat;
+     SDL_Renderer* m_Renderer;
+     SDL_Texture* m_Texture;
+diff --git a/app/streaming/video/ffmpeg.cpp b/app/streaming/video/ffmpeg.cpp
+index d713b4f..530ce96 100644
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -1371,6 +1371,22 @@ bool FFmpegVideoDecoder::tryInitializeRendererForUnknownDecoder(const AVCodec* d
+     decoder_pix_fmts = decoder->pix_fmts;
+ #endif
+ 
++    if (qgetenv("FARLOOM_LAB_CUDA_SDL") == "1" && !glIsSlow &&
++        ((params->videoFormat == VIDEO_FORMAT_H264 && !strcmp(decoder->name, "h264_cuvid")) ||
++         (params->videoFormat == VIDEO_FORMAT_H265 && !strcmp(decoder->name, "hevc_cuvid")) ||
++         (params->videoFormat == VIDEO_FORMAT_AV1_MAIN8 && !strcmp(decoder->name, "av1_cuvid")))) {
++        bool offered = false;
++        for (const AVPixelFormat* fmt = decoder_pix_fmts; fmt && *fmt != AV_PIX_FMT_NONE; ++fmt) {
++            offered |= *fmt == AV_PIX_FMT_CUDA;
++        }
++        if (offered && tryInitializeRenderer(decoder, AV_PIX_FMT_CUDA, params, nullptr, nullptr,
++                []() -> IFFmpegRenderer* { return new SdlRenderer(true); })) {
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FARLOOM_CUDA_SDL selected codec=%s test_only=%d", decoder->name, int(m_TestOnly));
++            return true;
++        }
++        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "FARLOOM_CUDA_SDL selection_fallback codec=%s offered_cuda=%d", decoder->name, int(offered));
++    }
++
+     // This might be a hwaccel decoder, so try any hw configs first
+     if (tryHwAccel) {
+         for (int pass = 0; pass <= MAX_DECODER_PASS; pass++) {

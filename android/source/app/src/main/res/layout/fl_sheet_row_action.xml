@@ -1,0 +1,13 @@
+<Button xmlns:android="http://schemas.android.com/apk/res/android"
+    style="@style/FlGroupAction"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/fl_session_control"
+    android:drawablePadding="10dp"
+    android:gravity="start|center_vertical"
+    android:minHeight="49dp"
+    android:paddingTop="7dp"
+    android:paddingBottom="7dp"
+    android:stateListAnimator="@null"
+    android:textColor="@color/fl_session_row_text"
+    android:textSize="15sp" />

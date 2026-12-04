@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fls_hide_keyboard">收起键盘</string>
+    <string name="fls_modifier_selected">，已选择，将用于下一次按键</string>
+    <string name="fls_modifier_once">，用于下一次按键</string>
+    <string name="fls_modifier_text">请先取消修饰键，再输入中文或多个字符</string>
+    <string name="fls_finish_composition">请先提交或取消正在输入的候选，再选择修饰键</string>
+    <string name="fls_release_keys">请先松开实体键盘上按住的按键</string>
+    <string name="fls_paste_clipboard">发送手机剪贴板文字</string>
+    <string name="fls_clipboard_input_busy">请先提交或取消候选，并松开修饰键</string>
+    <string name="fls_clipboard_empty">手机剪贴板没有可发送的纯文字</string>
+    <string name="fls_clipboard_limit">剪贴板文字太长，请分段复制后重试</string>
+    <string name="fls_clipboard_format">剪贴板文字含无法发送的控制字符</string>
+    <string name="fls_clipboard_queued">文字已加入当前会话的输入队列</string>
+    <string name="fls_clipboard_failed">未能发送文字，请检查当前连接后重试</string>
+    <string name="fls_host_changed">设备身份已改变，请返回设备主页重新核对。</string>
+    <string name="fls_host_removed">这台设备已移除或重新添加。请返回设备主页重新选择，当前连接不会继续。</string>
+    <string name="fls_codec_decoder">手机无法解码所选的 %1$s 画面。请返回设备主页调整画质后再连接。</string>
+    <string name="fls_codec_host">被控电脑不支持所选的视频编码。请返回设备主页调整画质后再连接。</string>
+    <string name="fls_hdr_display">当前手机屏幕不支持 HDR10。请返回设备主页关闭 HDR 后再连接。</string>
+    <string name="fls_hdr_decoder">当前选择无法播放 HDR10。请返回设备主页选择受支持的编码，或关闭 HDR 后再连接。</string>
+    <string name="fls_hdr_host">被控电脑不支持所选的 HDR 画面。请返回设备主页调整画质后再连接。</string>
+    <string name="fls_resolution_host">被控电脑不支持所选的分辨率。请返回设备主页调整分辨率后再连接。</string>
+    <string name="fls_pip_unavailable">系统暂时无法打开小窗，请检查这款应用的小窗权限后重试。</string>
+    <string name="fls_key_left">向左移动光标</string>
+    <string name="fls_key_up">向上移动光标</string>
+    <string name="fls_key_down">向下移动光标</string>
+    <string name="fls_key_right">向右移动光标</string>
+    <string name="fls_key_backspace">删除光标前的字符</string>
+    <string name="fls_key_delete">删除光标后的字符</string>
+    <string name="fls_single_finger_scroll">单指滚动</string>
+    <string name="fls_single_finger_scroll_on">单指滚动，已开启</string>
+    <string name="fls_single_finger_scroll_off">单指滚动，已关闭</string>
+    <string name="fls_pointer_speed">鼠标指针灵敏度</string>
+    <string name="fls_keyboard_help">底部 Aa 使用手机键盘，Ctrl 切换桌面快捷键，⌄ 收起整个输入区。请先提交或取消中文候选再切换。打开输入区不缩小整个桌面，会围绕最近点选的输入位置调整视野；收起后恢复原视野。Ctrl、Alt、Shift 和 Win / ⌘ 用于下一次按键。</string>
+    <string name="fls_connect_failed">暂时无法连接</string>
+    <string name="fls_connection_lost">连接已中断</string>
+    <string name="fls_video_stalled">长时间没有收到新画面。已断开本地连接，远端应用仍保留。</string>
+    <string name="fls_return_device">返回设备主页</string>
+    <string name="fls_retry">重试连接</string>
+    <string name="fls_failure_reason">连接提示</string>
+    <string name="fls_failure_details">诊断详情</string>
+    <string name="fls_recovery_detail">请确认电脑上的远岚已打开，检查两端网络后重试。</string>
+    <string name="fls_reconnecting">正在继续会话</string>
+    <string name="fls_reconnecting_detail">保留远端应用，重新建立连接…</string>
+    <string name="fls_quality">调整会话画质</string>
+    <string name="fls_quality_section">会话画质</string>
+    <string name="fls_session_tools_section">会话工具</string>
+    <string name="fls_pointer_section">指针与右键</string>
+    <string name="fls_keyboard_section">键盘与剪贴板</string>
+    <string name="fls_phone_audio_section">手机播放</string>
+    <string name="fls_host_audio_section">电脑播放</string>
+    <string name="fls_expanded">已展开</string>
+    <string name="fls_collapsed">已收起</string>
+    <string name="fls_quality_draft">会话画质 · 点选项展开，确认应用后生效</string>
+    <string name="fls_quality_unavailable">当前分辨率、帧率与编码组合不可用。请展开分辨率选择可用档位，或调低帧率后重试。</string>
+    <string name="fls_codec">视频编码</string>
+    <string name="fls_auto">自动选择</string>
+    <string name="fls_apply_quality">应用画质</string>
+    <string name="fls_apply_resume">应用并继续会话</string>
+    <string name="fls_quality_resume">将短暂重连，保留远端应用。设备或会话已改变时停止。</string>
+    <string name="fls_bitrate_draft">点“应用”保存这页的码率草稿，再在画质页应用整个请求。直接返回不会修改码率。</string>
+    <string name="fls_audio">声音与音量</string>
+    <string name="fls_host_audio">电脑播放声音</string>
+    <string name="fls_host_audio_detail">此开关显示本次连接的声音请求。改变后需要确认并短暂重连；电脑的系统音量和静音设置仍然有效。</string>
+    <string name="fls_host_audio_enable">开启后，远控期间被控电脑也可以播放声音。手机和电脑可分别选择是否播放。</string>
+    <string name="fls_host_audio_disable">关闭后，远控期间声音交给手机播放，被控电脑不再同步播放。</string>
+    <string name="fls_host_audio_resume">确认后会保存为后续连接的声音偏好，并短暂重连当前桌面；远端应用和画质保持不变。电脑有其他远控连接时，声音切换可能需要等待其他连接结束。</string>
+    <string name="fls_audio_detail">调整这台手机播放的远端声音。手机的实体音量键仍控制系统媒体音量。</string>
+    <string name="fls_mute">手机静音</string>
+    <string name="fls_phone_audio">手机播放声音</string>
+    <string name="fls_audio_route">播放状态</string>
+    <string name="fls_audio_checking">正在确认电脑声音…</string>
+    <string name="fls_audio_live">即时生效，保持画面连接</string>
+    <string name="fls_audio_failed">切换未成功，请重试</string>
+    <string name="fls_audio_unavailable">电脑未能启动声音传输</string>
+    <string name="fls_audio_legacy">这台电脑需要重连后生效</string>
+    <item type="id" name="flsPhoneAudio" />
+    <string name="fls_volume">手机播放音量</string>
+    <string name="fls_displays">被控电脑屏幕</string>
+    <string name="fls_displays_help">选择要查看的电脑屏幕。也可在右侧工具卡片上向上或向下滑动切屏；工具卡片需要滚动时，请在这里选择。</string>
+    <string name="fls_displays_checking">正在核对屏幕…</string>
+    <string name="fls_displays_failed">未能确认屏幕切换。请检查电脑连接后刷新；当前标记仍以电脑回报为准。</string>
+    <string name="fls_displays_unavailable">这台电脑尚未提供可核对的屏幕列表。</string>
+    <string name="fls_displays_read_only">可查看屏幕列表；当前连接不支持切换。</string>
+    <string name="fls_displays_unconfirmed">电脑尚未确认当前采集屏幕，请稍后刷新。</string>
+    <string name="fls_displays_refresh">刷新屏幕列表</string>
+    <string name="fls_display_current">当前屏幕</string>
+    <string name="fls_display_position">%1$s · %2$d/%3$d</string>
+    <string name="fls_stats">网络与性能</string>
+    <string name="fls_stats_detail">以下来自当前原生串流的实际统计。网络往返时间、解码时间和输入到画面的延迟是不同指标。</string>
+    <string name="fls_live_stats">当前串流</string>
+    <string name="fls_waiting_stats">正在读取实际串流统计…</string>
+    <string name="fls_pip">进入小窗</string>
+    <string name="fls_orientation">屏幕方向</string>
+    <string name="fls_orientation_native">适合当前屏幕</string>
+    <string name="fls_orientation_auto">跟随手机旋转</string>
+    <string name="fls_orientation_landscape">横屏</string>
+    <string name="fls_orientation_portrait">竖屏</string>
+    <item type="id" name="flsQuality" />
+    <item type="id" name="flsPasteClipboard" />
+    <item type="id" name="flsSingleFingerScroll" />
+    <item type="id" name="flsPointerSpeed" />
+    <item type="id" name="flsAudio" />
+    <item type="id" name="flsHostAudio" />
+    <item type="id" name="flsConfirmHostAudio" />
+    <item type="id" name="flsCancelHostAudio" />
+    <item type="id" name="flsDisplays" />
+    <item type="id" name="flsRefreshDisplays" />
+    <item type="id" name="flsStats" />
+    <item type="id" name="flsVolume" />
+    <item type="id" name="flsOrientation" />
+    <item type="id" name="flsPip" />
+    <item type="id" name="flsResolution" />
+    <item type="id" name="flsFps" />
+    <item type="id" name="flsBitrate" />
+    <item type="id" name="flsCodec" />
+    <item type="id" name="flsApplyQuality" />
+    <item type="id" name="flsConfirmQuality" />
+    <item type="id" name="flsCancelQuality" />
+    <item type="id" name="flsSaveBitrate" />
+    <item type="id" name="flsRetry" />
+    <item type="id" name="flsReturn" />
+    <item type="id" name="flsFailureDetails" />
+    <style name="FlSessionKey" parent="FlAction">
+        <item name="android:background">@drawable/fl_modifier_button</item>
+        <item name="android:textColor">@color/fl_chrome_ink</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:minWidth">48dp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingStart">12dp</item>
+        <item name="android:paddingEnd">12dp</item>
+    </style>
+</resources>

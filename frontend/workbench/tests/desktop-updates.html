@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<title>Desktop update discovery regression</title>
+<div id="root"></div>
+<output id="result" data-result="running"></output>
+<script type="module">
+  const result = document.querySelector('#result');
+  const state = {
+    platform: 'desktop', devices: [], darkSystem: false, reduceSystem: true,
+    appearance: { theme: 'light', solid: false, reduceMotion: true, contrast: false },
+    update: { phase: 'idle', current: '1.0', received: 0 },
+  };
+  const requests = [];
+  const expect = (condition, message) => { if (!condition) throw new Error(message); };
+  const wait = async (find, description) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const found = find();
+      if (found) return found;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error(`Not found: ${description}`);
+  };
+  const dialog = () => document.querySelector('dialog[open]');
+  const notice = () => document.querySelector('.desk-update [role=status]')?.textContent;
+  const button = (label, scope) => [...scope.querySelectorAll('button')].find(node =>
+    (node.getAttribute('aria-label') || node.textContent.trim()) === label);
+  const click = async (label, scope = document) => {
+    const target = await wait(() => button(label, scope), label);
+    expect(!target.disabled, `Disabled: ${label}`);
+    target.click();
+  };
+  function publish(phase, changes = {}) {
+    state.update = { ...state.update, phase };
+    Object.assign(state, changes);
+    window.farloomReceive({ state: { ...state } });
+  }
+
+  window.FarLoomWorkbench = { postMessage(message) {
+    const { action, id } = JSON.parse(message);
+    requests.push(action);
+    window.farloomReceive({ id, ok: true, state: { ...state } });
+  } };
+
+  try {
+    await import('../src/main.tsx');
+    await wait(() => document.querySelector('.desk-shell'), 'desktop workbench');
+    publish('checking');
+    expect(!notice() && !dialog(), 'Background check interrupted the workbench');
+    state.update.version = '1.1';
+    publish('available');
+    await wait(() => notice()?.includes('1.1'), 'new version notification');
+    expect(!dialog() && requests.join(',') === 'ready', 'Discovery opened a sheet or repeated the request');
+    await click('查看更新');
+    await wait(dialog, 'software update');
+    expect(dialog().textContent.includes('新版本 1.1') && requests.join(',') === 'ready',
+      'Reviewing the available version repeated the check');
+    await click('下载更新', dialog());
+    expect(requests.at(-1) === 'update.download', 'Download needs an explicit action');
+    publish('ready', { session: { busy: true } });
+    await wait(() => button('安装更新', dialog())?.disabled, 'blocked installation during a session');
+    expect(!requests.includes('update.install'), 'Ready package launched installation');
+    publish('ready', { session: { busy: false } });
+    await wait(() => button('安装更新', dialog()) && !button('安装更新', dialog()).disabled, 'enabled installation');
+    await click('关闭', dialog());
+    await wait(() => !dialog() && notice() === '更新已下载', 'downloaded package notification');
+    await click('查看更新');
+    await wait(dialog, 'ready package review');
+    expect(requests.join(',') === 'ready,update.download', 'Ready package review repeated download or check');
+    await click('安装更新', dialog());
+    expect(requests.join(',') === 'ready,update.download,update.install', 'Missing explicit install request');
+    result.dataset.result = 'passed';
+  } catch (error) {
+    result.textContent = error.message;
+    result.dataset.result = 'failed';
+  }
+</script>
+</html>

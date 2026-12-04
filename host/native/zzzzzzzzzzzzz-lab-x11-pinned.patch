@@ -1,0 +1,436 @@
+--- a/src/platform/linux/cuda.h
++++ b/src/platform/linux/cuda.h
+@@ -8,3 +8,5 @@
+   // standard includes
++  #include <atomic>
++  #include <cstddef>
+   #include <cstdint>
+   #include <memory>
+@@ -16,5 +18,7 @@
+   // local includes
+   #include "src/video_colorspace.h"
+ 
++struct AVBufferRef;
++
+ namespace platf {
+   struct avcodec_encode_device_t;
+@@ -26,6 +30,19 @@
+     std::vector<std::string> display_names();
+   }
+ 
+-  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(int width, int height, bool vram);
++  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(int width, int height, bool vram, bool pin_x11 = false);
++
++#ifdef SUNSHINE_BUILD_X11
++  enum class x11_pin_result_e { pageable, pinned, context_failed };
++  struct x11_host_pin_t {
++    enum class state_e { untried, pageable, registered, quarantined, invalid_context };
++    std::atomic<state_e> state {state_e::untried};
++    AVBufferRef *device = nullptr;
++    std::size_t bytes = 0;
++  };
++
++  x11_pin_result_e pin_x11_host_memory(x11_host_pin_t &slot, void *address, std::size_t bytes, ::AVBufferRef *device);
++  bool unpin_x11_host_memory(x11_host_pin_t &slot, void *address);
++#endif
+ 
+   /**
+--- a/src/platform/linux/x11grab.h
++++ b/src/platform/linux/x11grab.h
+@@ -14,5 +14,10 @@
+ // X11 Display
+ extern "C" struct _XDisplay;
++struct AVBufferRef;
++
++#ifdef SUNSHINE_BUILD_CUDA
++namespace cuda { enum class x11_pin_result_e; }
++#endif
+ 
+ namespace egl {
+   class cursor_t;
+@@ -30,4 +35,8 @@
+   /** Connected, enabled outputs in the same order as the capture selector. */
+   std::vector<display_info_t> display_inventory();
+ 
++#ifdef SUNSHINE_BUILD_CUDA
++  cuda::x11_pin_result_e pin_upload_buffer(img_t &image, AVBufferRef *device);
++#endif
++
+   struct cursor_ctx_raw_t;
+--- a/src/platform/linux/x11grab.cpp
++++ b/src/platform/linux/x11grab.cpp
+@@ -419,7 +419,10 @@
+   // including when a consumer retains it after display teardown.
+   struct shm_frame_storage_t {
+     std::shared_ptr<xcb_connection_t> connection;
+     shm_id_t id;
+     shm_data_t memory;
++#ifdef SUNSHINE_BUILD_CUDA
++    cuda::x11_host_pin_t pin;
++#endif
+     std::uint32_t segment = 0;
+     bool attached = false;
+@@ -429,6 +432,13 @@
+           xcb::request_check(connection.get(), xcb::shm_detach_checked(connection.get(), segment))
+         };
+       }
++#ifdef SUNSHINE_BUILD_CUDA
++      if ((pin.state == cuda::x11_host_pin_t::state_e::registered ||
++           pin.state == cuda::x11_host_pin_t::state_e::quarantined) &&
++          !cuda::unpin_x11_host_memory(pin, memory.data)) {
++        memory.data = (void *) -1;
++      }
++#endif
+       // memory detaches before connection; id removes partial-init segments.
+     }
+   };
+@@ -440,7 +450,18 @@
+     const AVBufferRef *capture_buffer() const override {
+       return pixels.get();
+     }
+   };
+ 
++#ifdef SUNSHINE_BUILD_CUDA
++  cuda::x11_pin_result_e x11::pin_upload_buffer(img_t &image, AVBufferRef *device) {
++    const auto *shm = dynamic_cast<const shm_img_t *>(&image);
++    if (!shm || !shm->pixels || shm->pixels->data != image.data || image.width != 3840 || image.height != 2160 || image.pixel_pitch != 4 || image.row_pitch != 3840 * 4) {
++      return cuda::x11_pin_result_e::pageable;
++    }
++    auto &storage = *static_cast<shm_frame_storage_t *>(av_buffer_get_opaque(shm->pixels.get()));
++    return cuda::pin_x11_host_memory(storage.pin, storage.memory.data, shm->pixels->size, device);
++  }
++#endif
++
+   static void blend_cursor(Display *display, img_t &img, int offsetX, int offsetY) {
+     xcursor_t overlay {x11::fix::GetCursorImage(display)};
+@@ -1007,9 +1028,26 @@
+       data.data = (void *) -1;
+       stage_capture = farloom_host_stages::enabled() && mem_type == mem_type_e::cuda &&
+                       width == config.width && height == config.height &&
+                       farloom_host_stages::target(width, height, config.framerate, config.dynamicRange, config.chromaSamplingType);
++#ifdef SUNSHINE_BUILD_CUDA
++      const auto *pin_option = std::getenv("FARLOOM_LAB_X11_PINNED");
++      pin_requested = pin_option && std::string_view {pin_option} == "1" && mem_type == mem_type_e::cuda &&
++                      width == config.width && height == config.height && config.videoFormat == 1 &&
++                      farloom_host_stages::target(width, height, config.framerate, config.dynamicRange, config.chromaSamplingType);
++#endif
+       BOOST_LOG(info) << "X11 capture: per-frame shared storage, no staging copy";
+       return 0;
+     }
+ 
++#ifdef SUNSHINE_BUILD_CUDA
++    std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) override {
++      if (pin_requested && pix_fmt == pix_fmt_e::nv12) {
++        return cuda::make_avcodec_encode_device(width, height, false, true);
++      }
++      return x11_attr_t::make_avcodec_encode_device(pix_fmt);
++    }
++
++    bool pin_requested = false;
++#endif
++
+     /**
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -4,6 +4,11 @@
+  */
+ // standard includes
+ #include <bitset>
++#include <dlfcn.h>
++#include <locale>
++#include <mutex>
++#include <sstream>
++#include <unistd.h>
+ #include <fcntl.h>
+ #include <filesystem>
+ #include <thread>
+@@ -25,6 +30,9 @@
+ #include "src/logging.h"
+ #include "src/utility.h"
+ #include "src/video.h"
++#ifdef SUNSHINE_BUILD_X11
++  #include "x11grab.h"
++#endif
+ #include "wayland.h"
+ 
+ /**
+@@ -152,5 +160,182 @@
+     return 0;
+   }
+ 
++#ifdef SUNSHINE_BUILD_X11
++  namespace {
++    struct x11_pin_driver_t {
++      using register_t = CUresult CUDAAPI(void *, std::size_t, unsigned);
++      using unregister_t = CUresult CUDAAPI(void *);
++      cdf_t api;
++      register_t *register_memory = nullptr;
++      unregister_t *unregister_memory = nullptr;
++
++      x11_pin_driver_t() {
++        if (cuda_load_functions(&api, nullptr) == 0) {
++          register_memory = reinterpret_cast<register_t *>(dlsym(api->lib, "cuMemHostRegister_v2"));
++          unregister_memory = reinterpret_cast<unregister_t *>(dlsym(api->lib, "cuMemHostUnregister"));
++        }
++      }
++    };
++
++    x11_pin_driver_t &x11_pin_driver() {
++      static x11_pin_driver_t driver;
++      return driver;
++    }
++
++    constexpr std::size_t x11_pin_slot_limit = 4;
++    constexpr std::size_t x11_pin_byte_limit = 128 * 1024 * 1024;
++    constexpr std::size_t x11_pin_frame_size = 3840 * 2160 * 4 + AV_INPUT_BUFFER_PADDING_SIZE;
++    constexpr auto host_register_attribute = static_cast<CUdevice_attribute>(99);
++    constexpr auto host_page_tables_attribute = static_cast<CUdevice_attribute>(100);
++    constexpr unsigned host_register_portable = 1;
++    static std::mutex x11_pin_lock;
++    static std::size_t x11_pin_slots = 0;
++    static std::size_t x11_pin_bytes = 0;
++    static bool x11_pin_blocked = false;
++
++    AVCUDADeviceContext *x11_pin_context(const AVBufferRef *device) {
++      return static_cast<AVCUDADeviceContext *>(reinterpret_cast<AVHWDeviceContext *>(device->data)->hwctx);
++    }
++
++    void x11_pin_event(std::string_view event, std::string_view reason, int status) {
++      std::ostringstream line;
++      line.imbue(std::locale::classic());
++      line << "FARLOOM_X11_PINNED v=1 event=" << event << " reason=" << reason << " cuda_status=" << status
++           << " live_slots=" << x11_pin_slots << " live_bytes=" << x11_pin_bytes;
++      BOOST_LOG(info) << line.str();
++    }
++
++    void x11_pin_uploads(std::uint64_t pinned, std::uint64_t pageable) {
++      std::ostringstream line;
++      line.imbue(std::locale::classic());
++      line << "FARLOOM_X11_PINNED v=1 event=uploads pinned=" << pinned << " pageable=" << pageable;
++      BOOST_LOG(info) << line.str();
++    }
++  }
++
++  x11_pin_result_e pin_x11_host_memory(x11_host_pin_t &slot, void *address, std::size_t bytes, AVBufferRef *device) {
++    using state_e = x11_host_pin_t::state_e;
++    using result_e = x11_pin_result_e;
++    const auto existing = [](state_e state) {
++      if (state == state_e::registered) return result_e::pinned;
++      if (state == state_e::quarantined || state == state_e::invalid_context) return result_e::context_failed;
++      return result_e::pageable;
++    };
++    auto state = slot.state.load(std::memory_order_acquire);
++    if (state != state_e::untried) return existing(state);
++
++    std::lock_guard guard {x11_pin_lock};
++    state = slot.state.load(std::memory_order_relaxed);
++    if (state != state_e::untried) {
++      return existing(state);
++    }
++    const auto fallback = [&slot](std::string_view reason, int status = 0) {
++      slot.state = state_e::pageable;
++      x11_pin_event("fallback", reason, status);
++      return result_e::pageable;
++    };
++
++    const auto page_size = sysconf(_SC_PAGESIZE);
++    if (bytes != x11_pin_frame_size || page_size <= 0 || page_size > x11_pin_byte_limit ||
++        reinterpret_cast<std::uintptr_t>(address) % page_size != 0) {
++      return fallback("layout");
++    }
++    const auto rounded = (bytes + page_size - 1) / page_size * page_size;
++    if (x11_pin_blocked) {
++      return fallback("blocked");
++    }
++    if (x11_pin_slots >= x11_pin_slot_limit || rounded > x11_pin_byte_limit - x11_pin_bytes) {
++      return fallback("budget");
++    }
++    auto &driver = x11_pin_driver();
++    if (!driver.register_memory || !driver.unregister_memory) {
++      return fallback("driver_symbol");
++    }
++    if (!device) {
++      return fallback("context_ref");
++    }
++    video::avcodec_buffer_t device_ref {av_buffer_ref(device)};
++    if (!device_ref) {
++      return fallback("context_ref");
++    }
++    auto *context = x11_pin_context(device_ref.get())->cuda_ctx;
++    if (!context) {
++      return fallback("context_ref");
++    }
++    auto status = driver.api->cuCtxPushCurrent(context);
++    if (status != CUDA_SUCCESS) {
++      return fallback("context_push", status);
++    }
++    CUdevice cuda_device {};
++    int host_register = 0, host_page_tables = 0;
++    auto query = driver.api->cuCtxGetDevice(&cuda_device);
++    if (query == CUDA_SUCCESS) {
++      query = driver.api->cuDeviceGetAttribute(&host_register, host_register_attribute, cuda_device);
++    }
++    if (query == CUDA_SUCCESS) {
++      query = driver.api->cuDeviceGetAttribute(&host_page_tables, host_page_tables_attribute, cuda_device);
++    }
++    const bool supported = query == CUDA_SUCCESS && host_register && !host_page_tables;
++    if (supported) {
++      status = driver.register_memory(address, bytes, host_register_portable);
++    }
++    const bool registered = supported && status == CUDA_SUCCESS;
++    CUcontext popped {};
++    const auto pop_status = driver.api->cuCtxPopCurrent(&popped);
++    if (registered) {
++      slot.device = device_ref.release();
++      slot.bytes = rounded;
++      ++x11_pin_slots;
++      x11_pin_bytes += rounded;
++    }
++    if (pop_status != CUDA_SUCCESS || popped != context) {
++      x11_pin_blocked = true;
++      slot.state = registered ? state_e::quarantined : state_e::invalid_context;
++      x11_pin_event("quarantine", "context_pop", pop_status);
++      return result_e::context_failed;
++    }
++    if (query != CUDA_SUCCESS) return fallback("device_query", query);
++    if (!supported) return fallback("unsupported");
++    if (!registered) return fallback("register", status);
++    slot.state = state_e::registered;
++    x11_pin_event("register", "ok", 0);
++    return result_e::pinned;
++  }
++
++  bool unpin_x11_host_memory(x11_host_pin_t &slot, void *address) {
++    using state_e = x11_host_pin_t::state_e;
++    std::lock_guard guard {x11_pin_lock};
++    if (slot.state != state_e::registered) {
++      return slot.state != state_e::quarantined;
++    }
++    auto &driver = x11_pin_driver();
++    const auto quarantine = [&slot](std::string_view reason, int status) {
++      x11_pin_blocked = true;
++      slot.state = state_e::quarantined;
++      x11_pin_event("quarantine", reason, status);
++      return false;
++    };
++    auto *context = x11_pin_context(slot.device)->cuda_ctx;
++    const auto pushed = driver.api->cuCtxPushCurrent(context);
++    if (pushed != CUDA_SUCCESS) return quarantine("context_push", pushed);
++    const auto unregistered = driver.unregister_memory(address);
++    CUcontext popped {};
++    const auto pop_status = driver.api->cuCtxPopCurrent(&popped);
++    if (unregistered != CUDA_SUCCESS) return quarantine("unregister", unregistered);
++    av_buffer_unref(&slot.device);
++    x11_pin_bytes -= slot.bytes;
++    --x11_pin_slots;
++    x11_pin_event("release", "ok", 0);
++    if (pop_status != CUDA_SUCCESS || popped != context) {
++      x11_pin_blocked = true;
++      slot.state = state_e::invalid_context;
++      x11_pin_event("quarantine", "context_pop", pop_status);
++      return true;
++    }
++    slot.state = state_e::pageable;
++    return true;
++  }
++#endif
++
+   /**
+    * @brief CUDA encode device that imports captured frames into CUDA memory.
+@@ -288,7 +473,21 @@
+   /**
+    * @brief CUDA encode device path that converts frames through system memory.
+    */
+   class cuda_ram_t: public cuda_t {
+   public:
++    explicit cuda_ram_t([[maybe_unused]] bool pin_x11)
++#ifdef SUNSHINE_BUILD_X11
++      : pin_x11 {pin_x11}
++#endif
++    {}
++
++#ifdef SUNSHINE_BUILD_X11
++    ~cuda_ram_t() override {
++      if (pinned_uploads || pageable_uploads) {
++        x11_pin_uploads(pinned_uploads, pageable_uploads);
++      }
++    }
++#endif
++
+     /**
+      * @brief Convert a captured frame through CUDA into system-memory encoder input.
+@@ -299,12 +498,27 @@
+     int convert(platf::img_t &img) override {
+       if (is_yuv444) {
+         return sws.load_ram(img, tex.array) || sws.convert_yuv444(frame->data[0], frame->data[1], frame->data[2], frame->linesize[0], tex_obj(tex), stream.get());
+       }
++#ifdef SUNSHINE_BUILD_X11
++      using pin_result_e = x11_pin_result_e;
++      const bool count_upload = pin_x11 && img.frame_timestamp.has_value();
++      const auto pin_result = count_upload ? platf::x11::pin_upload_buffer(img, pin_device) : pin_result_e::pageable;
++      if (pin_result == pin_result_e::context_failed) {
++        return -1;
++      }
++#endif
++      const auto count = [&](int status) {
++#ifdef SUNSHINE_BUILD_X11
++        if (count_upload && !status) ++(pin_result == pin_result_e::pinned ? pinned_uploads : pageable_uploads);
++#endif
++        return status;
++      };
+       if (auto *stages = farloom_host_stages::active_encoder) {
+         using stage_clock = farloom_host_stages::clock;
+         const auto upload_begin = stage_clock::now();
+         const auto result = sws.load_ram(img, tex.array);
+         const auto uploaded = stage_clock::now();
++        count(result);
+         if (result) {
+           stages->convert.upload_api.add(uploaded - upload_begin);
+           return 1;
+@@ -315,6 +529,6 @@
+         stages->convert.kernel_enqueue.add(enqueued - uploaded);
+         return kernel_result != 0;
+       }
+-      return sws.load_ram(img, tex.array) || sws.convert_nv12(frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], tex_obj(tex), stream.get());
++      return count(sws.load_ram(img, tex.array)) || sws.convert_nv12(frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], tex_obj(tex), stream.get());
+     }
+ 
+@@ -328,6 +542,11 @@
+     int set_frame(AVFrame *frame, AVBufferRef *hw_frames_ctx) override {
+       if (cuda_t::set_frame(frame, hw_frames_ctx)) {
+         return -1;
+       }
++#ifdef SUNSHINE_BUILD_X11
++      if (pin_x11) {
++        pin_device = reinterpret_cast<AVHWFramesContext *>(hw_frames_ctx->data)->device_ref;
++      }
++#endif
+ 
+       auto tex_opt = tex_t::make(height, width * 4);
+@@ -340,5 +559,12 @@
+     }
+ 
+     tex_t tex;  ///< CUDA texture object used as the conversion source.
++
++#ifdef SUNSHINE_BUILD_X11
++    bool pin_x11;
++    AVBufferRef *pin_device = nullptr;
++    std::uint64_t pinned_uploads = 0;
++    std::uint64_t pageable_uploads = 0;
++#endif
+   };
+ 
+@@ -673,4 +899,4 @@
+-  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(int width, int height, bool vram) {
++  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(int width, int height, bool vram, bool pin_x11) {
+     if (init()) {
+       return nullptr;
+     }
+@@ -680,6 +906,6 @@
+     if (vram) {
+       cuda = std::make_unique<cuda_vram_t>();
+     } else {
+-      cuda = std::make_unique<cuda_ram_t>();
++      cuda = std::make_unique<cuda_ram_t>(pin_x11);
+     }
+ 

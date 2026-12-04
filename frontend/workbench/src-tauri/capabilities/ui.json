@@ -1,0 +1,5 @@
+{
+  "identifier": "workbench",
+  "windows": ["main", "remote"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

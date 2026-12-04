@@ -1,0 +1,6 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent"
+    android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/fl_group">
+    <Switch android:id="@+id/flPanelHold" style="@style/FlPointerSwitch" android:text="@string/fl_hold_overlay" />
+    <View style="@style/FlDivider" />
+    <Switch android:id="@id/flPanelRight" style="@style/FlPointerSwitch" android:text="@string/fl_panel_right" />
+</LinearLayout>

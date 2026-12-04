@@ -1,0 +1,12 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@id/flHomeHistoryItem"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
+    android:minHeight="72dp" android:paddingStart="14dp" android:paddingEnd="14dp"
+    android:paddingTop="11dp" android:paddingBottom="11dp"
+    android:background="@drawable/fl_sheet_action_bg" android:focusable="true" android:clickable="true">
+    <TextView android:id="@id/flHomeHistoryName" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textColor="@color/fl_text" android:textSize="16sp" android:importantForAccessibility="no" />
+    <TextView android:id="@id/flHomeHistoryTime" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="3dp" android:textColor="@color/fl_muted" android:textSize="13sp" android:importantForAccessibility="no" />
+    <TextView android:id="@id/flHomeHistoryState" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="3dp" android:textColor="@color/fl_muted" android:textSize="13sp" android:importantForAccessibility="no" />
+</LinearLayout>

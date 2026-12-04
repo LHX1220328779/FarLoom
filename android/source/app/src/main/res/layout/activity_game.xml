@@ -1,0 +1,101 @@
+<com.limelight.ui.FarLoomSessionLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/flSessionLayout"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:splitMotionEvents="true"
+    tools:context=".Game" >
+
+    <View
+        android:id="@+id/backgroundTouchView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center" />
+
+    <FrameLayout
+        android:id="@+id/flVideoViewport"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+        <com.limelight.ui.StreamView
+            android:id="@+id/surfaceView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:focusedByDefault="true"
+            android:defaultFocusHighlightEnabled="false">
+            <requestFocus />
+        </com.limelight.ui.StreamView>
+    </FrameLayout>
+
+    <LinearLayout
+        android:id="@+id/flSessionNotices"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:gravity="end"
+        android:focusable="false"
+        android:clickable="false">
+        <TextView
+            android:id="@+id/notificationOverlay"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:maxWidth="320dp"
+            android:textSize="14sp"
+            android:textColor="@color/fl_chrome_ink"
+            android:gravity="start"
+            android:includeFontPadding="false"
+            android:ellipsize="end"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:background="@drawable/fl_tools_button"
+            android:accessibilityLiveRegion="polite"
+            android:preferKeepClear="true"
+            android:visibility="gone" />
+        <TextView
+            android:id="@+id/performanceOverlay"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:maxWidth="320dp"
+            android:textSize="12sp"
+            android:textColor="@color/fl_chrome_ink"
+            android:gravity="start"
+            android:includeFontPadding="false"
+            android:ellipsize="end"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:background="@drawable/fl_tools_button"
+            android:preferKeepClear="true"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <com.limelight.ui.FarLoomSessionRail android:id="@+id/flSessionBar" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:layout_gravity="center_vertical|end" android:layout_margin="6dp" android:visibility="gone"
+        android:padding="5dp" android:background="@drawable/fl_session_rail_surface"
+        android:clipToOutline="true" android:scrollbars="none" android:overScrollMode="never">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:id="@+id/flSessionDisplayStatus" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:gravity="center" android:textSize="11sp" android:textColor="#D0D2D6"
+                android:paddingStart="4dp" android:paddingEnd="4dp" android:paddingTop="4dp" android:paddingBottom="5dp"
+                android:accessibilityLiveRegion="polite" android:visibility="gone" />
+            <Button android:id="@+id/flSessionTools" style="@style/FlSessionRailAction" android:text="@string/fl_tools" />
+            <Button android:id="@id/flsSingleFingerScroll" style="@style/FlSessionRailAction" android:text="@string/fls_single_finger_scroll" />
+            <Button android:id="@+id/flSessionKeyboard" style="@style/FlSessionRailAction" android:text="@string/fl_rail_keyboard" />
+            <Button android:id="@+id/flSessionDesktop" style="@style/FlSessionRailAction" android:text="@string/fl_rail_desktop" />
+            <Button android:id="@+id/flSessionWindows" style="@style/FlSessionRailAction" android:text="@string/fl_rail_windows" />
+        </LinearLayout>
+    </com.limelight.ui.FarLoomSessionRail>
+    <com.limelight.ui.FarLoomKeyBar android:id="@+id/flSessionKeyBar" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:layout_gravity="bottom|center_horizontal" android:layout_margin="8dp"
+        android:visibility="gone" />
+    <Button android:id="@+id/flRightModifier" style="@style/FlSessionRailAction" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:layout_gravity="bottom|left" android:layout_margin="8dp" android:visibility="gone"
+        android:background="@drawable/fl_session_rail_modifier"
+        android:text="@string/fl_right" android:contentDescription="@string/fl_right_hold" android:tooltipText="@string/fl_right_hold" />
+</com.limelight.ui.FarLoomSessionLayout>

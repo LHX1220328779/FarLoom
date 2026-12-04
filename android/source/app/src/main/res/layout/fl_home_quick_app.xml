@@ -1,0 +1,12 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@id/flHomeQuickItem" android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:orientation="vertical" android:gravity="top|center_horizontal" android:padding="8dp"
+    android:minHeight="108dp" android:background="@drawable/fl_round_action"
+    android:focusable="true" android:clickable="true">
+    <ImageView android:id="@id/flHomeQuickIcon" android:layout_width="60dp" android:layout_height="60dp"
+        android:scaleType="fitCenter" android:background="@drawable/fl_icon_plate"
+        android:src="@drawable/fl_monitor" android:importantForAccessibility="no" />
+    <TextView android:id="@id/flHomeQuickCaption" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="7dp" android:textSize="13sp" android:textColor="@color/fl_text"
+        android:gravity="center" android:importantForAccessibility="no" />
+</LinearLayout>

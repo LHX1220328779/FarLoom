@@ -1,0 +1,13 @@
+diff --git a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+--- a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
++++ b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+@@ -2878,6 +2878,7 @@ namespace lvh::detail {
+             submit_scroll(event.high_resolution_scroll, 4, 5);
+             break;
+           case horizontal_scroll:
+-            submit_scroll(event.high_resolution_scroll, 6, 7);
++            // Positive horizontal wheel movement is right, as with evdev REL_HWHEEL.
++            submit_scroll(event.high_resolution_scroll, 7, 6);
+             break;
+         }
+ 

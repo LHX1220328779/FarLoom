@@ -1,0 +1,394 @@
+diff --git a/src/input.cpp b/src/input.cpp
+index 5900964..1fa5c08 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -34,6 +34,10 @@ extern "C" {
+ #include "logging.h"
+ #include "platform/common.h"
+ #include "platform/virtualhid_input.h"
++#ifdef SUNSHINE_BUILD_X11
++  #include "rtsp.h"
++  #include "stream.h"
++#endif
+ #include "thread_pool.h"
+ #include "utility.h"
+ 
+@@ -1181,6 +1185,16 @@ namespace input {
+     }
+ 
+     auto release = util::endian::little(packet->header.magic) == KEY_UP_EVENT_MAGIC;
++#ifdef SUNSHINE_BUILD_X11
++    if (packet->flags == 0x40) {
++      const auto code = util::endian::little(static_cast<std::uint16_t>(packet->keyCode));
++      if (!release && !packet->modifiers && code >= 0x4600 && code < 0x460c &&
++          config::video.capture == "x11" && stream::session::active_count() == 1) {
++        mail::man->event<int>(mail::switch_display)->raise(code - 0x4600);
++      }
++      return;
++    }
++#endif
+     auto keyCode = packet->keyCode & 0x00FF;
+ 
+     update_modifier_state(*input, keyCode, release);
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index b34be15..46f4be9 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -40,6 +40,7 @@
+ #include "video.h"
+ #ifdef SUNSHINE_BUILD_X11
+ #include "platform/linux/x11grab.h"
++#include "stream.h"
+ #endif
+ 
+ using namespace std::literals;
+@@ -1277,14 +1278,20 @@ namespace nvhttp {
+       if (config::video.capture == "x11" && display_request != display_args.end() && display_request->second == "1") {
+         pt::ptree displays;
+         displays.put("<xmlattr>.version", 1);
+-        const auto active = rtsp_stream::session_count() > 0 ? video::active_capture_output() : std::string {};
++        const auto sessions = stream::session::active_count();
++        const auto active = sessions > 0 ? video::active_capture_output() : std::string {};
++        if (sessions == 1 && config::input.keyboard) {
++          displays.put("<xmlattr>.selector", "stable-slot");
++        }
+         const auto outputs = platf::x11::display_inventory();
+-        for (std::size_t index = 0; index < outputs.size() && index < 12; ++index) {
+-          const auto &output = outputs[index];
++        for (const auto &output : outputs) {
++          if (output.slot < 0) {
++            continue;
++          }
+           pt::ptree display;
+           display.put("id", output.id);
+           display.put("name", output.id);
+-          display.put("index", index);
++          display.put("index", output.slot);
+           display.put("width", output.width);
+           display.put("height", output.height);
+           display.put("current", output.id == active ? 1 : 0);
+diff --git a/src/platform/linux/x11grab.cpp b/src/platform/linux/x11grab.cpp
+index 831b28a..68b74e9 100644
+--- a/src/platform/linux/x11grab.cpp
++++ b/src/platform/linux/x11grab.cpp
+@@ -70,6 +70,8 @@ namespace platf {
+ 
+     _FN(OpenDisplay, Display *, (_Xconst char *display_name));
+     _FN(GetWindowAttributes, Status, (Display * display, Window w, XWindowAttributes *window_attributes_return));
++    _FN(EventsQueued, int, (Display *, int));
++    _FN(NextEvent, int, (Display *, XEvent *));
+ 
+     _FN(CloseDisplay, int, (Display * display));
+     _FN(Free, int, (void *data));
+@@ -77,6 +79,7 @@ namespace platf {
+ 
+     namespace rr {
+       _FN(GetScreenResources, XRRScreenResources *, (Display * dpy, Window window));
++      _FN(SelectInput, void, (Display *, Window, int));
+       _FN(GetOutputInfo, XRROutputInfo *, (Display * dpy, XRRScreenResources *resources, RROutput output));
+       _FN(GetCrtcInfo, XRRCrtcInfo *, (Display * dpy, XRRScreenResources *resources, RRCrtc crtc));
+       _FN(FreeScreenResources, void, (XRRScreenResources * resources));
+@@ -100,6 +103,7 @@ namespace platf {
+ 
+         std::vector<std::tuple<dyn::apiproc *, const char *>> funcs {
+           {(dyn::apiproc *) &GetScreenResources, "XRRGetScreenResources"},
++          {(dyn::apiproc *) &SelectInput, "XRRSelectInput"},
+           {(dyn::apiproc *) &GetOutputInfo, "XRRGetOutputInfo"},
+           {(dyn::apiproc *) &GetCrtcInfo, "XRRGetCrtcInfo"},
+           {(dyn::apiproc *) &FreeScreenResources, "XRRFreeScreenResources"},
+@@ -167,6 +171,8 @@ namespace platf {
+         {(dyn::apiproc *) &GetImage, "XGetImage"},
+         {(dyn::apiproc *) &OpenDisplay, "XOpenDisplay"},
+         {(dyn::apiproc *) &GetWindowAttributes, "XGetWindowAttributes"},
++        {(dyn::apiproc *) &EventsQueued, "XEventsQueued"},
++        {(dyn::apiproc *) &NextEvent, "XNextEvent"},
+         {(dyn::apiproc *) &Free, "XFree"},
+         {(dyn::apiproc *) &CloseDisplay, "XCloseDisplay"},
+         {(dyn::apiproc *) &InitThreads, "XInitThreads"},
+@@ -472,6 +478,7 @@ namespace platf {
+     x11::xdisplay_t xdisplay;  ///< X11 display connection used for capture.
+     Window xwindow;  ///< Root window being captured.
+     XWindowAttributes xattr;  ///< Cached X11 window attributes used to detect size changes.
++    RROutput output_handle {};
+ 
+     mem_type_e mem_type;  ///< Mem type.
+ 
+@@ -511,6 +518,7 @@ namespace platf {
+ 
+       xwindow = DefaultRootWindow(xdisplay.get());
+ 
++      x11::rr::SelectInput(xdisplay.get(), xwindow, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask | RROutputChangeNotifyMask);
+       refresh();
+ 
+       int streamedMonitor = -1;
+@@ -520,6 +528,9 @@ namespace platf {
+       }
+ 
+       screen_res_t screenr {x11::rr::GetScreenResources(xdisplay.get(), xwindow)};
++      if (!screenr) {
++        return -1;
++      }
+       int output = screenr->noutput;
+ 
+       output_info_t result;
+@@ -527,10 +538,11 @@ namespace platf {
+       int monitor = 0;
+       for (int x = 0; x < output; ++x) {
+         output_info_t out_info {x11::rr::GetOutputInfo(xdisplay.get(), screenr.get(), screenr->outputs[x])};
+-        if (out_info) {
++        if (out_info && out_info->connection == RR_Connected && out_info->crtc) {
+           // Match monitor by index if a valid one is present, otherwise try to resolve by matching output name to display_name
+           if ((streamedMonitor >= 0 && monitor == streamedMonitor) || (streamedMonitor < 0 && out_info->name == display_name)) {
+             result = std::move(out_info);
++            output_handle = screenr->outputs[x];
+             result_found = true;
+             break;
+           }
+@@ -540,6 +552,9 @@ namespace platf {
+ 
+       if (result_found && result->crtc) {
+         crtc_info_t crt_info {x11::rr::GetCrtcInfo(xdisplay.get(), screenr.get(), result->crtc)};
++        if (!crt_info || !crt_info->width || !crt_info->height) {
++          return -1;
++        }
+         BOOST_LOG(info)
+           << "Streaming display: "sv << result->name << " with res "sv << crt_info->width << 'x' << crt_info->height << " offset by "sv << crt_info->x << 'x' << crt_info->y;
+ 
+@@ -571,6 +586,34 @@ namespace platf {
+       x11::GetWindowAttributes(xdisplay.get(), xwindow, &xattr);  // Update xattr's
+     }
+ 
++    capture_e layout_status() {
++      const int pending = x11::EventsQueued(xdisplay.get(), QueuedAfterReading);
++      if (!pending) {
++        return capture_e::ok;
++      }
++      XEvent event;
++      for (int index = 0; index < pending; ++index) {
++        x11::NextEvent(xdisplay.get(), &event);
++      }
++      refresh();
++      if (output_handle) {
++        screen_res_t resources {x11::rr::GetScreenResources(xdisplay.get(), xwindow)};
++        if (!resources || std::find(resources->outputs, resources->outputs + resources->noutput, output_handle)
++                == resources->outputs + resources->noutput) {
++          return capture_e::error;
++        }
++        output_info_t output {x11::rr::GetOutputInfo(xdisplay.get(), resources.get(), output_handle)};
++        if (!output || output->connection != RR_Connected || !output->crtc || capture_output != output->name) {
++          return capture_e::error;
++        }
++        crtc_info_t crtc {x11::rr::GetCrtcInfo(xdisplay.get(), resources.get(), output->crtc)};
++        if (!crtc || crtc->x != offset_x || crtc->y != offset_y || crtc->width != width || crtc->height != height) {
++          return capture_e::reinit;
++        }
++      }
++      return xattr.width == env_width && xattr.height == env_height ? capture_e::ok : capture_e::reinit;
++    }
++
+     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+       auto next_frame = std::chrono::steady_clock::now();
+ 
+@@ -615,12 +658,8 @@ namespace platf {
+      * @return Capture status reported to the streaming pipeline.
+      */
+     capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
+-      refresh();
+-
+-      // The whole X server changed, so we must reinit everything
+-      if (xattr.width != env_width || xattr.height != env_height) {
+-        BOOST_LOG(warning) << "X dimensions changed in non-SHM mode, request reinit"sv;
+-        return capture_e::reinit;
++      if (auto status = layout_status(); status != capture_e::ok) {
++        return status;
+       }
+ 
+       if (!pull_free_image_cb(img_out)) {
+@@ -718,17 +757,6 @@ namespace platf {
+ 
+     shm_data_t data;  ///< Attached SysV shared-memory data used by XShm.
+ 
+-    task_pool_util::TaskPool::task_id_t refresh_task_id;  ///< Refresh task ID.
+-
+-    /**
+-     * @brief Refresh X11 shared-memory capture after a scheduled delay.
+-     */
+-    void delayed_refresh() {
+-      refresh();
+-
+-      refresh_task_id = task_pool.pushDelayed(&shm_attr_t::delayed_refresh, 2s, this).task_id;
+-    }
+-
+     /**
+      * @brief Open an X11 shared-memory capture backend.
+      *
+@@ -736,13 +764,7 @@ namespace platf {
+      */
+     shm_attr_t(mem_type_e mem_type):
+         x11_attr_t(mem_type),
+-        shm_xdisplay {x11::OpenDisplay(nullptr)} {
+-      refresh_task_id = task_pool.pushDelayed(&shm_attr_t::delayed_refresh, 2s, this).task_id;
+-    }
+-
+-    ~shm_attr_t() override {
+-      while (!task_pool.cancel(refresh_task_id));
+-    }
++        shm_xdisplay {x11::OpenDisplay(nullptr)} {}
+ 
+     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+       auto next_frame = std::chrono::steady_clock::now();
+@@ -788,10 +810,8 @@ namespace platf {
+      * @return Capture status reported to the streaming pipeline.
+      */
+     capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
+-      // The whole X server changed, so we must reinit everything
+-      if (xattr.width != env_width || xattr.height != env_height) {
+-        BOOST_LOG(warning) << "X dimensions changed in SHM mode, request reinit"sv;
+-        return capture_e::reinit;
++      if (auto status = layout_status(); status != capture_e::ok) {
++        return status;
+       } else {
+         auto img_cookie = xcb::shm_get_image_unchecked(xcb.get(), display->root, offset_x, offset_y, width, height, ~0, XCB_IMAGE_FORMAT_Z_PIXMAP, seg, 0);
+         auto frame_timestamp = std::chrono::steady_clock::now();
+@@ -964,6 +984,14 @@ namespace platf {
+    *
+    * @return X11 display names, or an empty list when X11 probing fails.
+    */
++  static std::mutex slot_mutex;
++  static std::array<std::string, 12> display_slots;
++
++  std::string x11::display_slot_name(int slot) {
++    std::lock_guard lock {slot_mutex};
++    return slot >= 0 && slot < static_cast<int>(display_slots.size()) ? display_slots[slot] : std::string {};
++  }
++
+   std::vector<x11::display_info_t> x11::display_inventory() {
+     if (load_x11() || load_xcb()) {
+       BOOST_LOG(error) << "Couldn't init x11 libraries"sv;
+@@ -980,6 +1008,9 @@ namespace platf {
+ 
+     auto xwindow = DefaultRootWindow(xdisplay.get());
+     screen_res_t screenr {x11::rr::GetScreenResources(xdisplay.get(), xwindow)};
++    if (!screenr) {
++      return {};
++    }
+     int output = screenr->noutput;
+ 
+     std::vector<x11::display_info_t> displays;
+@@ -988,11 +1019,23 @@ namespace platf {
+       if (out_info && out_info->connection == RR_Connected && out_info->crtc) {
+         crtc_info_t crtc {x11::rr::GetCrtcInfo(xdisplay.get(), screenr.get(), out_info->crtc)};
+         if (crtc && crtc->width && crtc->height) {
+-          displays.push_back({out_info->name, static_cast<int>(crtc->width), static_cast<int>(crtc->height)});
++          displays.push_back({out_info->name, static_cast<int>(crtc->width), static_cast<int>(crtc->height), -1});
+         }
+       }
+     }
+ 
++    std::lock_guard lock {slot_mutex};
++    for (auto &display : displays) {
++      auto slot = std::ranges::find(display_slots, display.id);
++      if (slot == display_slots.end()) {
++        slot = std::ranges::find(display_slots, std::string {});
++        if (slot == display_slots.end()) {
++          continue;
++        }
++        *slot = display.id;
++      }
++      display.slot = static_cast<int>(slot - display_slots.begin());
++    }
+     return displays;
+   }
+ 
+diff --git a/src/platform/linux/x11grab.h b/src/platform/linux/x11grab.h
+index f987445..cda1218 100644
+--- a/src/platform/linux/x11grab.h
++++ b/src/platform/linux/x11grab.h
+@@ -23,8 +23,10 @@ namespace platf::x11 {
+     std::string id;
+     int width;
+     int height;
++    int slot;
+   };
+ 
++  std::string display_slot_name(int slot);
+   /** Connected, enabled outputs in the same order as the capture selector. */
+   std::vector<display_info_t> display_inventory();
+ 
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 1291c9c..553d920 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -2180,6 +2180,10 @@ namespace stream {
+   namespace session {
+     std::atomic_uint running_sessions;  ///< Running sessions.
+ 
++    unsigned int active_count() {
++      return running_sessions.load(std::memory_order_relaxed);
++    }
++
+     /**
+      * @brief Platform handle returned from stream setup.
+      */
+diff --git a/src/stream.h b/src/stream.h
+index c0b0f96..4c7933d 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -42,6 +42,7 @@ namespace stream {
+   };
+ 
+   namespace session {
++    unsigned int active_count();
+     /**
+      * @brief Enumerates supported state options.
+      */
+diff --git a/src/video.cpp b/src/video.cpp
+index 309b10c..e9a0fbd 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -36,6 +36,9 @@ extern "C" {
+ #include "platform/common.h"
+ #include "sync.h"
+ #include "video.h"
++#ifdef SUNSHINE_BUILD_X11
++  #include "platform/linux/x11grab.h"
++#endif
+ 
+ #ifdef _WIN32
+ extern "C" {
+@@ -1591,6 +1594,17 @@ namespace video {
+     }
+   }
+ 
++  static int selected_display_index(int slot, const std::vector<std::string> &names, int current) {
++#ifdef SUNSHINE_BUILD_X11
++    if (config::video.capture == "x11") {
++      const auto name = platf::x11::display_slot_name(slot);
++      const auto match = std::ranges::find(names, name);
++      return !name.empty() && match != names.end() ? static_cast<int>(match - names.begin()) : current;
++    }
++#endif
++    return std::clamp(slot, 0, static_cast<int>(names.size()) - 1);
++  }
++
+   /**
+    * @brief Run the shared display capture thread for asynchronous encoding.
+    *
+@@ -1825,7 +1839,7 @@ namespace video {
+ 
+               // Process any pending display switch with the new list of displays
+               if (switch_display_event->peek()) {
+-                display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
++                display_p = selected_display_index(*switch_display_event->pop(), display_names, display_p);
+               }
+ 
+               // reset_display() will sleep between retries
+@@ -2755,7 +2769,7 @@ namespace video {
+ 
+       // Process any pending display switch with the new list of displays
+       if (switch_display_event->peek()) {
+-        display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
++        display_p = selected_display_index(*switch_display_event->pop(), display_names, display_p);
+       }
+ 
+       // reset_display() will sleep between retries

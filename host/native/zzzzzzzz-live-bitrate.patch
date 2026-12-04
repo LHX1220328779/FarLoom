@@ -1,0 +1,252 @@
+--- a/src/video.h
++++ b/src/video.h
+@@ -22,6 +22,9 @@
+ struct AVPacket;
+ 
+ namespace video {
++  constexpr std::string_view bitrate_mail = "farloom_video_bitrate_percent";
++  int live_bitrate_percent();
++  int live_encoder_kbps();
+   /** Output for which a stream encoder and input viewport have been prepared. */
+   std::string active_capture_output();
+ 
+@@ -41,6 +44,7 @@
+     int dynamicRange;  ///< Encoding color depth: 0 = 8-bit, 1 = 10-bit.
+     int chromaSamplingType;  ///< Chroma sampling type: 0 = 4:2:0, 1 = 4:4:4.
+     int enableIntraRefresh;  ///< Intra refresh setting: 0 = disabled, 1 = enabled.
++    int initial_bitrate_percent = 100;
+   };
+ 
+   namespace amf {
+@@ -537,6 +541,7 @@
+ 
+     std::vector<replace_t> *replacements = nullptr;  ///< Optional encoded-byte substitutions applied before packetization.
+     void *channel_data = nullptr;  ///< Platform or protocol state carried with this packet.
++    int encoder_bitrate_kbps = 0;
+     bool after_ref_frame_invalidation = false;  ///< Whether the frame follows reference-frame invalidation.
+     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.
+   };
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -49,6 +49,10 @@
+ using namespace std::literals;
+ 
+ namespace video {
++  static std::atomic_int bitrate_percent {-1};
++  static std::atomic_int encoder_kbps {0};
++  int live_bitrate_percent() { return bitrate_percent.load(std::memory_order_acquire); }
++  int live_encoder_kbps() { return encoder_kbps.load(std::memory_order_acquire); }
+ 
+   namespace {
+     /**
+@@ -1947,6 +1951,7 @@
+ 
+       packet->replacements = &session.replacements;
+       packet->channel_data = channel_data;
++      packet->encoder_bitrate_kbps = static_cast<int>(ctx->bit_rate / 1000);
+       packets->raise(std::move(packet));
+     }
+ 
+@@ -2467,7 +2472,8 @@
+     std::unique_ptr<platf::encode_device_t> encode_device,
+     safe::signal_t &reinit_event,
+     const encoder_t &encoder,
+-    void *channel_data
++    void *channel_data,
++    int &requested_percent
+   ) {
+     auto shutdown_event = mail->event<bool>(mail::shutdown);
+     // A failed conversion/upload/codec operation is a terminal stream error.
+@@ -2481,6 +2487,25 @@
+     if (!session) {
+       return fail_stream();
+     }
++
++    // FFmpeg NVENC reconfigures bitrate on the next frame without replacing
++    // the capture, decoder or transport session. Other backends stay fixed.
++    auto avcodec = dynamic_cast<avcodec_encode_session_t *>(session.get());
++    const bool live_rate = avcodec && encoder.name == "nvenc";
++    auto rate_event = mail->event<int>(bitrate_mail);
++    const int64_t initial_rate = live_rate ? avcodec->avcodec_ctx->bit_rate : 0;
++    const int initial_buffer = live_rate ? avcodec->avcodec_ctx->rc_buffer_size : 0;
++    const auto apply_rate = [&] {
++      auto &codec = avcodec->avcodec_ctx;
++      codec->bit_rate = initial_rate * requested_percent / 100;
++      codec->rc_max_rate = codec->bit_rate;
++      if (codec->rc_min_rate > 0) codec->rc_min_rate = codec->bit_rate;
++      codec->rc_buffer_size = initial_buffer * requested_percent / 100;
++      session->request_idr_frame();
++      BOOST_LOG(info) << "FarLoom live bitrate: percent=" << requested_percent
++                      << " encoder_kbps=" << codec->bit_rate / 1000;
++    };
++    if (live_rate) apply_rate();
+ 
+     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
+     // we will complete the encoder teardown in a separate thread if supported.
+@@ -2521,6 +2546,12 @@
+ 
+     while (true) {
+       bool requested_idr_frame = false;
++      if (auto percent = rate_event->try_pop(); live_rate && percent &&
++          *percent >= 1 && *percent <= 100 && *percent != requested_percent) {
++        requested_percent = *percent;
++        apply_rate();
++        requested_idr_frame = true;
++      }
+ 
+       while (invalidate_ref_frames_events->peek()) {
+         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
+@@ -2574,6 +2605,11 @@
+         return fail_stream();
+       }
+ 
++      if (live_rate) {
++        encoder_kbps.store(static_cast<int>(avcodec->avcodec_ctx->bit_rate / 1000), std::memory_order_release);
++        bitrate_percent.store(requested_percent, std::memory_order_release);
++      }
++
+       session->request_normal_frame();
+ 
+       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
+@@ -2970,6 +3006,11 @@
+     }
+ 
+     int frame_nr = 1;
++    int requested_percent = config.initial_bitrate_percent;
++    auto clear_rate = util::fail_guard([] {
++      bitrate_percent.store(-1, std::memory_order_release);
++      encoder_kbps.store(0, std::memory_order_release);
++    });
+ 
+     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+@@ -3025,7 +3066,8 @@
+         std::move(encode_device),
+         ref->reinit_event,
+         *ref->encoder_p,
+-        channel_data
++        channel_data,
++        requested_percent
+       );
+       if (result != encode_e::reinit) {
+         // Includes normal stream termination and fatal video failure. The
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -40,6 +40,7 @@
+ #endif
+ #include "thread_pool.h"
+ #include "utility.h"
++#include "video.h"
+ 
+ // Win32 WHEEL_DELTA constant
+ #ifndef WHEEL_DELTA
+@@ -299,6 +300,7 @@
+ 
+     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;  ///< Touch port event.
+     safe::mail_raw_t::event_t<int> host_audio_event;
++    safe::mail_raw_t::event_t<int> video_bitrate_event;
+     platf::feedback_queue_t feedback_queue;  ///< Queue used to deliver controller feedback to the platform backend.
+ 
+     std::list<std::vector<uint8_t>> input_queue;  ///< Validated input packets waiting for processing.
+@@ -438,6 +440,7 @@
+     reset_client_pointers(input);
+     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+     input->host_audio_event = mail->event<int>(audio::playback_mail);
++    input->video_bitrate_event = mail->event<int>(video::bitrate_mail);
+     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+ 
+     for (int client_index = 0; client_index < input->gamepads.size(); ++client_index) {
+@@ -1209,8 +1212,16 @@
+ #ifdef SUNSHINE_BUILD_X11
+     if (packet->flags == 0x40) {
+       const auto code = util::endian::little(static_cast<std::uint16_t>(packet->keyCode));
++      if (!packet->modifiers && code >= 0x5201 && code <= 0x5264) {
++        if (!release && stream::session::active_count() == 1 && input->video_bitrate_event &&
++            video::live_bitrate_percent() > 0) {
++          input->video_bitrate_event->raise(code - 0x5200);
++        }
++        return;
++      }
+       if (!release && !packet->modifiers && (code == 0x4610 || code == 0x4611) &&
+           stream::session::active_count() == 1 && input->host_audio_event) {
++        BOOST_LOG(info) << "FarLoom host playback request: " << (code == 0x4611 ? "enabled" : "disabled");
+         input->host_audio_event->raise(code == 0x4611 ? 1 : 0);
+         return;
+       }
+@@ -2395,6 +2406,7 @@
+           mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)
+         );
+         input->host_audio_event = mail->event<int>(audio::playback_mail);
++        input->video_bitrate_event = mail->event<int>(video::bitrate_mail);
+         state.inputs.try_emplace(std::move(session_id), input);
+       }
+     }
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -501,6 +501,8 @@
+     launch_session->surround_info = (int) util::from_view(get_arg(args, "surroundAudioInfo", "196610"));
+     launch_session->surround_params = (get_arg(args, "surroundParams", ""));
+     launch_session->continuous_audio = util::from_view(get_arg(args, "continuousAudio", "0"));
++    launch_session->initial_bitrate_percent = std::clamp<int>(
++        util::from_view(get_arg(args, "farloomBitratePercent", "100")), 1, 100);
+     launch_session->gcmap = (int) util::from_view(get_arg(args, "gcmap", "0"));
+     launch_session->enable_hdr = util::from_view(get_arg(args, "hdrMode", "0"));
+ 
+@@ -1274,6 +1276,11 @@
+     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+       tree.put("root.FarLoomAudioLive", config::audio.stream && config::input.keyboard && stream::session::active_count() == 1 ? 1 : 0);
+       tree.put("root.FarLoomHostAudio", audio::host_playback_state());
++      const bool live_bitrate = config::input.keyboard && stream::session::active_count() == 1 &&
++          video::live_bitrate_percent() > 0;
++      tree.put("root.FarLoomBitrateLive", live_bitrate ? 1 : 0);
++      tree.put("root.FarLoomBitratePercent", live_bitrate ? video::live_bitrate_percent() : -1);
++      tree.put("root.FarLoomEncoderKbps", live_bitrate ? video::live_encoder_kbps() : 0);
+     }
+ #endif
+ 
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1656,11 +1656,18 @@
+       }
+ 
+       try {
+-        // Bound frame bursts to the session bitrate on wireless and cellular paths.
+-        // Pace using the negotiated bitrate plus FEC and packet overhead.
+-        const double wire_bps = std::max(1000000.0, session->config.monitor.bitrate * 1000.0 *
+-            (100.0 + config::stream.fec_percentage) / 100.0 * 1.12);
+-        const double ratecontrol_packets_in_1ms = wire_bps / 1000.0 / blocksize / 8.0;
++        // Include packet rounding and the minimum parity packets per frame.
++        // At low bitrates/high FPS, these fixed costs exceed percentage-only FEC.
++        // Underbudgeting them backs up the encoded-frame queue and drops whole GOPs.
++        const int paced_bitrate = packet->encoder_bitrate_kbps > 0 ?
++            packet->encoder_bitrate_kbps : session->config.monitor.bitrate;
++        const double fec_ratio = config::stream.fec_percentage / 100.0;
++        const double payload_packets_per_second = paced_bitrate * 1000.0 / payload_blocksize / 8.0;
++        const double fixed_packets_per_frame = 1.0 + fec_ratio +
++            std::max(1, session->config.minRequiredFecPackets);
++        const double ratecontrol_packets_in_1ms =
++            (payload_packets_per_second * (1.0 + fec_ratio) +
++             session->config.monitor.framerate * fixed_packets_per_frame) * 1.12 / 1000.0;
+ 
+         // Send less than 64K in a single batch.
+         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -27,6 +27,7 @@
+     uint32_t control_connect_data;  ///< Client-provided token used when connecting the control channel.
+ 
+     bool host_audio;  ///< Whether host audio should be played locally.
++    int initial_bitrate_percent = 100;
+     std::string unique_id;  ///< Moonlight client unique identifier for this launch request.
+     int width;  ///< Frame or display width in pixels.
+     int height;  ///< Frame or display height in pixels.
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -1252,6 +1252,7 @@
+       BOOST_LOG(info) << "Client requested continuous audio"sv;
+       config.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
+     }
++    config.monitor.initial_bitrate_percent = session.initial_bitrate_percent;
+ 
+     // If the client sent a configured bitrate, we will choose the actual bitrate ourselves
+     // by using FEC percentage and audio quality settings. If the calculated bitrate ends up

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="flsAutomaticBitrate" type="id" />
+    <string name="fls_automatic_bitrate">自动码率</string>
+    <string name="fls_bitrate_status">码率状态</string>
+    <string name="fls_bitrate_auto_summary">随网络调整，上限 %1$s Mbps · 分辨率与帧率不变</string>
+    <string name="fls_bitrate_live">当前目标 %1$s Mbps</string>
+    <string name="fls_bitrate_fixed">固定 %1$s Mbps</string>
+    <string name="fls_bitrate_checking">正在读取主机码率状态…</string>
+    <string name="fls_bitrate_unavailable">当前主机暂不支持实时调整码率</string>
+    <string name="fls_bitrate_failed">未能确认码率变化，请重新连接后再试</string>
+    <string name="fls_bitrate_recovering">正在恢复码率状态，保持当前连接…</string>
+    <string name="fls_bitrate_busy">正在调整码率…</string>
+    <string name="fls_bitrate_adapting">网络拥塞，正在自动调整码率</string>
+</resources>

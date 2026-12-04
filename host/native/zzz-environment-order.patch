@@ -1,0 +1,92 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index f349a233d330f42bb4324c42fd8b31df27870e0b..1aaf7508b668badc46fd8d9469a42ee93c2efda8 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -188,6 +188,7 @@ int main(int argc, char *argv[]) {
+     std::cerr << "Failed to sanitize the environment for privileged execution: " << std::strerror(errno) << '\n';
+     return 1;
+   }
++  platf::prepare_process_environment();
+ #endif
+ 
+ #ifdef __APPLE__
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index ca32309dadc943d2bd21b0acee1bbe403f08c73c..7d76d3de92ddf8dd6bda4144385b4353cf95de5c 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -179,6 +179,17 @@ namespace platf {
+     return true;
+   }
+ 
++  void prepare_process_environment() {
++    // enable low latency mode for AMD
++    // https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/30039
++    lizardbyte::common::set_env("AMD_DEBUG", "lowlatencyenc");
++
++    // enable Vulkan video extensions for AMD RADV
++    lizardbyte::common::set_env("RADV_PERFTEST", "video_encode");
++    // Above is deprecated on Mesa 26.1+ and replaced by (keep both to ensure best compatibility):
++    lizardbyte::common::append_env("RADV_EXPERIMENTAL", "video_encode", ",");
++  }
++
+   /**
+    * @brief Owning pointer for `getifaddrs` results.
+    */
+@@ -1344,15 +1355,6 @@ namespace platf {
+    * @brief Initialize the Linux high-precision timer file descriptor.
+    */
+   std::unique_ptr<deinit_t> init() {
+-    // enable low latency mode for AMD
+-    // https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/30039
+-    lizardbyte::common::set_env("AMD_DEBUG", "lowlatencyenc");
+-
+-    // enable Vulkan video extensions for AMD RADV
+-    lizardbyte::common::set_env("RADV_PERFTEST", "video_encode");
+-    // Above is deprecated on Mesa 26.1+ and replaced by (keep both to ensure best compatibility):
+-    lizardbyte::common::append_env("RADV_EXPERIMENTAL", "video_encode", ",");
+-
+     // These are allowed to fail.
+     gbm::init();
+ 
+diff --git a/src/platform/linux/misc.h b/src/platform/linux/misc.h
+index c27932a3c94a6f06bd2d3745c82908427ba0a4b4..0bd7e017702a57e6590b292d58073d9cd188e248 100644
+--- a/src/platform/linux/misc.h
++++ b/src/platform/linux/misc.h
+@@ -61,6 +61,14 @@ namespace platf {
+    */
+   bool sanitize_process_environment();
+ 
++  /**
++   * @brief Set graphics driver environment options before any worker threads start.
++   *
++   * Call after privileged environment sanitization, when required, and before
++   * any other thread can read the process environment.
++   */
++  void prepare_process_environment();
++
+   /**
+    * @brief Open a DRM card node and drop implicit DRM master, if any.
+    *
+diff --git a/src/process.cpp b/src/process.cpp
+index 8a35cca6372cfd558b95951a3ccab6d51ebc1cf5..ac2365c2de3b05a5f85dbacd2cd8b2449f373402 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -438,7 +438,7 @@ namespace proc {
+    * @param val_raw Raw value that may contain $(NAME) substitutions.
+    * @return Value with recognized environment-variable substitutions expanded.
+    */
+-  std::string parse_env_val(boost::process::v1::native_environment &env, const std::string_view &val_raw) {
++  std::string parse_env_val(boost::process::v1::environment &env, const std::string_view &val_raw) {
+     auto pos = std::begin(val_raw);
+     auto dollar = std::find(pos, std::end(val_raw), '$');
+ 
+@@ -673,7 +673,8 @@ namespace proc {
+       auto &apps_node = tree.get_child("apps"s);
+       auto &env_vars = tree.get_child("env"s);
+ 
+-      auto this_env = boost::this_process::environment();
++      // Keep app overrides in the environment passed to child processes.
++      boost::process::v1::environment this_env = boost::this_process::environment();
+ 
+       for (auto &[name, val] : env_vars) {
+         this_env[name] = parse_env_val(this_env, val.get_value<std::string>());

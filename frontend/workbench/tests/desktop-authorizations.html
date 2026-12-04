@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<title>Desktop device authorization regression</title>
+<div id="root"></div>
+<output id="result" data-result="running"></output>
+<script type="module">
+  const result = document.querySelector('#result');
+  const host = { available: true, active: false, ready: false };
+  const account = { configured: false, signed: false, id: '123456789', access: true, permanent: false,
+    devices: [], completed: '', revision: 0, code: '', error: '', profiles: {}, choices: {
+      resolution: [{ value: '1920x1080', label: '1080p' }, { value: '2560x1440', label: '2K' }],
+      fps: [{ value: '60', label: '60 fps' }, { value: '30', label: '30 fps' }],
+      bitrate: [{ value: '20000', label: '20 Mbps' }, { value: '30000', label: '30 Mbps' }],
+    } };
+  const changes = [], requests = [];
+  let devices = [], quality;
+  const reply = id => window.farloomReceive({ id, ok: true, state: {
+    platform: 'desktop', devices, quality, qualityChoices: account.choices, selected: devices[0]?.id,
+    account: { ...account }, localHost: { ...host }, darkSystem: false, reduceSystem: true,
+    appearance: { theme: 'light', solid: false, reduceMotion: true, contrast: false },
+  } });
+  window.FarLoomWorkbench = { postMessage(message) {
+    const request = JSON.parse(message);
+    requests.push(request);
+    const { action, id, password, draft } = request;
+    if (action === 'account.password') {
+      changes.push(password);
+      account.permanent = !!password;
+      account.completed = 'password';
+      account.revision++;
+    }
+    if (action === 'account.assistQuality') account.assistanceQuality = draft;
+    if (action === 'quality.apply') quality = draft;
+    reply(id);
+  } };
+
+  const wait = async (find, description) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const value = find();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error(`Not found: ${description}`);
+  };
+  const dialog = () => document.querySelector('dialog[open]');
+  const scope = () => dialog() ?? document.querySelector('.desk-shell');
+  const visible = text => wait(() => scope()?.textContent.includes(text), text);
+  const button = label => wait(() => [...scope()?.querySelectorAll('button') ?? []].find(node =>
+    (node.getAttribute('aria-label') || node.textContent.trim()) === label), label);
+  const click = async label => {
+    const control = await button(label);
+    if (control.disabled) throw new Error(`Disabled: ${label}`);
+    control.click();
+  };
+  const type = (field, value) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const enterCode = async value => {
+    const field = await wait(() => dialog()?.querySelector('input[type=password]'), 'new permanent code');
+    type(field, value);
+    return field;
+  };
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const guestField = label => [...document.querySelectorAll('.desk-form label')].find(node =>
+    node.textContent.trim() === label)?.querySelector('input');
+  const checkGuestFields = () => check(guestField('对方设备 ID')?.value === '987 654 321' &&
+    guestField('授权码')?.value === 'fixture-guest', 'The quality sheet lost the guest assistance draft');
+  const checkQuality = (...values) => check(
+    ['resolution', 'fps', 'bitrate'].every((dimension, index) =>
+      dialog()?.querySelector(`input[name="quality-${dimension}"]:checked`)?.value === values[index]),
+    `Unexpected quality selection: expected ${values.join(' / ')}`);
+  const chooseQuality = async (dimension, value) => {
+    const choice = await wait(() => dialog()?.querySelector(`input[name="quality-${dimension}"][value="${value}"]`),
+      `${dimension}: ${value}`);
+    check(!choice.disabled, `Disabled choice: ${dimension}: ${value}`);
+    choice.click();
+  };
+  const autoBitrate = () => wait(() => [...dialog()?.querySelectorAll('label') ?? []].find(node =>
+    node.textContent.trim() === '自动码率')?.querySelector('input[role=switch]'), 'automatic bitrate switch');
+
+  async function guestQuality() {
+    await click('远程协助');
+    await click('设备 ID');
+    await button('微信登录');
+    type(await wait(() => guestField('对方设备 ID'), 'guest device ID'), '987654321');
+    type(await wait(() => guestField('授权码'), 'guest authorization code'), 'fixture-guest');
+    const start = requests.length;
+    for (const apply of [false, true]) {
+      await click('画质与显示1080p · 60 fps · 20 Mbps');
+      await visible('画质与显示');
+      checkGuestFields();
+      checkQuality('1920x1080', '60', '20000');
+      check(!(await autoBitrate()).checked, 'Legacy assistance preference unexpectedly enables automatic bitrate');
+      (await autoBitrate()).click();
+      check((await autoBitrate()).checked, 'Automatic bitrate toggle did not update the assistance draft');
+      checkQuality('1920x1080', '60', '20000');
+      await chooseQuality('resolution', '2560x1440');
+      checkQuality('2560x1440', '60', '20000');
+      await chooseQuality('fps', '30');
+      checkQuality('2560x1440', '30', '20000');
+      await chooseQuality('bitrate', '30000');
+      checkQuality('2560x1440', '30', '30000');
+      check(requests.length === start, 'Changing a quality option sent a command before Apply');
+      await click(apply ? '应用' : '取消画质修改');
+      await wait(() => !dialog(), 'quality sheet closed');
+      checkGuestFields();
+    }
+    const [{ action, draft, ...rest } = {}] = requests.slice(start);
+    const expected = { width: 2560, height: 1440, fps: 30, bitrateKbps: 30000, hostAudio: false, autoBitrate: true, autoBitrateFloorKbps: 4000 };
+    check(requests.length === start + 1 && action === 'account.assistQuality' && Object.keys(rest).join() === 'id' &&
+      draft && Object.keys(draft).length === Object.keys(expected).length &&
+      Object.entries(expected).every(([key, value]) => draft[key] === value),
+      'Apply did not send exactly the guest quality settings without credentials');
+    await click('画质与显示2K · 30 fps · 30 Mbps');
+    check((await autoBitrate()).checked, 'Assistance automatic bitrate preference was not preserved');
+    await click('取消画质修改');
+    await wait(() => !dialog(), 'saved assistance quality sheet closed');
+    check(!(await button('连接电脑')).disabled, 'Preserved guest assistance draft is not ready to connect');
+  }
+
+  async function deviceQuality() {
+    const original = { width: 1920, height: 1080, fps: 60, bitrateKbps: 20000 };
+    quality = original;
+    devices = [{ id: 'device:0', name: '个人电脑', address: 'fixture.local', status: '在线' }];
+    reply();
+    const openQuality = async () => {
+      await click('管理 个人电脑 fixture.local');
+      await click('画质与显示');
+      return autoBitrate();
+    };
+    check(!(await openQuality()).checked, 'Legacy device preference unexpectedly enables automatic bitrate');
+    (await autoBitrate()).click();
+    await click('应用');
+    await wait(() => !dialog(), 'device quality saved');
+    check(requests.some(({action, draft}) => action === 'quality.apply' && draft.autoBitrate === true &&
+      Object.entries(original).every(([key, value]) => draft[key] === value)), 'Device automatic bitrate save changed the existing quality');
+    check((await openQuality()).checked, 'Device automatic bitrate preference was not restored');
+    (await autoBitrate()).click();
+    await click('应用');
+    await wait(() => !dialog(), 'device automatic bitrate opt-out saved');
+    check(quality.autoBitrate === false && Object.entries(original).every(([key, value]) => quality[key] === value),
+      'Turning automatic bitrate off changed the device quality');
+  }
+
+  async function deviceHome() {
+    const start = requests.length;
+    const label = '打开 个人电脑 的设备主页 fixture.local';
+    await click(label);
+    await button('进入桌面');
+    check(requests.length === start, 'Opening the device homepage contacted a remote device');
+    devices = [{ ...devices[0], id: 'device:1', name: '办公工作站' }];
+    reply();
+    await visible('办公工作站');
+    await click('返回全部设备');
+    const renamed = '打开 办公工作站 的设备主页 fixture.local';
+    check(document.activeElement === await button(renamed), 'Back did not restore focus to the refreshed row');
+    await click('打开 办公电脑 的设备主页 444 555 666');
+    check((await button('进入桌面')).disabled, 'Opening an offline device enabled connection');
+    document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
+    await button(renamed);
+    await click(renamed);
+    await click('进入桌面');
+    await wait(() => requests.slice(start).some(row => row.action === 'session.connect'), 'connect from device home');
+    check(requests.slice(start).map(row => row.action).join() === 'device.select,session.connect' &&
+      requests[start].device === devices[0].id, 'Launch used a stale device record or requested an extra action');
+  }
+
+  try {
+    await import('../src/main.tsx');
+    await click('本机访问');
+    await visible('设备 ID 服务尚未配置');
+    account.configured = true;
+    reply();
+    await visible('未登录');
+    await guestQuality();
+    await click('本机访问');
+    account.signed = true;
+    reply();
+    await visible('本机设备 ID');
+    await visible('临时授权码');
+    check((await button('生成')).disabled, 'Temporary code can be generated while the host is stopped');
+    await click('永久授权码未设置');
+    check((await button('设置授权码')).disabled, 'Blank code can be submitted');
+    await enterCode('fixture-first');
+    await click('设置授权码');
+    await wait(() => !dialog(), 'set complete');
+    await visible('已设置 · 未启用');
+    host.ready = host.active = true;
+    account.code = '999999';
+    reply();
+    await button('复制临时授权码');
+    check(!(await button('换一个')).disabled, 'Temporary code cannot be refreshed on a ready host');
+    await click('永久授权码已设置');
+    check((await button('更新授权码')).disabled, 'A blank update could revoke the current code');
+    await click('撤销授权码');
+    await visible('撤销永久授权码？');
+    check(document.activeElement === await button('取消'), 'Confirmation did not focus the safe action');
+    await click('取消');
+    const field = await enterCode('fixture-second');
+    check(document.activeElement === field && changes.length === 1, 'Canceled revocation changed the saved code or lost focus');
+    await click('更新授权码');
+    await wait(() => !dialog(), 'update complete');
+    await click('永久授权码已设置');
+    await click('撤销授权码');
+    check(changes.length === 2, 'Revocation was sent before confirmation');
+    await click('确认撤销');
+    await wait(() => !dialog(), 'revocation complete');
+    await button('永久授权码未设置');
+    check(JSON.stringify(changes) === JSON.stringify(['fixture-first', 'fixture-second', '']), 'Unexpected changes to the permanent code');
+    account.fresh = true;
+    account.devices = [
+      { id: account.id, name: '本机', self: true, online: true, access: true },
+      { id: '111222333', name: '办公电脑', online: true, access: true },
+      { id: '444555666', name: '办公电脑', online: false, access: true },
+    ];
+    reply();
+    await click('我的设备');
+    await visible('微信账号设备');
+    await visible('设备 ID 111 222 333');
+    await visible('设备 ID 444 555 666');
+    check(!(await button('连接 办公电脑 111 222 333')).disabled && (await button('连接 办公电脑 444 555 666')).disabled,
+      'Same-name devices do not distinguish online and offline status');
+    await deviceQuality();
+    await deviceHome();
+    result.dataset.result = 'passed';
+  } catch (error) {
+    result.textContent = error.message;
+    result.dataset.result = 'failed';
+  }
+</script>
+</html>

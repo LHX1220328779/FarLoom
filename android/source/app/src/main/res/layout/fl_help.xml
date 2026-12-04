@@ -1,0 +1,29 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:fillViewport="true" android:background="@color/fl_canvas">
+    <view class="com.limelight.ui.FarLoomUi$PageColumn" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:paddingTop="@dimen/fl_top_space" android:paddingBottom="24dp">
+        <FrameLayout android:layout_width="48dp" android:layout_height="48dp" android:background="@drawable/fl_glass_nav">
+            <ImageButton android:id="@+id/flHelpBack" style="@style/FlBarIcon" android:layout_width="match_parent" android:layout_height="match_parent"
+                android:src="@drawable/fl_ic_back" android:contentDescription="@string/fl_back" android:tooltipText="@string/fl_back" />
+        </FrameLayout>
+        <TextView style="@style/FlTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/fl_top_space" android:text="@string/fl_help" />
+        <TextView style="@style/FlTopicTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="18dp" android:text="@string/fl_guide_host" />
+        <TextView style="@style/FlBody" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/fl_guide_host_body" />
+        <TextView style="@style/FlTopicTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="18dp" android:text="@string/fl_guide_lan" />
+        <TextView style="@style/FlBody" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/fl_guide_lan_body" />
+        <TextView style="@style/FlTopicTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="18dp" android:text="@string/fl_guide_remote" />
+        <TextView style="@style/FlBody" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/fl_guide_remote_body" />
+        <TextView style="@style/FlTopicTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="18dp" android:text="@string/fl_guide_pin" />
+        <TextView style="@style/FlBody" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/fl_guide_pin_body" />
+        <TextView style="@style/FlTopicTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="18dp" android:text="@string/fl_guide_quality" />
+        <TextView style="@style/FlBody" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/fl_guide_quality_body" />
+        <Button android:id="@+id/flHelpAdd" style="@style/FlPrimary" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:text="@string/fl_add_by_address" />
+    </view>
+</ScrollView>

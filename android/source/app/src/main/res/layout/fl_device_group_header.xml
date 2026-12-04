@@ -1,0 +1,4 @@
+<TextView xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/flDeviceGroupHeading"
+    style="@style/FlSection" android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:paddingStart="6dp" android:paddingEnd="6dp" android:paddingTop="10dp" android:paddingBottom="2dp"
+    android:importantForAccessibility="yes" />

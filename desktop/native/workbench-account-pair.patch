@@ -1,0 +1,33 @@
+--- a/app/cli/farloombridge.cpp
++++ b/app/cli/farloombridge.cpp
+@@ -760,7 +760,13 @@
+         throw std::runtime_error("Invalid pairing HTTPS port");
+     if (host.pairState == NvComputer::PS_PAIRED)
+         throw GfeHttpResponseException(409, "Host reports an existing pairing; no identity was replaced");
+-    if (host.currentGameId)
++    const auto expectedLeaf = qgetenv("FARLOOM_PAIR_HOST_LEAF");
++    const auto expectedUuid = qgetenv("FARLOOM_PAIR_HOST_UUID");
++    const bool enrolled = !expectedLeaf.isEmpty() && expectedLeaf.size() == 64 &&
++        QByteArray::fromHex(expectedLeaf).toHex() == expectedLeaf && expectedUuid == host.uuid.toUtf8();
++    if ((!expectedLeaf.isEmpty() || !expectedUuid.isEmpty()) && !enrolled)
++        throw GfeHttpResponseException(409, "The registered host identity has changed");
++    if (host.currentGameId && !enrolled)
+         throw GfeHttpResponseException(409, "Host is busy; finish its current session before first pairing");
+     for (const auto &existing : saved)
+         if (existing.uuid.compare(host.uuid, Qt::CaseInsensitive) == 0)
+@@ -772,12 +778,15 @@
+     writer.publish({{"request_id", arguments.requestId},
+                     {"state", "pairing_pin"},
+                     {"host_uuid", host.uuid},
++                    {"client_leaf", QString::fromLatin1(QCryptographicHash::hash(IdentityManager::get()->getCertificate(), QCryptographicHash::Sha256).toHex())},
+                     {"pin", pin},
+                     {"host_verified", false}});
+     NvPairingManager manager(&host, &controls.cancelled);
+     const auto paired = manager.pair(host.appVersion, pin, host.serverCert);
+     if (paired != NvPairingManager::PAIRED)
+         throw GfeHttpResponseException(401, "Pairing was not approved or its PIN did not match");
++    if (enrolled && host.serverCert.digest(QCryptographicHash::Sha256).toHex() != expectedLeaf)
++        throw GfeHttpResponseException(403, "The host certificate does not match this enrollment");
+     NvHTTP authenticated(host.manualAddress, host.activeHttpsPort, host.serverCert,
+                          !host.isNvidiaServerSoftware);
+     authenticated.setAuthenticatedMode(host.uuid, &controls.cancelled);

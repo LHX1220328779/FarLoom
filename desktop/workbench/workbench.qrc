@@ -1,0 +1,6 @@
+<RCC>
+  <qresource prefix="/workbench">
+    <file alias="index.html">../../frontend/workbench/dist/host/workbench/index.html</file>
+    <file alias="THIRD-PARTY-NOTICES.txt">../../frontend/workbench/dist/host/workbench/THIRD-PARTY-NOTICES.txt</file>
+  </qresource>
+</RCC>

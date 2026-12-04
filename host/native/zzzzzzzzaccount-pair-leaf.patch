@@ -1,0 +1,30 @@
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -171,6 +171,7 @@
+     std::string id;  ///< Unguessable approval identifier.
+     std::string name;  ///< Untrusted device name reported by the pairing client.
+     std::string address;  ///< Network address from which the request originated.
++    std::string client_leaf;  ///< SHA-256 of the submitted PEM bytes, for broker-approved pairing only.
+   };
+ 
+   /**
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -665,6 +665,7 @@
+         .id = sess->async_insert_pin.id,
+         .name = sess->async_insert_pin.device_name,
+         .address = sess->async_insert_pin.address,
++        .client_leaf = util::hex_vec(crypto::hash(sess->client.cert), true),
+       });
+     }
+     return result;
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -1757,6 +1757,7 @@
+         {"id", pairing.id},
+         {"name", pairing.name},
+         {"address", pairing.address},
++        {"client_leaf", pairing.client_leaf},
+       });
+     }
+     send_response(response, output_tree);

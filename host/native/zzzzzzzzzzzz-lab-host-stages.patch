@@ -1,0 +1,390 @@
+--- /dev/null
++++ b/src/platform/linux/host_stages.h
+@@ -0,0 +1,125 @@
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <locale>
++#include <sstream>
++#include <string_view>
++
++#include "src/logging.h"
++
++namespace platf {
++  class display_t;
++}
++
++namespace farloom_host_stages {
++  using clock = std::chrono::steady_clock;
++  using time_point = clock::time_point;
++
++  inline bool enabled() {
++    static const bool selected = [] {
++      const auto *value = std::getenv("FARLOOM_LAB_HOST_STAGES");
++      return value && std::string_view {value} == "1";
++    }();
++    return selected;
++  }
++
++  inline bool target(int width, int height, int fps, int depth, int chroma) {
++    return width == 3840 && height == 2160 && fps == 120 && depth == 0 && chroma == 0;
++  }
++
++  bool capture_selected(const platf::display_t &display);
++
++  inline std::uint64_t us(clock::duration elapsed) {
++    return static_cast<std::uint64_t>(std::max<std::int64_t>(
++      0, std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
++  }
++
++  struct timing {
++    std::uint64_t count {};
++    std::uint64_t sum_us {};
++    std::uint64_t max_us {};
++
++    void add(clock::duration elapsed) {
++      const auto value = us(elapsed);
++      ++count;
++      sum_us += value;
++      max_us = std::max(max_us, value);
++    }
++
++    void append(std::ostream &out, std::string_view name) const {
++      out << ' ' << name << "_n=" << count << ' ' << name << "_sum_us=" << sum_us
++          << ' ' << name << "_max_us=" << max_us;
++    }
++  };
++
++  template<class fields_t>
++  void emit(std::string_view stage, fields_t &fields, time_point end) {
++    if (end - fields.start < std::chrono::seconds {1}) {
++      return;
++    }
++    std::ostringstream row;
++    row.imbue(std::locale::classic());
++    row << "FARLOOM_HOST_STAGES v=1 stage=" << stage
++        << " end_monotonic_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count()
++        << " window_us=" << us(end - fields.start);
++    fields.append(row);
++    BOOST_LOG(info) << row.str();
++    fields = {};
++    fields.start = end;
++  }
++
++  struct capture_window {
++    time_point start {};
++    std::uint64_t ticks {};
++    std::uint64_t reanchors {};
++    std::uint64_t slot_replacements {};
++    timing pace_late, pool_acquire, shm_reply, cursor;
++
++    void append(std::ostream &out) const {
++      out << " ticks=" << ticks << " reanchors=" << reanchors << " slot_replacements=" << slot_replacements;
++      pace_late.append(out, "pace_late");
++      pool_acquire.append(out, "pool_acquire");
++      shm_reply.append(out, "shm_reply");
++      cursor.append(out, "cursor");
++    }
++  };
++
++  struct convert_window {
++    time_point start {};
++    timing capture_age, upload_api, kernel_enqueue;
++
++    void append(std::ostream &out) const {
++      capture_age.append(out, "capture_age");
++      upload_api.append(out, "upload_api");
++      kernel_enqueue.append(out, "kernel_enqueue");
++    }
++  };
++
++  struct codec_window {
++    time_point start {};
++    std::uint64_t new_frames {};
++    std::uint64_t reused_frames {};
++    std::uint64_t output_packets {};
++    std::uint64_t matching_packets {};
++    timing send_api, receive_api, matching_ready, publish_api;
++
++    void append(std::ostream &out) const {
++      out << " new_frames=" << new_frames << " reused_frames=" << reused_frames
++          << " output_packets=" << output_packets << " matching_packets=" << matching_packets;
++      send_api.append(out, "send_api");
++      receive_api.append(out, "receive_api");
++      matching_ready.append(out, "matching_ready");
++      publish_api.append(out, "publish_api");
++    }
++  };
++
++  struct encoder_windows {
++    convert_window convert;
++    codec_window codec;
++  };
++
++  inline thread_local encoder_windows *active_encoder = nullptr;
++}
+--- a/src/platform/linux/x11grab.cpp
++++ b/src/platform/linux/x11grab.cpp
+@@ -25,4 +25,5 @@
+ #include "cuda.h"
+ #include "graphics.h"
++#include "host_stages.h"
+ #include "misc.h"
+ #include "src/config.h"
+@@ -775,5 +776,7 @@
+     shm_id_t shm_id;  ///< Shm ID.
+ 
+     shm_data_t data;  ///< Attached SysV shared-memory data used by XShm.
++    bool stage_capture {};
++    farloom_host_stages::capture_window stages;
+ 
+     /**
+@@ -788,11 +791,24 @@
+     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+       auto next_frame = std::chrono::steady_clock::now();
++      if (stage_capture) {
++        stages = {};
++        stages.start = next_frame;
++      }
+ 
+       sleep_overshoot_logger.reset();
+ 
+       while (true) {
++        const auto target = next_frame;
+         platf::handle_pacing(next_frame, delay, sleep_overshoot_logger);
++        if (stage_capture) {
++          ++stages.ticks;
++          stages.reanchors += next_frame != target + delay;
++          stages.pace_late.add(farloom_host_stages::clock::now() - target);
++        }
+ 
+         std::shared_ptr<platf::img_t> img_out;
+         auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor);
++        if (stage_capture && status == platf::capture_e::ok) {
++          farloom_host_stages::emit("capture", stages, farloom_host_stages::clock::now());
++        }
+         switch (status) {
+@@ -830,22 +846,34 @@
+      */
+     capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
+       if (auto status = layout_status(); status != capture_e::ok) {
+         return status;
+       } else {
++        using stage_clock = farloom_host_stages::clock;
++        const auto pool_begin = stage_capture ? stage_clock::now() : stage_clock::time_point {};
+         if (!pull_free_image_cb(img_out)) return capture_e::interrupted;
++        if (stage_capture) {
++          stages.pool_acquire.add(stage_clock::now() - pool_begin);
++        }
+         auto &image = static_cast<shm_img_t &>(*img_out);
+         // The image pool tracks img_t references, while a converter can retain
+         // an AVBuffer independently. Never overwrite that retained storage.
+         if (!av_buffer_is_writable(image.pixels.get())) {
+           auto replacement = std::static_pointer_cast<shm_img_t>(alloc_img());
+           if (!replacement) return capture_e::error;
++          if (stage_capture) {
++            ++stages.slot_replacements;
++          }
+           image.pixels = std::move(replacement->pixels);
+           image.segment = replacement->segment;
+           image.data = image.pixels->data;
+         }
++        const auto request_begin = stage_capture ? stage_clock::now() : stage_clock::time_point {};
+         auto img_cookie = xcb::shm_get_image_unchecked(xcb.get(), display->root, offset_x, offset_y, width, height, ~0, XCB_IMAGE_FORMAT_Z_PIXMAP, image.segment, 0);
+         auto frame_timestamp = std::chrono::steady_clock::now();
+ 
+         xcb_img_t img_reply {xcb::shm_get_image_reply(xcb.get(), img_cookie, nullptr)};
++        if (stage_capture) {
++          stages.shm_reply.add(stage_clock::now() - request_begin);
++        }
+         if (!img_reply) {
+           BOOST_LOG(error) << "Could not get image reply"sv;
+@@ -858,8 +886,12 @@
+         // The server completed this image's exclusive buffer. No staging copy.
+         img_out->frame_timestamp = frame_timestamp;
+ 
+         if (cursor) {
++          const auto cursor_begin = stage_capture ? stage_clock::now() : stage_clock::time_point {};
+           blend_cursor(shm_xdisplay.get(), *img_out, offset_x, offset_y);
++          if (stage_capture) {
++            stages.cursor.add(stage_clock::now() - cursor_begin);
++          }
+         }
+ 
+         return capture_e::ok;
+@@ -974,6 +1006,9 @@
+       if (detach_error || xcb::connection_has_error(xcb.get())) return -1;
+       shmdt(data.data);
+       data.data = (void *) -1;
++      stage_capture = farloom_host_stages::enabled() && mem_type == mem_type_e::cuda &&
++                      width == config.width && height == config.height &&
++                      farloom_host_stages::target(width, height, config.framerate, config.dynamicRange, config.chromaSamplingType);
+       BOOST_LOG(info) << "X11 capture: per-frame shared storage, no staging copy";
+       return 0;
+     }
+@@ -983,6 +1018,14 @@
+     std::size_t frame_size() const {
+       return static_cast<std::size_t>(width) * height * 4;
+     }
+   };
++}
++
++bool farloom_host_stages::capture_selected(const platf::display_t &display) {
++  const auto *shm = dynamic_cast<const platf::shm_attr_t *>(&display);
++  return shm && shm->stage_capture;
++}
++
++namespace platf {
+ 
+   /**
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -20,4 +20,5 @@
+ // local includes
+ #include "cuda.h"
+ #include "graphics.h"
++#include "host_stages.h"
+ #include "src/logging.h"
+@@ -298,5 +299,20 @@
+     int convert(platf::img_t &img) override {
+       if (is_yuv444) {
+         return sws.load_ram(img, tex.array) || sws.convert_yuv444(frame->data[0], frame->data[1], frame->data[2], frame->linesize[0], tex_obj(tex), stream.get());
+       }
++      if (auto *stages = farloom_host_stages::active_encoder) {
++        using stage_clock = farloom_host_stages::clock;
++        const auto upload_begin = stage_clock::now();
++        const auto result = sws.load_ram(img, tex.array);
++        const auto uploaded = stage_clock::now();
++        if (result) {
++          stages->convert.upload_api.add(uploaded - upload_begin);
++          return 1;
++        }
++        const auto kernel_result = sws.convert_nv12(frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], tex_obj(tex), stream.get());
++        const auto enqueued = stage_clock::now();
++        stages->convert.upload_api.add(uploaded - upload_begin);
++        stages->convert.kernel_enqueue.add(enqueued - uploaded);
++        return kernel_result != 0;
++      }
+       return sws.load_ram(img, tex.array) || sws.convert_nv12(frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], tex_obj(tex), stream.get());
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -38,5 +38,8 @@
+ #ifdef SUNSHINE_BUILD_X11
+   #include "platform/linux/x11grab.h"
+ #endif
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++  #include "platform/linux/host_stages.h"
++#endif
+ 
+ #ifdef _WIN32
+@@ -1893,7 +1896,23 @@
+     auto &sps = session.sps;
+     auto &vps = session.vps;
+ 
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++    using stage_clock = farloom_host_stages::clock;
++    auto *stages = farloom_host_stages::active_encoder;
++    const auto send_begin = stages ? stage_clock::now() : stage_clock::time_point {};
++    auto emit_codec = util::fail_guard([stages] {
++      if (stages) {
++        farloom_host_stages::emit("codec", stages->codec, stage_clock::now());
++      }
++    });
++#endif
+     // send the frame to the encoder
+     auto ret = avcodec_send_frame(ctx.get(), frame);
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++    if (stages) {
++      stages->codec.send_api.add(stage_clock::now() - send_begin);
++      ++(frame_timestamp ? stages->codec.new_frames : stages->codec.reused_frames);
++    }
++#endif
+     if (ret < 0) {
+       char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
+@@ -1906,11 +1925,30 @@
+       auto packet = std::make_unique<packet_raw_avcodec>();
+       auto av_packet = packet.get()->av_packet;
+ 
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++      const auto receive_begin = stages ? stage_clock::now() : stage_clock::time_point {};
++#endif
+       ret = avcodec_receive_packet(ctx.get(), av_packet);
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++      const auto received = stages ? stage_clock::now() : stage_clock::time_point {};
++      if (stages) {
++        stages->codec.receive_api.add(received - receive_begin);
++      }
++#endif
+       if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+         return 0;
+       } else if (ret < 0) {
+         return ret;
+       }
++
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++      if (stages) {
++        ++stages->codec.output_packets;
++        if (av_packet && av_packet->pts == frame_nr) {
++          ++stages->codec.matching_packets;
++          stages->codec.matching_ready.add(received - send_begin);
++        }
++      }
++#endif
+ 
+       if (av_packet->flags & AV_PKT_FLAG_KEY) {
+@@ -1953,6 +1991,11 @@
+       packet->channel_data = channel_data;
+       packet->encoder_bitrate_kbps = static_cast<int>(ctx->bit_rate / 1000);
+       packets->raise(std::move(packet));
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++      if (stages) {
++        stages->codec.publish_api.add(stage_clock::now() - received);
++      }
++#endif
+     }
+ 
+     return 0;
+@@ -2546,5 +2589,20 @@
+       }
+     }
+ 
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++    using stage_clock = farloom_host_stages::clock;
++    std::optional<farloom_host_stages::encoder_windows> stage_windows;
++    if (live_rate && farloom_host_stages::enabled() &&
++        farloom_host_stages::target(config.width, config.height, config.framerate, config.dynamicRange, config.chromaSamplingType) &&
++        farloom_host_stages::capture_selected(*disp)) {
++      auto &windows = stage_windows.emplace();
++      windows.convert.start = windows.codec.start = stage_clock::now();
++      farloom_host_stages::active_encoder = &windows;
++    }
++    auto reset_stages = util::fail_guard([] {
++      farloom_host_stages::active_encoder = nullptr;
++    });
++#endif
++
+     while (true) {
+       bool requested_idr_frame = false;
+@@ -2574,9 +2632,19 @@
+       if (!requested_idr_frame || images->peek()) {
+         if (auto img = images->pop(max_frametime)) {
+           frame_timestamp = img->frame_timestamp;
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++          if (stage_windows && frame_timestamp) {
++            stage_windows->convert.capture_age.add(stage_clock::now() - *frame_timestamp);
++          }
++#endif
+           if (session->convert(*img)) {
+             BOOST_LOG(error) << "Could not convert image"sv;
+             return fail_stream();
+           }
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++          if (stage_windows) {
++            farloom_host_stages::emit("convert", stage_windows->convert, stage_clock::now());
++          }
++#endif
+         } else if (!images->running()) {
+           break;

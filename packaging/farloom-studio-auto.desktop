@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=FarLoom Studio Auto
+Name[zh_CN]=远岚工作台 Auto
+Exec=farloom-studio-auto
+Terminal=false
+Categories=Network;RemoteAccess;

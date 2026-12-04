@@ -1,0 +1,12 @@
+#!/usr/bin/python3 -I
+"""Identical source-tree and installed entry point; never import from the shell cwd."""
+import sys
+from pathlib import Path
+
+here = Path(__file__).resolve().parents[1]
+installed = here / "lib/farloom"
+root = installed if (installed / "farloom/cli.py").is_file() else here
+sys.path.insert(0, str(root))
+from farloom.cli import main
+
+raise SystemExit(main())

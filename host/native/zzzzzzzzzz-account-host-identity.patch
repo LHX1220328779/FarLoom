@@ -1,0 +1,107 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -489,6 +489,7 @@ int main(int argc, char *argv[]) {
+     return lifetime::desired_exit_code;
+   }
+ 
++  nvhttp::initialize_state();
+   std::jthread httpThread {nvhttp::start};
+   std::jthread configThread {confighttp::start};
+   std::jthread rtspThread {rtsp_stream::start};
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -71,6 +71,9 @@ namespace nvhttp {
+    */
+   constexpr auto PAIRING_SESSION_TIMEOUT = std::chrono::minutes {5};
+ 
++  /** @brief Load paired clients and persist a new host identity before opening listeners. */
++  void initialize_state();
++
+   /**
+    * @brief Start the nvhttp server.
+    * @examples
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -10,6 +10,7 @@
+ #include <chrono>
+ #include <filesystem>
+ #include <format>
++#include <fstream>
+ #include <mutex>
+ #include <string>
+ #include <utility>
+@@ -398,9 +399,43 @@ namespace nvhttp {
+     return true;
+   }
+ 
+-  void load_state() {
++  static void persist_host_identity() {
++    const fs::path state = config::nvhttp.file_state;
++    auto temporary = state;
++    temporary += "."s + http::unique_id + ".tmp";
++    bool created = false;
++    try {
++      auto data = nlohmann::ordered_json::object();
++      const auto existing = fs::symlink_status(state);
++      if (fs::exists(existing)) {
++        if (!fs::is_regular_file(existing)) return;
++        std::ifstream input(state, std::ios::binary);
++        input >> data;
++      }
++      if (!data.is_object()) return;
++      const auto root = data.find("root");
++      if (root != data.end() && (!root->is_object() || root->contains("uniqueid") || root->contains("devices") || root->contains("named_devices"))) return;
++      data["root"]["uniqueid"] = http::unique_id;
++      if (fs::exists(fs::symlink_status(temporary))) return;
++      std::ofstream output(temporary, std::ios::binary);
++      created = output.is_open();
++      output.exceptions(std::ios::badbit | std::ios::failbit);
++      output << data.dump(2) << '\n';
++      output.close();
++      fs::rename(temporary, state);
++    } catch (const std::exception &) {
++      if (created) {
++        std::error_code ignored;
++        fs::remove(temporary, ignored);
++      }
++      BOOST_LOG(error) << "Could not persist the GameStream host identity"sv;
++    }
++  }
++
++  void load_state(bool persist_generated = false) {
+     if (!fs::exists(config::nvhttp.file_state)) {
+       BOOST_LOG(info) << "File "sv << config::nvhttp.file_state << " doesn't exist"sv;
+       http::unique_id = uuid_util::uuid_t::generate().string();
++      if (persist_generated) persist_host_identity();
+       return;
+     }
+@@ -417,6 +452,7 @@ namespace nvhttp {
+     if (!unique_id_p) {
+       // This file doesn't contain moonlight credentials
+       http::unique_id = uuid_util::uuid_t::generate().string();
++      if (persist_generated) persist_host_identity();
+       return;
+     }
+     http::unique_id = std::move(*unique_id_p);
+@@ -1687,6 +1723,10 @@ namespace nvhttp {
+    */
+   std::pair<bool, std::string> get_client_status(const std::string_view cert_pem);
+ 
++  void initialize_state() {
++    if (!config::sunshine.flags[config::flag::FRESH_STATE]) load_state(true);
++  }
++
+   void start() {
+     platf::set_thread_name("nvhttp");
+     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+@@ -1696,10 +1736,6 @@ namespace nvhttp {
+     auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+ 
+     bool clean_slate = config::sunshine.flags[config::flag::FRESH_STATE];
+ 
+-    if (!clean_slate) {
+-      load_state();
+-    }
+-
+     auto pkey = file_handler::read_file(config::nvhttp.pkey.c_str());
+     auto cert = file_handler::read_file(config::nvhttp.cert.c_str());

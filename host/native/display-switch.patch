@@ -1,0 +1,189 @@
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 8e33cad..b34be15 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -38,6 +38,9 @@
+ #include "utility.h"
+ #include "uuid.h"
+ #include "video.h"
++#ifdef SUNSHINE_BUILD_X11
++#include "platform/linux/x11grab.h"
++#endif
+ 
+ using namespace std::literals;
+ 
+@@ -1266,6 +1269,32 @@ namespace nvhttp {
+     tree.put("root.currentgame", current_appid);
+     tree.put("root.state", current_appid > 0 ? "SUNSHINE_SERVER_BUSY" : "SUNSHINE_SERVER_FREE");
+ 
++#ifdef SUNSHINE_BUILD_X11
++    // Expose display identities only through the paired client's existing TLS channel.
++    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
++      auto display_args = request->parse_query_string();
++      auto display_request = display_args.find("farloom_displays");
++      if (config::video.capture == "x11" && display_request != display_args.end() && display_request->second == "1") {
++        pt::ptree displays;
++        displays.put("<xmlattr>.version", 1);
++        const auto active = rtsp_stream::session_count() > 0 ? video::active_capture_output() : std::string {};
++        const auto outputs = platf::x11::display_inventory();
++        for (std::size_t index = 0; index < outputs.size() && index < 12; ++index) {
++          const auto &output = outputs[index];
++          pt::ptree display;
++          display.put("id", output.id);
++          display.put("name", output.id);
++          display.put("index", index);
++          display.put("width", output.width);
++          display.put("height", output.height);
++          display.put("current", output.id == active ? 1 : 0);
++          displays.push_back(std::make_pair("Display", std::move(display)));
++        }
++        tree.add_child("root.FarLoomDisplays", displays);
++      }
++    }
++#endif
++
+     std::ostringstream data;
+ 
+     pt::write_xml(data, tree);
+diff --git a/src/platform/common.h b/src/platform/common.h
+index 325f913..f6309ac 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -791,6 +791,7 @@ namespace platf {
+     int height {0};  ///< Height of the captured display in physical pixels.
+     int logical_width {0};  ///< Width of the captured display after display scaling.
+     int logical_height {0};  ///< Height of the captured display after display scaling.
++    std::string capture_output;  ///< Stable output identity, when supplied by the capture backend.
+ 
+   protected:
+     // collect capture timing data (at loglevel debug)
+diff --git a/src/platform/linux/x11grab.cpp b/src/platform/linux/x11grab.cpp
+index a14b3b6..616c123 100644
+--- a/src/platform/linux/x11grab.cpp
++++ b/src/platform/linux/x11grab.cpp
+@@ -540,7 +540,12 @@ namespace platf {
+         height = crt_info->height;
+         offset_x = crt_info->x;
+         offset_y = crt_info->y;
++        capture_output = result->name;
+       } else {
++        if (!display_name.empty()) {
++          BOOST_LOG(error) << "Selected display is unavailable; refusing whole-desktop fallback: "sv << display_name;
++          return -1;
++        }
+         BOOST_LOG(warning) << "Couldn't get info for requested display ["sv << display_name << "], defaulting to recording entire virtual desktop"sv;
+         width = xattr.width;
+         height = xattr.height;
+@@ -926,7 +931,7 @@ namespace platf {
+    *
+    * @return X11 display names, or an empty list when X11 probing fails.
+    */
+-  std::vector<std::string> x11_display_names() {
++  std::vector<x11::display_info_t> x11::display_inventory() {
+     if (load_x11() || load_xcb()) {
+       BOOST_LOG(error) << "Couldn't init x11 libraries"sv;
+ 
+@@ -944,16 +949,25 @@ namespace platf {
+     screen_res_t screenr {x11::rr::GetScreenResources(xdisplay.get(), xwindow)};
+     int output = screenr->noutput;
+ 
+-    std::vector<std::string> names;
+-    int monitor = 0;
++    std::vector<x11::display_info_t> displays;
+     for (int x = 0; x < output; ++x) {
+       output_info_t out_info {x11::rr::GetOutputInfo(xdisplay.get(), screenr.get(), screenr->outputs[x])};
+-      if (out_info) {
+-        BOOST_LOG(info) << "Detected display: "sv << out_info->name << " (id: "sv << monitor++ << ")"sv << out_info->name << " connected: "sv << (out_info->connection == RR_Connected);
+-        names.emplace_back(out_info->name);
++      if (out_info && out_info->connection == RR_Connected && out_info->crtc) {
++        crtc_info_t crtc {x11::rr::GetCrtcInfo(xdisplay.get(), screenr.get(), out_info->crtc)};
++        if (crtc && crtc->width && crtc->height) {
++          displays.push_back({out_info->name, static_cast<int>(crtc->width), static_cast<int>(crtc->height)});
++        }
+       }
+     }
+ 
++    return displays;
++  }
++
++  std::vector<std::string> x11_display_names() {
++    std::vector<std::string> names;
++    for (const auto &display : x11::display_inventory()) {
++      names.push_back(display.id);
++    }
+     return names;
+   }
+ 
+diff --git a/src/platform/linux/x11grab.h b/src/platform/linux/x11grab.h
+index fd53c0f..f987445 100644
+--- a/src/platform/linux/x11grab.h
++++ b/src/platform/linux/x11grab.h
+@@ -19,6 +19,15 @@ namespace egl {
+ }
+ 
+ namespace platf::x11 {
++  struct display_info_t {
++    std::string id;
++    int width;
++    int height;
++  };
++
++  /** Connected, enabled outputs in the same order as the capture selector. */
++  std::vector<display_info_t> display_inventory();
++
+   struct cursor_ctx_raw_t;
+   /**
+    * @brief Release cursor context resources.
+diff --git a/src/video.cpp b/src/video.cpp
+index 843a19a..1d7d6f0 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -1468,6 +1468,19 @@ namespace video {
+   };
+ 
+   static encoder_t *chosen_encoder;
++  static std::mutex capture_output_mutex;
++  static std::string capture_output_name;
++
++  std::string active_capture_output() {
++    std::lock_guard lock {capture_output_mutex};
++    return capture_output_name;
++  }
++
++  static void confirm_capture_output(const platf::display_t &display) {
++    std::lock_guard lock {capture_output_mutex};
++    capture_output_name = display.capture_output;
++  }
++
+   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
+   int active_av1_mode;  ///< AV1 mode selected by the most recent encoder probe.
+   bool last_encoder_probe_supported_ref_frames_invalidation = false;  ///< Whether the last probe found reference-frame invalidation support.
+@@ -2669,6 +2682,7 @@ namespace video {
+     }
+ 
+     encode_session.session = std::move(session);
++    confirm_capture_output(*disp);
+ 
+     return encode_session;
+   }
+@@ -2930,6 +2944,7 @@ namespace video {
+ 
+       // absolute mouse coordinates require that the dimensions of the screen are known
+       touch_port_event->raise(make_port(display.get(), config));
++      confirm_capture_output(*display);
+ 
+       // Update client with our current HDR display state
+       hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
+diff --git a/src/video.h b/src/video.h
+index 63f3cf5..0ee0975 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -22,6 +22,8 @@ extern "C" {
+ struct AVPacket;
+ 
+ namespace video {
++  /** Output for which a stream encoder and input viewport have been prepared. */
++  std::string active_capture_output();
+ 
+   /**
+    * @brief Encoding configuration requested by a remote client.

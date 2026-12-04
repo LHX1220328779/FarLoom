@@ -1,0 +1,10 @@
+{
+  "purpose": "Local package assembly only; not installed in the product runtime",
+  "patchelf": {
+    "version": "0.14.3-1",
+    "architecture": "amd64",
+    "filename": "patchelf_0.14.3-1_amd64.deb",
+    "sha256": "357b874f4490c657195dcd5b8f3ec5b8bcd32710eb008347af972ad9002cf7a4",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/p/patchelf/patchelf_0.14.3-1_amd64.deb"
+  }
+}

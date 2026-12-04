@@ -1,0 +1,199 @@
+{
+  "format": 1,
+  "platform": "Ubuntu 22.04 amd64",
+  "upstream": {
+    "repository": "https://github.com/LizardByte/Sunshine.git",
+    "commit": "63d35f702ee9e362e43263742981836ec0710384",
+    "submodules": {
+      "third-party/build-deps": "a1fe2841cbc0d8c4501a1006d2d1cb88f219cc8c",
+      "third-party/glad": "73db193f853e2ee079bf3ca8a64aa2eaf6459043",
+      "third-party/libdisplaydevice": "6e9722f89103320c948dc1199066c9e17a69e88a",
+      "third-party/libvirtualhid": "53e1a949fc0784af716b782ddfa6c647cafd1f05",
+      "third-party/lizardbyte-common": "f9d91e1d29b7473f58e43acde4579da4e56c4abe",
+      "third-party/moonlight-common-c": "62e066388f1a1b133e0bee947b9a374311a3354b",
+      "third-party/moonlight-common-c/enet": "aca87840b57f045a1f7f9299e4b1b9b8e2a5e2f1",
+      "third-party/moonlight-common-c/nanors": "b1e3c22ca0cdc0bb83e3cd6ed1a2fc77869ed99a",
+      "third-party/Simple-Web-Server": "546895a93a29062bb178367b46c7afb72da9881e"
+    }
+  },
+  "existing_development_dependencies_sha256": "32a5a8b7f6ec2e23aa580c0fdc09e6e13094f346d11c190ee0fa08cc04ccda0c",
+  "cuda_compute": "optional-static",
+  "archives": [
+    {
+      "file": "cpp-13-x86-64-linux-gnu_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "url": "https://ppa.launchpadcontent.net/ubuntu-toolchain-r/test/ubuntu/pool/main/g/gcc-13/cpp-13-x86-64-linux-gnu_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "sha256": "0cc91e69686ff380d1253b599e2c0476903eba38de28003f7279a80fc5d26b19",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "g++-13-x86-64-linux-gnu_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "url": "https://ppa.launchpadcontent.net/ubuntu-toolchain-r/test/ubuntu/pool/main/g/gcc-13/g++-13-x86-64-linux-gnu_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "sha256": "ad9aecdf198e5dcee502947ce4d1666123de96e5c74c420d3f58c6fcc3dc41fe",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "gcc-13-x86-64-linux-gnu_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "url": "https://ppa.launchpadcontent.net/ubuntu-toolchain-r/test/ubuntu/pool/main/g/gcc-13/gcc-13-x86-64-linux-gnu_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "sha256": "43356b3c9d84900249a72cb67d88c21212dd190fafc156583d31ecc5794fcf7e",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libgcc-13-dev_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "url": "https://ppa.launchpadcontent.net/ubuntu-toolchain-r/test/ubuntu/pool/main/g/gcc-13/libgcc-13-dev_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "sha256": "3f503a7dcd64fed748eab5e362d8363f79f58a87299fec5e19f6ac4b00b78481",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libstdc++-13-dev_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "url": "https://ppa.launchpadcontent.net/ubuntu-toolchain-r/test/ubuntu/pool/main/g/gcc-13/libstdc++-13-dev_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "sha256": "2fbb140dab8dc48cce6b261dc53548f76576e2e9d0b5dda7736e1481564f538e",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libevdev-dev_1.12.1+dfsg-1_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/libe/libevdev/libevdev-dev_1.12.1%2bdfsg-1_amd64.deb",
+      "sha256": "2154572a78df1c6a4c0c572a4566044a1cab44e7061fd84c7e789e0bfe3b0fc7",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libevdev2_1.12.1+dfsg-1_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/libe/libevdev/libevdev2_1.12.1%2bdfsg-1_amd64.deb",
+      "sha256": "78895bf7fc3506bcf2e8aca1f2c777075c00365d2a7934033352b90d5447b86d",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libminiupnpc-dev_2.2.3-1build1_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/m/miniupnpc/libminiupnpc-dev_2.2.3-1build1_amd64.deb",
+      "sha256": "a4bae481285dbd07859fba6dd37b96c4454c918f6f7015e5dc481d8d53678ca1",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libminiupnpc17_2.2.3-1build1_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/m/miniupnpc/libminiupnpc17_2.2.3-1build1_amd64.deb",
+      "sha256": "3431052123068697448c7b644f040bec836b65b7c1fa4a80b652957269dc8bac",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libnuma-dev_2.0.14-3ubuntu2_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/n/numactl/libnuma-dev_2.0.14-3ubuntu2_amd64.deb",
+      "sha256": "d127bf32ebc3459645bd07fb18dd24f5780f405009589383c533f97d2727643b",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libnuma1_2.0.14-3ubuntu2_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/n/numactl/libnuma1_2.0.14-3ubuntu2_amd64.deb",
+      "sha256": "0721c89001fbbd1ada23e89da5d60e762763c1a7b3dc814a2e9a518480a8043d",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libcap-dev_1%3a2.44-1ubuntu0.22.04.3_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/libc/libcap2/libcap-dev_2.44-1ubuntu0.22.04.3_amd64.deb",
+      "sha256": "5c733a6f0d9e438763ab123e15b26113efc391ced3a785e20e8723c5b354aefc",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libcap2_1%3a2.44-1ubuntu0.22.04.3_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/libc/libcap2/libcap2_2.44-1ubuntu0.22.04.3_amd64.deb",
+      "sha256": "c497efb7fa3cd19a7ff297d95c7c5d678063c80c9fc230c9d034a8ee02ca8446",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libcurl4_7.81.0-1ubuntu1.30_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/c/curl/libcurl4_7.81.0-1ubuntu1.30_amd64.deb",
+      "sha256": "2fc35b8056aebaa6cfe9a5672a8e06339c3e690657fbebc6c5d6b50d9f9626fb",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "libcurl4-openssl-dev_7.81.0-1ubuntu1.30_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/c/curl/libcurl4-openssl-dev_7.81.0-1ubuntu1.30_amd64.deb",
+      "sha256": "37567efb750a9cb1d685d38aa9cd3662466ea1258be0de561a6eaf1122347b13",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "python3-markupsafe_2.0.1-2build1_amd64.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/m/markupsafe/python3-markupsafe_2.0.1-2build1_amd64.deb",
+      "sha256": "4339fa24f58e4bb5cab0c6ed917b25d17adc67f41955df62d9dce0ccfbd8d2f9",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "python3-jinja2_3.0.3-1ubuntu0.4_all.deb",
+      "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/j/jinja2/python3-jinja2_3.0.3-1ubuntu0.4_all.deb",
+      "sha256": "b2a7e3b60c849dda14631b9b302640beea762dbfd953c828eec0db64ad755c0c",
+      "extract": "deb",
+      "destination": "sysroot"
+    },
+    {
+      "file": "cmake-3.31.6-linux-x86_64.tar.gz",
+      "url": "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz",
+      "sha256": "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf",
+      "extract": "tar",
+      "destination": "."
+    },
+    {
+      "file": "ffmpeg-v2026.910.121303-Linux-x86_64.tar.gz",
+      "url": "https://github.com/LizardByte/build-deps/releases/download/v2026.910.121303/Linux-x86_64-ffmpeg.tar.gz",
+      "sha256": "496d2bbb674d01e6033e31b9dfc15cbc9dc1494e882a4505f6ab1e03f75b385c",
+      "extract": "tar",
+      "destination": "."
+    },
+    {
+      "file": "boost-1.89.0-cmake.tar.xz",
+      "url": "https://github.com/boostorg/boost/releases/download/boost-1.89.0/boost-1.89.0-cmake.tar.xz",
+      "sha256": "67acec02d0d118b5de9eb441f5fb707b3a1cdd884be00ca24b9a73c995511f74",
+      "extract": "tar",
+      "destination": "."
+    },
+    {
+      "file": "json-v3.11.3.tar.xz",
+      "url": "https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz",
+      "sha256": "d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d",
+      "extract": "tar",
+      "destination": "."
+    },
+    {
+      "file": "gcc-13-base_13.4.0-6ubuntu1~22~ppa2_amd64.deb",
+      "url": "https://ppa.launchpadcontent.net/ubuntu-toolchain-r/test/ubuntu/pool/main/g/gcc-13/gcc-13-base_13.4.0-6ubuntu1~22~ppa2_amd64.deb?download=1",
+      "sha256": "d0af9910180c563a1ebe8131a720416abfc2e8f857e34e1b1a49299a2394c1fb",
+      "extract": "deb",
+      "destination": "sysroot"
+    }
+  ],
+  "optional_cuda_toolchain": {
+    "version": "12.8.1",
+    "build_dependency_only": true,
+    "runtime": "static cudart; driver discovered at runtime",
+    "archives": [
+      {
+        "file": "cuda_nvcc-linux-x86_64-12.8.93-archive.tar.xz",
+        "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.8.93-archive.tar.xz",
+        "sha256": "9961b3484b6b71314063709a4f9529654f96782ad39e72bf1e00f070db8210d3"
+      },
+      {
+        "file": "cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz",
+        "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz",
+        "sha256": "8d566b5fe745c46842dc16945cf36686227536decd2302c372be86da37faca68"
+      },
+      {
+        "file": "cuda_cccl-linux-x86_64-12.8.90-archive.tar.xz",
+        "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.8.90-archive.tar.xz",
+        "sha256": "0740e9e01e4f15e17c5ab8d68bba4f8ec0eb6b84edccba4ac45112d2d2174e4b"
+      }
+    ]
+  }
+}

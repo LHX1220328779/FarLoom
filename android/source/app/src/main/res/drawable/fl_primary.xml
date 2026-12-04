@@ -1,0 +1,8 @@
+<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="@color/fl_focus">
+    <item>
+        <selector>
+            <item android:state_enabled="false"><shape><corners android:radius="@dimen/fl_ui_action_corner"/><solid android:color="@color/fl_line"/></shape></item>
+            <item><shape><corners android:radius="@dimen/fl_ui_action_corner"/><solid android:color="@color/fl_accent"/></shape></item>
+        </selector>
+    </item>
+</ripple>

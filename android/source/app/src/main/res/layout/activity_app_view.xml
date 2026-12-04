@@ -1,0 +1,41 @@
+<view xmlns:android="http://schemas.android.com/apk/res/android" class="com.limelight.ui.FarLoomUi$PageColumn"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical"
+    android:background="@color/fl_canvas" android:paddingTop="@dimen/fl_top_space" android:paddingBottom="12dp">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:gravity="center_vertical" android:baselineAligned="false">
+        <ImageButton android:id="@+id/flCatalogBack" style="@style/FlBarIcon"
+            android:layout_width="48dp" android:layout_height="48dp" android:src="@drawable/fl_ic_back"
+            android:contentDescription="@string/fl_back" android:tooltipText="@string/fl_back" />
+        <TextView android:id="@+id/appListText" style="@style/FlBody" android:layout_width="0dp"
+            android:layout_weight="1" android:layout_height="wrap_content" android:layout_marginStart="12dp"
+            android:layout_marginEnd="8dp" />
+        <ImageButton android:id="@+id/flCatalogRefresh" style="@style/FlBarIcon"
+            android:layout_width="48dp" android:layout_height="48dp" android:src="@drawable/fl_ic_refresh"
+            android:contentDescription="@string/fl_catalog_refresh" android:tooltipText="@string/fl_catalog_refresh" />
+    </LinearLayout>
+    <TextView android:id="@+id/flCatalogTitle" style="@style/FlTitle" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:layout_marginTop="14dp" android:text="@string/fl_apps" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp"
+        android:layout_marginBottom="12dp" android:gravity="center_vertical">
+        <ProgressBar android:id="@+id/flCatalogProgress" android:layout_width="18dp" android:layout_height="18dp"
+            android:layout_marginEnd="8dp" android:importantForAccessibility="no" />
+        <TextView android:id="@+id/flCatalogStatus" style="@style/FlBody" android:layout_width="0dp"
+            android:layout_weight="1" android:layout_height="wrap_content" android:accessibilityLiveRegion="polite"
+            android:text="@string/fl_catalog_loading" />
+    </LinearLayout>
+    <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+        <FrameLayout android:id="@+id/appFragmentContainer" android:layout_width="match_parent" android:layout_height="match_parent" />
+        <ScrollView android:id="@+id/flCatalogEmpty" android:layout_width="match_parent" android:layout_height="match_parent"
+            android:fillViewport="true" android:visibility="gone">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical" android:gravity="center" android:padding="20dp">
+                <ImageView android:layout_width="48dp" android:layout_height="48dp" android:src="@drawable/fl_monitor"
+                    android:tint="@color/fl_accent" android:importantForAccessibility="no" />
+                <TextView style="@style/FlTopicTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp" android:gravity="center" android:text="@string/fl_catalog_empty" />
+                <TextView style="@style/FlBody" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:gravity="center" android:text="@string/fl_catalog_empty_detail" />
+            </LinearLayout>
+        </ScrollView>
+    </FrameLayout>
+</view>

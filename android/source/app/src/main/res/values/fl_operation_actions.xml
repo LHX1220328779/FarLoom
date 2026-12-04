@@ -1,0 +1,7 @@
+<resources>
+    <string name="fl_op_exit">退出远控</string>
+    <string name="fl_op_rotate">旋转屏幕</string>
+    <string name="fl_op_sound">声音</string>
+    <string name="fl_op_view_only">仅观看</string>
+    <string name="fl_op_pip">小窗口</string>
+</resources>

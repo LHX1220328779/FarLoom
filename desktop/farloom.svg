@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>远岚</title>
+  <rect x="6" y="13" width="116" height="102" rx="19" fill="#15515a"/>
+  <rect x="21" y="29" width="86" height="58" rx="7" fill="none" stroke="#f2faf7" stroke-width="6"/>
+  <path d="M24 73l21-20 20 15 18-21 21 14" fill="none" stroke="#81d9bd" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M64 89v9m-18 2h36" fill="none" stroke="#f2faf7" stroke-width="6" stroke-linecap="round"/>
+</svg>

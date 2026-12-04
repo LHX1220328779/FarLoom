@@ -1,0 +1,157 @@
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -199,7 +199,13 @@
+     }
+ 
+     // Prefer the virtual sink if host playback is disabled or there's no other sink
+-    if (ref->sink.null && (!config.flags[config_t::HOST_AUDIO] || sink->empty())) {
++    if (ref->sink.null && (
++#ifdef __linux__
++        true
++#else
++        !config.flags[config_t::HOST_AUDIO] || sink->empty()
++#endif
++        )) {
+       auto &null = *ref->sink.null;
+       switch (stream.channelCount) {
+         case 2:
+@@ -238,7 +244,10 @@
+ 
+ #ifdef __linux__
+     auto playback_event = mail->event<int>(playback_mail);
+-    std::string current_sink = *sink;
++    if (control->set_host_playback(host_audio) != 0) {
++      BOOST_LOG(warning) << "FarLoom local playback unavailable; remote audio capture continues";
++      host_audio = false;
++    }
+     playback_state.store(host_audio ? 1 : 0, std::memory_order_release);
+     auto clear_playback = util::fail_guard([]() { playback_state.store(-1, std::memory_order_release); });
+ #endif
+@@ -262,26 +271,12 @@
+ #ifdef __linux__
+       if (const auto request = playback_event->try_pop()) {
+         const bool requested = *request == 1;
+-        const std::string target = requested ? (config::audio.sink.empty() ? ref->sink.host : config::audio.sink) :
+-            (ref->sink.null ? (stream.channelCount == 8 ? ref->sink.null->surround71 :
+-                stream.channelCount == 6 ? ref->sink.null->surround51 : ref->sink.null->stereo) : std::string {});
+-        if (requested != host_audio && !target.empty()) {
+-          const std::string previous = current_sink;
+-          if (control->set_sink(target) == 0) {
+-            auto next = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate,
+-                                           frame_size, continuous_audio, requested);
+-            if (next) {
+-              mic = std::move(next);
+-              host_audio = requested;
+-              current_sink = target;
+-              playback_state.store(host_audio ? 1 : 0, std::memory_order_release);
+-              // The context owns restoration even after switching back to the physical output.
+-              ref->restore_sink = true;
+-              BOOST_LOG(info) << "FarLoom host playback: " << (host_audio ? "enabled" : "disabled");
+-            } else {
+-              control->set_sink(previous);
+-            }
+-          }
++        if (requested != host_audio && control->set_host_playback(requested) == 0) {
++          host_audio = requested;
++          playback_state.store(host_audio ? 1 : 0, std::memory_order_release);
++          BOOST_LOG(info) << "FarLoom host playback: " << (host_audio ? "enabled" : "disabled");
++        } else if (requested != host_audio) {
++          BOOST_LOG(warning) << "FarLoom host playback could not be changed";
+         }
+       }
+ #endif
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -834,6 +834,9 @@
+      */
+     virtual int set_sink(const std::string &sink) = 0;
+ 
++    // Optional independent local playback of a stable remote capture source.
++    virtual int set_host_playback(bool enabled) { return -1; }
++
+     /**
+      * @brief Create a microphone capture stream for the requested layout.
+      *
+--- a/src/platform/linux/audio.cpp
++++ b/src/platform/linux/audio.cpp
+@@ -292,6 +292,8 @@
+       loop_t loop;  ///< PulseAudio threaded mainloop instance.
+       ctx_t ctx;  ///< PulseAudio threaded mainloop context.
+       std::string requested_sink;  ///< Requested sink.
++      std::string physical_sink;
++      std::uint32_t playback_module = PA_INVALID_INDEX;
+ 
+       struct {
+         std::uint32_t stereo = PA_INVALID_INDEX;  ///< PulseAudio module index for the stereo null sink.
+@@ -479,6 +481,7 @@
+ 
+         auto sink_name = get_default_sink_name();
+         sink.host = sink_name;
++        physical_sink = config::audio.sink.empty() ? sink_name : config::audio.sink;
+ 
+         if (index.stereo == PA_INVALID_INDEX) {
+           index.stereo = load_null(stereo, speaker::map_stereo.data(), static_cast<int>(speaker::map_stereo.size()));
+@@ -612,6 +615,29 @@
+         return ::platf::microphone(mapping, channels, sample_rate, frame_size, get_monitor_name(sink_name));
+       }
+ 
++      int set_host_playback(bool enabled) override {
++        if (!enabled) {
++          if (playback_module == PA_INVALID_INDEX) return 0;
++          if (unload_null(playback_module) != 0) return -1;
++          playback_module = PA_INVALID_INDEX;
++          return 0;
++        }
++        if (playback_module != PA_INVALID_INDEX) return 0;
++        if (physical_sink.empty() || requested_sink.empty()) return -1;
++        const auto monitor = get_monitor_name(requested_sink);
++        if (monitor.empty()) return -1;
++        // Capture stays on the unity-gain virtual output. Local playback is a
++        // separate branch, so speaker volume/mute never changes phone samples.
++        const std::string args = "source=" + monitor + " sink=" + physical_sink +
++            " source_dont_move=true sink_dont_move=true latency_msec=20";
++        auto done = safe::make_alarm<int>();
++        op_t op {pa_context_load_module(ctx.get(), "module-loopback", args.c_str(), cb_i, done.get())};
++        if (!op) return -1;
++        done->wait();
++        playback_module = *done->status();
++        return playback_module == PA_INVALID_INDEX ? -1 : 0;
++      }
++
+       bool is_sink_available(const std::string &sink) override {
+         BOOST_LOG(warning) << "audio_control_t::is_sink_available() unimplemented: "sv << sink;
+         return true;
+@@ -624,6 +650,25 @@
+        * @return Status from updating sink.
+        */
+       int set_sink(const std::string &sink) override {
++        // Stop the local branch before restoring application streams on disconnect.
++        const bool virtual_sink = sink == "sink-sunshine-stereo" || sink == "sink-sunshine-surround51" ||
++            sink == "sink-sunshine-surround71";
++        if (!virtual_sink && set_host_playback(false) != 0) return -1;
++        if (virtual_sink) {
++          pa_cvolume volume;
++          pa_cvolume_set(&volume, sink == "sink-sunshine-stereo" ? 2 :
++              sink == "sink-sunshine-surround51" ? 6 : 8, PA_VOLUME_NORM);
++          auto done = safe::make_alarm<int>();
++          op_t gain {pa_context_set_sink_volume_by_name(ctx.get(), sink.c_str(), &volume, success_cb, done.get())};
++          if (!gain) return -1;
++          done->wait();
++          if (*done->status()) return -1;
++          done = safe::make_alarm<int>();
++          op_t unmute {pa_context_set_sink_mute_by_name(ctx.get(), sink.c_str(), 0, success_cb, done.get())};
++          if (!unmute) return -1;
++          done->wait();
++          if (*done->status()) return -1;
++        }
+         // Changing the default only affects new streams on PulseAudio. Move
+         // applications already playing on that output as part of the same action.
+         const auto previous = get_default_sink_name();
+@@ -688,6 +733,7 @@
+       }
+ 
+       ~server_t() override {
++        set_host_playback(false);
+         unload_null(index.stereo);
+         unload_null(index.surround51);
+         unload_null(index.surround71);

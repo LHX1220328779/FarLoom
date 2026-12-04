@@ -1,0 +1,132 @@
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1607,6 +1607,7 @@
+     int_f(vars, "qp", video.qp);
+     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
+     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
++    video.min_threads_explicit = vars.contains("min_threads");
+     int_f(vars, "min_threads", video.min_threads);
+     string_f(vars, "sw_preset", video.sw.sw_preset);
+     if (!video.sw.sw_preset.empty()) {
+--- a/src/config.h
++++ b/src/config.h
+@@ -219,6 +219,7 @@
+ 
+     int max_bitrate;  ///< Maximum bitrate ceiling in kbps for bitrate requested from the client.
+     double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = half of client's requested framerate.
++    bool min_threads_explicit = false;  ///< Preserve a configured CPU worker count, including the default value.
+   };
+ 
+   /**
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -15,6 +15,7 @@
+ #include <boost/pointer_cast.hpp>
+ 
+ extern "C" {
++#include <libavutil/cpu.h>
+ #include <libavutil/imgutils.h>
+ #include <libavutil/mastering_display_metadata.h>
+ #include <libavutil/opt.h>
+@@ -221,6 +222,15 @@
+    */
+   util::Either<avcodec_buffer_t, int> vulkan_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *);
+ 
++  static std::atomic_flag conversion_workers_in_use {};  ///< Share extra CPU workers across encoder sessions.
++
++  avcodec_software_encode_device_t::~avcodec_software_encode_device_t() {
++    if (parallel_conversion) {
++      sws.reset();
++      conversion_workers_in_use.clear();
++    }
++  }
++
+   int avcodec_software_encode_device_t::convert(platf::img_t &img) {
+     // If we need to add aspect ratio padding, we need to scale into an intermediate output buffer
+     bool requires_padding = (sw_frame->width != sws_output_frame->width || sw_frame->height != sws_output_frame->height);
+@@ -327,7 +337,7 @@
+     av_image_fill_black(active_frame->data, linesize.data(), static_cast<AVPixelFormat>(active_frame->format), active_frame->color_range, active_frame->width, active_frame->height);
+   }
+ 
+-  int avcodec_software_encode_device_t::init(int in_width, int in_height, AVFrame *in_frame, AVPixelFormat format, bool hardware) {
++  int avcodec_software_encode_device_t::init(int in_width, int in_height, AVFrame *in_frame, AVPixelFormat format, bool hardware, bool tune_conversion) {
+     // If the device used is hardware, yet the image resides on main memory
+     if (hardware) {
+       sw_frame.reset(av_frame_alloc());
+@@ -366,7 +376,21 @@
+ 
+     sws_src_format = AV_PIX_FMT_BGR0;
+ 
+-    return reinit_sws(sws_src_format);
++    if (tune_conversion && !config::video.min_threads_explicit && av_cpu_count() >= 16) {
++      parallel_conversion = !conversion_workers_in_use.test_and_set();
++    }
++    auto status = reinit_sws(sws_src_format);
++    if (parallel_conversion) {
++      if (status >= 0) {
++        BOOST_LOG(info) << "X11 NVENC pixel conversion: 8 workers";
++      } else {
++        sws.reset();
++        parallel_conversion = false;
++        conversion_workers_in_use.clear();
++        status = reinit_sws(sws_src_format);
++      }
++    }
++    return status;
+   }
+ 
+   int avcodec_software_encode_device_t::reinit_sws(AVPixelFormat src_format) {
+@@ -385,7 +409,7 @@
+     av_dict_set_int(&options, "dsth", sws_output_frame->height, 0);
+     av_dict_set_int(&options, "dst_format", sws_output_frame->format, 0);
+     av_dict_set_int(&options, "sws_flags", SWS_LANCZOS | SWS_ACCURATE_RND, 0);
+-    av_dict_set_int(&options, "threads", config::video.min_threads, 0);
++    av_dict_set_int(&options, "threads", parallel_conversion ? 8 : config::video.min_threads, 0);
+ 
+     auto status = av_opt_set_dict(sws.get(), &options);
+     av_dict_free(&options);
+@@ -2332,7 +2356,10 @@
+     if (!encode_device->data) {
+       auto software_encode_device = std::make_unique<avcodec_software_encode_device_t>();
+ 
+-      if (software_encode_device->init(width, height, frame.get(), sw_fmt, hardware)) {
++      const bool tune_conversion = config::video.capture == "x11" && video_format.name == "hevc_nvenc" &&
++                                   sw_fmt == AV_PIX_FMT_NV12 && config.framerate == 60 &&
++                                   width == 2560 && height == 1440 && config.width == width && config.height == height;
++      if (software_encode_device->init(width, height, frame.get(), sw_fmt, hardware, tune_conversion)) {
+         return nullptr;
+       }
+       software_encode_device->colorspace = colorspace;
+--- a/src/video.h
++++ b/src/video.h
+@@ -127,6 +127,10 @@
+   class avcodec_software_encode_device_t: public platf::avcodec_encode_device_t {
+   public:
+     /**
++     * @brief Release any reserved high-resolution conversion workers.
++     */
++    ~avcodec_software_encode_device_t() override;
++    /**
+      * @brief Convert a captured image into the encoder input representation.
+      *
+      * @param img Image or frame object to read from or populate.
+@@ -157,9 +161,10 @@
+      * @param in_frame Video or graphics frame being processed.
+      * @param format Pixel, audio, or protocol format being converted.
+      * @param hardware Whether the frame is backed by hardware resources.
++     * @param tune_conversion Whether this stream matches the measured native-size X11/NVENC path.
+      * @return 0 on success; nonzero or negative platform status on failure.
+      */
+-    int init(int in_width, int in_height, AVFrame *in_frame, AVPixelFormat format, bool hardware);
++    int init(int in_width, int in_height, AVFrame *in_frame, AVPixelFormat format, bool hardware, bool tune_conversion = false);
+ 
+   private:
+     /**
+@@ -182,6 +187,7 @@
+     avcodec_frame_t sws_input_frame;  ///< Sws input frame.
+     avcodec_frame_t sws_output_frame;  ///< Sws output frame.
+     sws_t sws;  ///< Software scaler used when frames need CPU-side pixel conversion.
++    bool parallel_conversion = false;  ///< Owns the process-wide extra conversion worker budget.
+     AVPixelFormat sws_src_format {AV_PIX_FMT_BGR0};  ///< Source format the sws context was created with.
+ 
+     // Offset of input image to output frame in pixels

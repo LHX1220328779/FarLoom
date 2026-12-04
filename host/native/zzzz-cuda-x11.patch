@@ -1,0 +1,130 @@
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -382,7 +382,11 @@
+ 
+         fs::path dri_path {"/dev/dri"sv};
+         auto device_path = dri_path / file;
++#ifdef SUNSHINE_BUILD_DRM
+         return platf::kms::privileged_open_drm_card_fd(device_path.c_str());
++#else
++        return ::open(device_path.c_str(), O_RDWR | O_CLOEXEC);
++#endif
+       }
+     } catch (const std::filesystem::filesystem_error &err) {
+       BOOST_LOG(error) << "Failed to read sysfs: "sv << err.what();
+@@ -975,16 +979,19 @@
+ 
+         int streamedMonitor = -1;
+         if (!display_name.empty()) {
+-          if (status_params->bXRandRAvailable) {
+-            auto monitor_nr = util::from_view(display_name);
+-
+-            if (monitor_nr < 0 || monitor_nr >= status_params->dwOutputNum) {
+-              BOOST_LOG(warning) << "Can't stream monitor ["sv << monitor_nr << "], it needs to be between [0] and ["sv << status_params->dwOutputNum - 1 << "], defaulting to virtual desktop"sv;
+-            } else {
+-              streamedMonitor = monitor_nr;
++          if (!status_params->bXRandRAvailable) {
++            BOOST_LOG(error) << "NvFBC cannot resolve selected display: " << display_name;
++            return -1;
++          }
++          for (unsigned index = 0; index < status_params->dwOutputNum; ++index) {
++            if (display_name == status_params->outputs[index].name || display_name == std::to_string(index)) {
++              streamedMonitor = index;
++              break;
+             }
+-          } else {
+-            BOOST_LOG(warning) << "XrandR not available, streaming entire virtual desktop"sv;
++          }
++          if (streamedMonitor < 0) {
++            BOOST_LOG(error) << "Selected NvFBC display is unavailable: " << display_name;
++            return -1;
+           }
+         }
+ 
+@@ -1004,6 +1011,8 @@
+           height = output.trackedBox.h;
+           offset_x = output.trackedBox.x;
+           offset_y = output.trackedBox.y;
++          capture_output = output.name;
++          BOOST_LOG(info) << "NvFBC display: " << capture_output << " " << width << "x" << height;
+ 
+           capture_params.eTrackingType = NVFBC_TRACKING_OUTPUT;
+           capture_params.dwOutputId = output.dwId;
+@@ -1308,7 +1317,7 @@
+       BOOST_LOG(debug) << "  Name: "sv << output.name;
+       BOOST_LOG(info) << "  Resolution: "sv << output.trackedBox.w << 'x' << output.trackedBox.h;
+       BOOST_LOG(info) << "  Offset: "sv << output.trackedBox.x << 'x' << output.trackedBox.y;
+-      display_names.emplace_back(std::to_string(x));
++      display_names.emplace_back(output.name);
+     }
+ 
+     return display_names;
+--- a/src/platform/linux/cuda.cu
++++ b/src/platform/linux/cuda.cu
+@@ -48,6 +48,7 @@
+  * of standard headers and duplicate declarations of necessary classes.
+  * Not pretty and extremely error-prone, fix at earliest convenience.
+  */
++struct AVBufferRef;
+ namespace platf {
+   struct img_t: std::enable_shared_from_this<img_t> {
+   public:
+@@ -58,6 +59,8 @@
+     std::int32_t row_pitch {};
+ 
+     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
++
++    virtual const AVBufferRef *capture_buffer() const { return nullptr; }
+ 
+     virtual ~img_t() = default;
+   };
+@@ -202,19 +205,19 @@
+     float3 rgb_lb = bgra_to_rgb(tex2D<float4>(srcImage, x, y + scale));
+     float3 rgb_rb = bgra_to_rgb(tex2D<float4>(srcImage, x + scale, y + scale));
+ 
+-    float2 uv_lt = calcUV(rgb_lt, color_matrix) * 256.0f;
+-    float2 uv_rt = calcUV(rgb_rt, color_matrix) * 256.0f;
+-    float2 uv_lb = calcUV(rgb_lb, color_matrix) * 256.0f;
+-    float2 uv_rb = calcUV(rgb_rb, color_matrix) * 256.0f;
++    float2 uv_lt = calcUV(rgb_lt, color_matrix) * 255.0f;
++    float2 uv_rt = calcUV(rgb_rt, color_matrix) * 255.0f;
++    float2 uv_lb = calcUV(rgb_lb, color_matrix) * 255.0f;
++    float2 uv_rb = calcUV(rgb_rb, color_matrix) * 255.0f;
+ 
+     float2 uv = (uv_lt + uv_lb + uv_rt + uv_rb) * 0.25f;
+ 
+-    dstUV[0] = uv.x;
+-    dstUV[1] = uv.y;
+-    dstY0[0] = calcY(rgb_lt, color_matrix) * 245.0f;  // 245.0f is a magic number to ensure slight changes in luminosity are more visible
+-    dstY0[1] = calcY(rgb_rt, color_matrix) * 245.0f;  // 245.0f is a magic number to ensure slight changes in luminosity are more visible
+-    dstY1[0] = calcY(rgb_lb, color_matrix) * 245.0f;  // 245.0f is a magic number to ensure slight changes in luminosity are more visible
+-    dstY1[1] = calcY(rgb_rb, color_matrix) * 245.0f;  // 245.0f is a magic number to ensure slight changes in luminosity are more visible
++    dstUV[0] = fminf(255.0f, fmaxf(0.0f, uv.x)) + 0.5f;
++    dstUV[1] = fminf(255.0f, fmaxf(0.0f, uv.y)) + 0.5f;
++    dstY0[0] = calcY(rgb_lt, color_matrix) * 255.0f + 0.5f;
++    dstY0[1] = calcY(rgb_rt, color_matrix) * 255.0f + 0.5f;
++    dstY1[0] = calcY(rgb_lb, color_matrix) * 255.0f + 0.5f;
++    dstY1[1] = calcY(rgb_rb, color_matrix) * 255.0f + 0.5f;
+   }
+ 
+   __global__ void RGBA_to_YUV444(
+@@ -264,7 +267,7 @@
+     tex_t tex;
+ 
+     auto format = cudaCreateChannelDesc<uchar4>();
+-    CU_CHECK_OPT(cudaMallocArray(&tex.array, &format, pitch, height, cudaArrayDefault), "Couldn't allocate cuda array");
++    CU_CHECK_OPT(cudaMallocArray(&tex.array, &format, pitch / sizeof(uchar4), height, cudaArrayDefault), "Couldn't allocate cuda array");
+ 
+     cudaResourceDesc res {};
+     res.resType = cudaResourceTypeArray;
+--- a/src/platform/linux/x11grab.cpp
++++ b/src/platform/linux/x11grab.cpp
+@@ -737,7 +737,7 @@
+ #endif
+ 
+ #ifdef SUNSHINE_BUILD_CUDA
+-      if (mem_type == mem_type_e::cuda) {
++      if (mem_type == mem_type_e::cuda && (pix_fmt == pix_fmt_e::nv12 || pix_fmt == pix_fmt_e::yuv444p)) {
+         return cuda::make_avcodec_encode_device(width, height, false);
+       }
+ #endif

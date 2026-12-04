@@ -1,0 +1,87 @@
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -1228,6 +1228,7 @@
+       if (!release && !packet->modifiers && code >= 0x4600 && code < 0x460c &&
+           (config::video.capture == "x11" || config::video.capture == "nvfbc") &&
+           stream::session::active_count() == 1) {
++        BOOST_LOG(info) << "FarLoom requested display slot: " << (code - 0x4600);
+         mail::man->event<int>(mail::switch_display)->raise(code - 0x4600);
+       }
+       return;
+--- a/src/platform/linux/x11grab.cpp
++++ b/src/platform/linux/x11grab.cpp
+@@ -78,7 +78,7 @@
+     _FN(InitThreads, Status, (void) );
+ 
+     namespace rr {
+-      _FN(GetScreenResources, XRRScreenResources *, (Display * dpy, Window window));
++      _FN(GetScreenResourcesCurrent, XRRScreenResources *, (Display * dpy, Window window));
+       _FN(SelectInput, void, (Display *, Window, int));
+       _FN(GetOutputInfo, XRROutputInfo *, (Display * dpy, XRRScreenResources *resources, RROutput output));
+       _FN(GetCrtcInfo, XRRCrtcInfo *, (Display * dpy, XRRScreenResources *resources, RRCrtc crtc));
+@@ -102,7 +102,7 @@
+         }
+ 
+         std::vector<std::tuple<dyn::apiproc *, const char *>> funcs {
+-          {(dyn::apiproc *) &GetScreenResources, "XRRGetScreenResources"},
++          {(dyn::apiproc *) &GetScreenResourcesCurrent, "XRRGetScreenResourcesCurrent"},
+           {(dyn::apiproc *) &SelectInput, "XRRSelectInput"},
+           {(dyn::apiproc *) &GetOutputInfo, "XRRGetOutputInfo"},
+           {(dyn::apiproc *) &GetCrtcInfo, "XRRGetCrtcInfo"},
+@@ -518,9 +518,7 @@
+         xdisplay {x11::OpenDisplay(nullptr)},
+         xwindow {},
+         xattr {},
+-        mem_type {mem_type} {
+-      x11::InitThreads();
+-    }
++        mem_type {mem_type} {}
+ 
+     /**
+      * @brief Open the X11 display and cache capture window attributes.
+@@ -548,7 +546,7 @@
+         streamedMonitor = (int) util::from_view(display_name);
+       }
+ 
+-      screen_res_t screenr {x11::rr::GetScreenResources(xdisplay.get(), xwindow)};
++      screen_res_t screenr {x11::rr::GetScreenResourcesCurrent(xdisplay.get(), xwindow)};
+       if (!screenr) {
+         return -1;
+       }
+@@ -618,7 +616,7 @@
+       }
+       refresh();
+       if (output_handle) {
+-        screen_res_t resources {x11::rr::GetScreenResources(xdisplay.get(), xwindow)};
++        screen_res_t resources {x11::rr::GetScreenResourcesCurrent(xdisplay.get(), xwindow)};
+         if (!resources || std::find(resources->outputs, resources->outputs + resources->noutput, output_handle)
+                 == resources->outputs + resources->noutput) {
+           return capture_e::error;
+@@ -1059,7 +1057,7 @@
+     }
+ 
+     auto xwindow = DefaultRootWindow(xdisplay.get());
+-    screen_res_t screenr {x11::rr::GetScreenResources(xdisplay.get(), xwindow)};
++    screen_res_t screenr {x11::rr::GetScreenResourcesCurrent(xdisplay.get(), xwindow)};
+     if (!screenr) {
+       return {};
+     }
+@@ -1130,7 +1128,7 @@
+     // This will be called once only
+     static int x11_status =
+       window_system == window_system_e::NONE ||
+-      x11::init() || x11::rr::init() || x11::fix::init();
++      x11::init() || !x11::InitThreads() || x11::rr::init() || x11::fix::init();
+ 
+     return x11_status;
+   }
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -1515,6 +1515,7 @@
+   static void confirm_capture_output(const platf::display_t &display) {
+     std::lock_guard lock {capture_output_mutex};
+     capture_output_name = display.capture_output;
++    BOOST_LOG(info) << "FarLoom capture active: " << capture_output_name;
+   }
+ 
+   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.

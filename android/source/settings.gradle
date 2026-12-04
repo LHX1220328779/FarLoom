@@ -1,0 +1,5 @@
+include ':app'
+if (providers.gradleProperty('farloomTauriGlue').isPresent()) {
+    include ':tauri-platform'
+    project(':tauri-platform').projectDir = new File(providers.gradleProperty('farloomTauriGlue').get(), 'platform')
+}

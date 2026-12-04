@@ -1,0 +1,13 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent"
+    android:layout_height="wrap_content" android:orientation="vertical">
+        <TextView style="@style/FlSection" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/fl_mode" />
+        <RadioGroup android:id="@+id/flSessionModes" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:orientation="horizontal">
+            <RadioButton android:id="@+id/flModeDirect" style="@style/FlSessionSegment" android:layout_weight="1" android:layout_width="0dp"
+                android:layout_height="match_parent" android:layout_marginEnd="4dp" android:text="@string/fl_mode_direct" />
+            <RadioButton android:id="@+id/flModeTrackpad" style="@style/FlSessionSegment" android:layout_weight="1" android:layout_width="0dp"
+                android:layout_height="match_parent" android:text="@string/fl_mode_trackpad" />
+        </RadioGroup>
+        <TextView android:id="@+id/flSessionModeDescription" style="@style/FlBody" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:layout_marginBottom="12dp" android:accessibilityLiveRegion="polite" />
+</LinearLayout>

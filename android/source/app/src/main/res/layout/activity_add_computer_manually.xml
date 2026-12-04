@@ -1,0 +1,30 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:fillViewport="true" android:background="@color/fl_canvas">
+    <view class="com.limelight.ui.FarLoomUi$PageColumn" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
+        android:paddingTop="@dimen/fl_top_space" android:paddingBottom="22dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:baselineAligned="false">
+            <FrameLayout android:layout_width="48dp" android:layout_height="48dp" android:background="@drawable/fl_glass_nav">
+                <ImageButton android:id="@+id/flAddBack" style="@style/FlBarIcon" android:layout_width="match_parent" android:layout_height="match_parent"
+                    android:src="@drawable/fl_ic_back" android:contentDescription="@string/fl_back_devices" android:tooltipText="@string/fl_back_devices" />
+            </FrameLayout>
+            <Space android:layout_width="0dp" android:layout_weight="1" android:layout_height="1dp" />
+            <ImageButton android:id="@+id/flAddHelp" style="@style/FlBarIcon" android:layout_width="48dp" android:layout_height="48dp"
+                android:src="@drawable/fl_ic_help" android:contentDescription="@string/fl_help" android:tooltipText="@string/fl_help" />
+        </LinearLayout>
+        <TextView android:id="@+id/manuallyAddPcText" style="@style/FlTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/fl_top_space" android:text="@string/fl_add_device" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp"
+            android:orientation="vertical" android:background="@drawable/fl_group" android:padding="14dp">
+            <TextView style="@style/FlSection" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:labelFor="@+id/hostTextView" android:text="@string/fl_address_label" />
+            <EditText android:id="@id/hostTextView" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="52dp"
+                android:maxLines="1" android:singleLine="true" android:inputType="textUri|textNoSuggestions"
+                android:imeOptions="actionDone|flagNoExtractUi" android:textDirection="ltr" android:hint="@string/fl_address_hint" android:textSize="18sp" />
+            <TextView android:id="@+id/flAddressError" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:visibility="gone" android:accessibilityLiveRegion="polite" android:layout_marginTop="4dp"
+                android:textColor="@color/fl_danger" android:textSize="14sp" />
+        </LinearLayout>
+        <Button android:id="@+id/addPcButton" style="@style/FlPrimary" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:text="@string/fl_add_device" />
+    </view>
+</ScrollView>

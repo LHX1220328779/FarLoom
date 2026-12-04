@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<title>Desktop live bitrate regression</title>
+<div id="root"></div>
+<output id="result" data-result="running"></output>
+<script type="module">
+  const result = document.querySelector('#result');
+  const requests = [];
+  const layouts = [];
+  let holdNextLayout = false;
+  let releaseLayout;
+  const quality = { width: 3840, height: 2160, fps: 120, bitrateKbps: 80000, autoBitrateFloorKbps: 20000 };
+  const view = {
+    rendered: true, busy: true, device: '测试电脑', dark: false, reduceSystem: true, quality,
+    appearance: { theme: 'light', solid: false, contrast: false, reduceMotion: true },
+    displays: {
+      outputs: [{ id: 'fixture', name: '测试屏幕', index: 0, width: 3840, height: 2160, current: true }],
+      busy: false, error: '',
+    },
+  };
+  const tuning = (values = {}, state = {}) => ({
+    read: true, pending: '', error: '', localAudio: true, sample: {}, values, ...state,
+  });
+  const initial = { percent: 100, encoderKbps: 62988, autoBitrate: false };
+  const updated = { percent: 50, encoderKbps: 31494, autoBitrate: false };
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const wait = async (find, description) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const value = find();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error(`Not found: ${description}`);
+  };
+  const panel = () => document.querySelector('[aria-label="会话控制中心"]');
+  const rate = () => panel()?.querySelector('select[aria-label="会话码率档位"]');
+  const automatic = () => panel()?.querySelector('.chrome-auto-rate input[role=switch]');
+  const target = () => panel()?.querySelector('[role=status]')?.textContent;
+  const layoutHeight = () => Math.ceil(document.querySelector('.session-chrome')?.getBoundingClientRect().height);
+  const button = label => wait(() => [...document.querySelectorAll('button')].find(node =>
+    !node.disabled && (node.getAttribute('aria-label') || node.textContent.trim()) === label), label);
+  const option = (select, value) => [...select.options].find(node => node.value === value)?.textContent;
+  const change = (select, value) => {
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const expectRequest = async (index, action, value) => {
+    const request = await wait(() => requests[index], action);
+    check(request.action === action && request.value === value, `Unexpected command: ${JSON.stringify(request)}`);
+  };
+  const ceilingVisible = () => panel()?.textContent.includes('4K · 120 fps · 连接上限 80 Mbps');
+  const confirmed = (percent, expectedTarget) => rate()?.value === percent && target()?.includes(expectedTarget);
+
+  try {
+    const { mockIPC } = await import('@tauri-apps/api/mocks');
+    const { emit } = await import('@tauri-apps/api/event');
+    const publish = (values, state, session = {}) => emit('displays', { ...view, ...session, tuning: tuning(values, state) });
+    mockIPC((name, args) => {
+      check(name === 'viewer', `Unexpected IPC command: ${name}`);
+      if (args.action === 'snapshot') return { ...view, tuning: tuning({}, { read: false }) };
+      if (args.action === 'layout') {
+        layouts.push(args.value);
+        if (holdNextLayout) {
+          holdNextLayout = false;
+          return new Promise(resolve => { releaseLayout = resolve; });
+        }
+      } else requests.push(args);
+    }, { shouldMockEvents: true });
+    history.replaceState(null, '', '#remote');
+    await import('../src/main.tsx');
+    await wait(() => document.querySelector('[role=tab]')?.textContent.includes('测试屏幕'), 'active native view');
+    (await button('控制中心')).click();
+    await expectRequest(0, 'read_tuning');
+    await wait(ceilingVisible, 'connection ceiling independent of tuning');
+    check(!rate() && !automatic() && !target()?.includes('主机编码目标'), 'Displayed a rate or target before the native response');
+
+    await publish(initial);
+    await wait(() => confirmed('100', '主机编码目标 62.988 Mbps'), 'initial confirmed host target');
+    check(automatic() && !automatic().checked && !automatic().disabled, 'Supported auto mode is not opt-in');
+    check(option(rate(), '100') === '80 Mbps 档' && option(rate(), '50') === '40 Mbps 档',
+      'Connection presets were displayed as host encoder targets');
+    change(rate(), '50');
+    await expectRequest(1, 'set_rate', 50);
+    await publish(initial, { pending: 'set_rate' });
+    await wait(() => rate()?.disabled && target()?.includes('正在确认码率…'), 'pending rate announcement');
+    check(confirmed('100', '主机编码目标 62.988 Mbps') && ceilingVisible(),
+      'Pending request changed the previously confirmed rate or the connection ceiling');
+
+    await publish(updated);
+    await wait(() => confirmed('50', '主机编码目标 31.494 Mbps') && !rate().disabled, 'confirmed downward change');
+    check(ceilingVisible() && !target().includes('正在确认码率…'),
+      'Successful live rate change modified the ceiling or left the pending announcement');
+
+    change(rate(), '100');
+    await expectRequest(2, 'set_rate', 100);
+    await publish(updated, { pending: 'set_rate' });
+    await wait(() => rate()?.disabled, 'pending upward change');
+    await publish(updated, { error: '主机未确认码率' });
+    await wait(() => [...document.querySelectorAll('[role=status]')].some(node =>
+      node.textContent.includes('主机未确认码率')), 'recoverable rate error');
+    check(confirmed('50', '主机编码目标 31.494 Mbps') && !rate().disabled && ceilingVisible(),
+      'Failed request did not retain the last confirmed rate and connection ceiling');
+    (await button('重新读取')).click();
+    await expectRequest(3, 'read_tuning');
+
+    automatic().click();
+    await expectRequest(4, 'auto_rate_on');
+    await publish(updated, { pending: 'auto_rate_on' });
+    await wait(() => automatic()?.disabled && target()?.includes('正在确认自动码率…'), 'pending auto enable announcement');
+    check(!automatic().checked && rate().disabled && confirmed('50', '主机编码目标 31.494 Mbps'),
+      'Enabling auto previewed an unsupported state or changed the confirmed target');
+    const adaptive = { percent: 40, encoderKbps: 25195, autoBitrate: true };
+    await publish(adaptive);
+    await wait(() => automatic()?.checked && confirmed('40', '主机编码目标 25.195 Mbps'), 'confirmed adaptive target');
+    check(rate().disabled && !automatic().disabled && ceilingVisible() && panel().textContent.includes('自动下限 20 Mbps'),
+      'Enabled automatic bitrate still allows manual tiers or changed the connection limit');
+
+    automatic().click();
+    await expectRequest(5, 'auto_rate_off');
+    await publish(adaptive, { pending: 'auto_rate_off' });
+    await wait(() => automatic()?.disabled && target()?.includes('正在确认自动码率…'), 'pending auto disable announcement');
+    check(automatic().checked && rate().disabled && confirmed('40', '主机编码目标 25.195 Mbps'),
+      'Disabling auto made manual tiers available before confirmation');
+    await publish(adaptive, { error: '未能关闭自动码率' });
+    await wait(() => automatic()?.checked && !automatic().disabled && rate()?.disabled, 'failed auto disable stays enabled');
+    automatic().click();
+    await expectRequest(6, 'auto_rate_off');
+    const unknownTarget = '自动码率已关闭，未能确认主机编码目标';
+    await publish({ autoBitrate: false }, { error: unknownTarget });
+    await wait(() => automatic() && !automatic().checked && !automatic().disabled &&
+      document.querySelector('.chrome-error[role=status]')?.textContent.includes(unknownTarget),
+      'auto disabled without a confirmed host target');
+    check(!rate() && !target()?.includes('主机编码目标') && !target()?.includes('正在确认自动码率…') &&
+      ceilingVisible() && panel().textContent.includes('码率档位未确认'),
+      'Partial native acknowledgement displayed a stale target or treated the rate as unsupported');
+    (await button('重新读取')).click();
+    await expectRequest(7, 'read_tuning');
+    await publish({ ...adaptive, autoBitrate: false });
+    await wait(() => confirmed('40', '主机编码目标 25.195 Mbps') && !rate()?.disabled &&
+      !document.querySelector('.chrome-error'), 'manual tiers and target restored by authenticated readback');
+
+    automatic().click();
+    await expectRequest(8, 'auto_rate_on');
+    await publish(adaptive);
+    await wait(() => automatic()?.checked, 'automatic bitrate re-enabled');
+    automatic().click();
+    await expectRequest(9, 'auto_rate_off');
+    await publish({ ...adaptive, autoBitrate: false });
+    await wait(() => !automatic()?.checked && !rate()?.disabled && confirmed('40', '主机编码目标 25.195 Mbps'),
+      'confirmed auto disable preserves the bitrate');
+    check(option(rate(), '100') === '80 Mbps 档' && ceilingVisible() && !panel().textContent.includes('自动下限'),
+      'Disabling auto lost the manual upper tier or showed an active automatic floor');
+
+    (await button('关闭控制中心')).click();
+    await wait(() => !panel() && layouts.at(-1) === layoutHeight(), 'closed control center layout');
+    const firstLayout = layouts.length;
+    holdNextLayout = true;
+    (await button('控制中心')).click();
+    await expectRequest(10, 'read_tuning');
+    await wait(() => releaseLayout && rate() && layouts.at(-1) === layoutHeight(), 'held Quality layout request');
+    const qualityHeight = layoutHeight();
+    (await button('连接状态')).click();
+    await expectRequest(11, 'metrics', 1);
+    await wait(() => panel()?.querySelector('[aria-label="实时串流状态"]'), 'Connection Status visible');
+    const statsHeight = layoutHeight();
+    check(statsHeight < qualityHeight, `Connection Status did not shrink layout (${qualityHeight} → ${statsHeight})`);
+    for (let frame = 0; frame < 3; frame++) await new Promise(resolve => requestAnimationFrame(resolve));
+    check(layouts.length === firstLayout + 1 && layouts.at(-1) === qualityHeight,
+      'GTK received another layout request before acknowledging the first');
+    releaseLayout();
+    releaseLayout = undefined;
+    await wait(() => layouts.length === firstLayout + 2 && layouts.at(-1) === layoutHeight() &&
+      layouts.at(-1) === statsHeight, 'GTK requested the measured Connection Status height');
+    (await button('画质')).click();
+    await expectRequest(12, 'metrics', 0);
+
+    await publish({ percent: 50 });
+    await wait(() => rate()?.value === '50' && !target()?.includes('主机编码目标'), 'missing encoder target');
+    check(!automatic() && !rate().disabled && panel()?.textContent.includes('本次连接不支持自动码率'),
+      'Older host lost its manual tiers or advertised unsupported automatic bitrate');
+    check(ceilingVisible(), 'Missing encoder target hid the connection ceiling');
+    view.quality = { ...quality, autoBitrate: true };
+    await publish({});
+    await wait(() => panel()?.textContent.includes('已偏好自动码率，本次连接不支持'), 'unsupported preferred automatic bitrate');
+    check(!automatic() && !rate() && !target()?.includes('主机编码目标') && ceilingVisible(),
+      'Unsupported host displayed an automatic switch, adjustable rate, or fabricated encoder target');
+    check(requests.length === 13, 'Live bitrate issued an unexpected command such as reconnect');
+
+    const resolution = () => panel()?.querySelector('.chrome-video-format label:first-child select');
+    const fps = () => panel()?.querySelector('.chrome-video-format label:nth-child(2) select');
+    const apply = () => panel()?.querySelector('.apply-video-format');
+    await wait(() => resolution()?.value === '3840x2160' && fps()?.value === '120', 'current video format');
+    check(apply().disabled, 'Unchanged format can be re-applied');
+    change(resolution(), '2560x1440');
+    change(fps(), '90');
+    await wait(() => !apply()?.disabled, 'edited video format');
+    check(requests.length === 13 && ceilingVisible(), 'Draft changed active quality or sent an early request');
+    (await button('应用画质')).click();
+    await expectRequest(13, 'quality');
+    check(JSON.stringify(requests[13].quality) === JSON.stringify({width: 2560, height: 1440, fps: 90}),
+      'Apply did not send only the new video format');
+    await publish({}, {}, {rendered: false, qualityChanging: true});
+    await wait(() => apply()?.disabled && panel()?.textContent.includes('正在重新协商画质…'), 'quality restart feedback');
+    check(resolution().disabled && fps().disabled && ceilingVisible(), 'Restart previewed an unconfirmed format');
+
+    await publish(updated, {}, {qualityChanging: false, qualityError: '画质未能应用'});
+    await wait(() => document.querySelector('.chrome-error')?.textContent.includes('画质未能应用') && !apply()?.disabled,
+      'recoverable quality error');
+    check(resolution().value === '2560x1440' && fps().value === '90' && ceilingVisible(),
+      'Failed quality change lost the draft or changed the confirmed format');
+    (await button('应用画质')).click();
+    await wait(() => requests.filter(request => request.action === 'quality').length === 2, 'retry video format');
+    const nextQuality = { ...view.quality, width: 2560, height: 1440, fps: 90 };
+    await publish(updated, {}, {quality: nextQuality, qualityChanging: false});
+    await wait(() => apply()?.disabled && panel()?.textContent.includes('2K · 90 fps · 连接上限 80 Mbps'), 'acknowledged format');
+    check(resolution().value === '2560x1440' && fps().value === '90' && !document.querySelector('.chrome-error'),
+      'Successful format readback did not update the controls or clear error feedback');
+
+    const main = view.displays.outputs[0];
+    const secondary = { id: 'second', name: '第二屏幕', index: 1, width: 2560, height: 1440, current: false };
+    const displayState = (outputs, extra = {}) => ({ ...view.displays, outputs, ...extra });
+    const tab = name => [...document.querySelectorAll('[role=tab]')].find(node => node.textContent === name);
+    const firstSelected = () => tab(main.name)?.getAttribute('aria-selected') === 'true';
+    view.quality = nextQuality;
+    view.displays = displayState([main, secondary]);
+    await publish(initial);
+    await wait(() => tab(secondary.name), 'second screen tab');
+    (await button('关闭控制中心')).click();
+    tab(main.name).focus();
+    tab(main.name).dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true}));
+    check(document.activeElement === tab(secondary.name) && firstSelected(), 'Arrow focus switched screens before activation');
+    tab(secondary.name).click();
+    const switched = await wait(() => requests.find(request => request.action === 'switch'), 'screen switch request');
+    check(switched.display === secondary.id && firstSelected(), 'Screen selection updated before native confirmation');
+    await publish(initial, {}, {displays: displayState([main, secondary], {busy: true, target: secondary.id})});
+    await wait(() => tab(secondary.name)?.getAttribute('aria-busy') === 'true' && firstSelected(), 'pending target state');
+    view.displays = displayState([{ ...main, current:false }, { ...secondary, current:true }]);
+    await publish(initial);
+    await wait(() => tab(secondary.name)?.getAttribute('aria-selected') === 'true', 'native selected target');
+    (await button('收起 测试屏幕')).click();
+    await wait(() => !tab(main.name), 'hide inactive screen tab');
+    const inventoryTrigger = await button('屏幕列表');
+    inventoryTrigger.focus();
+    inventoryTrigger.click();
+    const screenInventory = () => document.querySelector('#session-screens');
+    const restore = await wait(() => [...screenInventory()?.querySelectorAll('button') ?? []].find(row =>
+      row.textContent.includes(main.name) && row.textContent.includes('已收起')), 'hidden screen recoverable');
+    restore.click();
+    await wait(() => tab(main.name) && !screenInventory(), 'show requested hidden tab');
+    check(tab(secondary.name).getAttribute('aria-selected') === 'true', 'Restored tab claimed selection early');
+    await wait(() => document.activeElement === inventoryTrigger, 'return focus to the screen-list button');
+
+    (await button('查看连接状态')).click();
+    await wait(() => panel()?.querySelector('[aria-label="实时串流状态"]'), 'toolbar connection status shortcut');
+    check(requests.some(request => request.action === 'metrics' && request.value === 1),
+      'Connection shortcut did not request streaming statistics');
+
+    const clipboard = await button('发送本机剪贴板文字');
+    check(!requests.some(request => request.action === 'clipboard_paste'), 'Clipboard was sent automatically');
+    clipboard.click();
+    await wait(() => requests.some(request => request.action === 'clipboard_paste'), 'explicit clipboard request');
+    await publish(initial, {}, {clipboardStatus: 'sending'});
+    await wait(() => clipboard.disabled && document.querySelector('.chrome-clipboard')?.textContent.includes('正在发送'),
+      'clipboard sending feedback');
+    await publish(initial, {}, {clipboardStatus: 'queued'});
+    await wait(() => !clipboard.disabled && document.querySelector('.chrome-clipboard')?.textContent.includes('文字已加入发送队列'),
+      'clipboard queue acknowledgement');
+    (await button('关闭剪贴板提示')).click();
+    await wait(() => !document.querySelector('.chrome-clipboard'), 'dismiss clipboard feedback');
+    result.dataset.result = 'passed';
+  } catch (error) {
+    releaseLayout?.();
+    result.textContent = error.message;
+    result.dataset.result = 'failed';
+  }
+</script>
+</html>

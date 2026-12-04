@@ -1,0 +1,16 @@
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -2375,9 +2375,11 @@
+     if (!encode_device->data) {
+       auto software_encode_device = std::make_unique<avcodec_software_encode_device_t>();
+ 
++      const bool tuned_mode = (width == 2560 && height == 1440 && (config.framerate == 60 || config.framerate == 120)) ||
++                              (width == 3840 && height == 2160 && (config.framerate == 60 || config.framerate == 120));
+       const bool tune_conversion = config::video.capture == "x11" && video_format.name == "hevc_nvenc" &&
+-                                   sw_fmt == AV_PIX_FMT_NV12 && config.framerate == 60 &&
+-                                   width == 2560 && height == 1440 && config.width == width && config.height == height;
++                                   sw_fmt == AV_PIX_FMT_NV12 && tuned_mode &&
++                                   config.width == width && config.height == height;
+       if (software_encode_device->init(width, height, frame.get(), sw_fmt, hardware, tune_conversion)) {
+         return nullptr;
+       }

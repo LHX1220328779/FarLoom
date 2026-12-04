@@ -1,0 +1,195 @@
+{
+  "purpose": "native client runtime QML modules",
+  "packages": [
+    {
+      "package": "libqt6network6",
+      "version": "6.2.4+dfsg-2ubuntu1.1",
+      "architecture": "amd64",
+      "filename": "libqt6network6_6.2.4+dfsg-2ubuntu1.1_amd64.deb",
+      "size": 645028,
+      "sha256": "0ae9c4436376741e67199303e3a3b5ec7ff9a6076ebf230872b7b44d280604b7",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-base/libqt6network6_6.2.4%2bdfsg-2ubuntu1.1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-base/libqt6network6_6.2.4%2bdfsg-2ubuntu1.1_amd64.deb"
+    },
+    {
+      "package": "libqt6qml6",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "libqt6qml6_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 1657884,
+      "sha256": "077bf768900ef6d6cc82b56fb4113cbb8c62e84f7a0111448f9306b17ec64415",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6qml6_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6qml6_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "libqt6labssettings6",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "libqt6labssettings6_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 33564,
+      "sha256": "e752435998235ae3897aced4dc3fcd74777d62be6721afa933b92f48ebaa16a2",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6labssettings6_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6labssettings6_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "libqt6opengl6",
+      "version": "6.2.4+dfsg-2ubuntu1.1",
+      "architecture": "amd64",
+      "filename": "libqt6opengl6_6.2.4+dfsg-2ubuntu1.1_amd64.deb",
+      "size": 235650,
+      "sha256": "cac8efb411fd34ca2630c6a53bd1d8b5d27d4f3b926db98787a4677d9973c6b9",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-base/libqt6opengl6_6.2.4%2bdfsg-2ubuntu1.1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-base/libqt6opengl6_6.2.4%2bdfsg-2ubuntu1.1_amd64.deb"
+    },
+    {
+      "package": "libqt6qmlmodels6",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "libqt6qmlmodels6_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 249042,
+      "sha256": "a7c070229806bf9ca61468101667ef63fb7d41893899f685c1dfd87f8477d6ad",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6qmlmodels6_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6qmlmodels6_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "libqt6qmlworkerscript6",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "libqt6qmlworkerscript6_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 41194,
+      "sha256": "1e26e56c0ee68fae80daecd7ee48ea6aa9a306f0874b1ff621afdcc516dde136",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6qmlworkerscript6_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6qmlworkerscript6_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "libqt6quick6",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "libqt6quick6_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 1963292,
+      "sha256": "b392c10270e8ebc98ceffb7bc6dcdbf3017f083c6a4404d38ce374998373f761",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quick6_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quick6_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "libqt6quicktemplates2-6",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "libqt6quicktemplates2-6_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 569162,
+      "sha256": "9ff81782ed0f3104e9d4d6616072575884ae179828bf6e2053b57a6e88c470e1",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quicktemplates2-6_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quicktemplates2-6_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "libqt6quickcontrols2-6",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "libqt6quickcontrols2-6_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 34800,
+      "sha256": "67478512205a06f32dd51218275a66caf44168d35c6d3a451008926fb92e3b1c",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quickcontrols2-6_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quickcontrols2-6_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "libqt6quickcontrols2impl6",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "libqt6quickcontrols2impl6_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 83552,
+      "sha256": "31bd74a4406899b0257f0d446e3e69558754f8b0486bd4585e6a273d15b0e72a",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quickcontrols2impl6_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quickcontrols2impl6_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "libqt6quicklayouts6",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "libqt6quicklayouts6_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 73338,
+      "sha256": "55a985bfcff794c3a1408760a8adca1b6338441f42cff91f07bf60d448a36682",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quicklayouts6_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/libqt6quicklayouts6_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "qml6-module-qt-labs-settings",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "qml6-module-qt-labs-settings_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 17604,
+      "sha256": "774054d542f73f92ade5332bf35dff15b3d6951e69e212e1561971e9f16e852d",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qt-labs-settings_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qt-labs-settings_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "qml6-module-qtqml-models",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "qml6-module-qtqml-models_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 20098,
+      "sha256": "3a9d1add435ecfa42ca321f93f5f6fdc731b67e8b57553f564170596e4488b25",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtqml-models_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtqml-models_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "qml6-module-qtqml-workerscript",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "qml6-module-qtqml-workerscript_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 17618,
+      "sha256": "91460b0eed2abd5189b5a86badc2537380bcff1fa9e7e400b476419068e67c74",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtqml-workerscript_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtqml-workerscript_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "qml6-module-qtquick",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "qml6-module-qtquick_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 51552,
+      "sha256": "c1ecd55ece94acf4d9b84db2536013f9b5658ff53673faa80d45fea813d2f20c",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "qml6-module-qtquick-controls",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "qml6-module-qtquick-controls_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 957900,
+      "sha256": "783880ab2de160bbdcc72ef7556420ea99867ec1942ca46d450bcd65b1abe171",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick-controls_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick-controls_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "qml6-module-qtquick-layouts",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "qml6-module-qtquick-layouts_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 18604,
+      "sha256": "8931f5a8645de510a1b0ca64ba84357c0b39b3440695a0aeed46a22677ff3186",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick-layouts_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick-layouts_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "qml6-module-qtquick-templates",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "qml6-module-qtquick-templates_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 35592,
+      "sha256": "8c7c68bcc6238988a5bba205492b0062ff078eabd3d0bd5d1af7355741c3425d",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick-templates_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick-templates_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    },
+    {
+      "package": "qml6-module-qtquick-window",
+      "version": "6.2.4+dfsg-3ubuntu1",
+      "architecture": "amd64",
+      "filename": "qml6-module-qtquick-window_6.2.4+dfsg-3ubuntu1_amd64.deb",
+      "size": 17874,
+      "sha256": "dc49ee12d104ba37dd5f666cd705cdc8991323ed6affd0e35b283778f70c76dd",
+      "metadata_uri": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick-window_6.2.4%2bdfsg-3ubuntu1_amd64.deb",
+      "download_uri": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/universe/q/qt6-declarative/qml6-module-qtquick-window_6.2.4%2bdfsg-3ubuntu1_amd64.deb"
+    }
+  ]
+}

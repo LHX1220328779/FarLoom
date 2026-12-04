@@ -1,0 +1,191 @@
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -30,6 +30,12 @@
+ 
+   static int start_audio_control(audio_ctx_t &ctx);
+   static void stop_audio_control(audio_ctx_t &);
++
++  static std::atomic_int playback_state {-1};
++
++  int host_playback_state() {
++    return playback_state.load(std::memory_order_acquire);
++  }
+   static void apply_surround_params(opus_stream_config_t &stream, const stream_params_t &params);
+ 
+   /**
+@@ -230,6 +236,13 @@
+     // Audio is initialized, so we don't want to print the failure message
+     init_failure_fg.disable();
+ 
++#ifdef __linux__
++    auto playback_event = mail->event<int>(playback_mail);
++    std::string current_sink = *sink;
++    playback_state.store(host_audio ? 1 : 0, std::memory_order_release);
++    auto clear_playback = util::fail_guard([]() { playback_state.store(-1, std::memory_order_release); });
++#endif
++
+     // Capture takes place on this thread
+     platf::adjust_thread_priority(platf::thread_priority_e::critical);
+ 
+@@ -246,6 +259,32 @@
+     int samples_per_frame = frame_size * stream.channelCount;
+ 
+     while (!shutdown_event->peek()) {
++#ifdef __linux__
++      if (const auto request = playback_event->try_pop()) {
++        const bool requested = *request == 1;
++        const std::string target = requested ? (config::audio.sink.empty() ? ref->sink.host : config::audio.sink) :
++            (ref->sink.null ? (stream.channelCount == 8 ? ref->sink.null->surround71 :
++                stream.channelCount == 6 ? ref->sink.null->surround51 : ref->sink.null->stereo) : std::string {});
++        if (requested != host_audio && !target.empty()) {
++          const std::string previous = current_sink;
++          if (control->set_sink(target) == 0) {
++            auto next = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate,
++                                           frame_size, continuous_audio, requested);
++            if (next) {
++              mic = std::move(next);
++              host_audio = requested;
++              current_sink = target;
++              playback_state.store(host_audio ? 1 : 0, std::memory_order_release);
++              // The context owns restoration even after switching back to the physical output.
++              ref->restore_sink = true;
++              BOOST_LOG(info) << "FarLoom host playback: " << (host_audio ? "enabled" : "disabled");
++            } else {
++              control->set_sink(previous);
++            }
++          }
++        }
++      }
++#endif
+       std::vector<float> sample_buffer;
+       sample_buffer.resize(samples_per_frame);
+ 
+--- a/src/audio.h
++++ b/src/audio.h
+@@ -120,6 +120,10 @@
+    */
+   audio_ctx_ref_t get_audio_ctx_ref();
+ 
++  // Linux live routing is changed on the capture thread, using the session mailbox.
++  constexpr std::string_view playback_mail = "farloom_host_audio";
++  int host_playback_state();
++
+   /**
+    * @brief Check if the audio sink held by audio context is available.
+    * @returns True if available (and can probably be restored), false otherwise.
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -298,6 +298,7 @@
+     std::unique_ptr<platf::client_input_t> client_context;  ///< Client context.
+ 
+     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;  ///< Touch port event.
++    safe::mail_raw_t::event_t<int> host_audio_event;
+     platf::feedback_queue_t feedback_queue;  ///< Queue used to deliver controller feedback to the platform backend.
+ 
+     std::list<std::vector<uint8_t>> input_queue;  ///< Validated input packets waiting for processing.
+@@ -436,6 +437,7 @@
+     // The previous transport may have disappeared before its UP/CANCEL arrived.
+     reset_client_pointers(input);
+     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
++    input->host_audio_event = mail->event<int>(audio::playback_mail);
+     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+ 
+     for (int client_index = 0; client_index < input->gamepads.size(); ++client_index) {
+@@ -1207,6 +1209,11 @@
+ #ifdef SUNSHINE_BUILD_X11
+     if (packet->flags == 0x40) {
+       const auto code = util::endian::little(static_cast<std::uint16_t>(packet->keyCode));
++      if (!release && !packet->modifiers && (code == 0x4610 || code == 0x4611) &&
++          stream::session::active_count() == 1 && input->host_audio_event) {
++        input->host_audio_event->raise(code == 0x4611 ? 1 : 0);
++        return;
++      }
+       if (!release && !packet->modifiers && code >= 0x4600 && code < 0x460c &&
+           config::video.capture == "x11" && stream::session::active_count() == 1) {
+         mail::man->event<int>(mail::switch_display)->raise(code - 0x4600);
+@@ -2387,6 +2394,7 @@
+           mail->event<input::touch_port_t>(mail::touch_port),
+           mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)
+         );
++        input->host_audio_event = mail->event<int>(audio::playback_mail);
+         state.inputs.try_emplace(std::move(session_id), input);
+       }
+     }
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -1269,6 +1269,13 @@
+     tree.put("root.PairStatus", pair_status);
+     tree.put("root.currentgame", current_appid);
+     tree.put("root.state", current_appid > 0 ? "SUNSHINE_SERVER_BUSY" : "SUNSHINE_SERVER_FREE");
++
++#ifdef __linux__
++    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
++      tree.put("root.FarLoomAudioLive", config::audio.stream && config::input.keyboard && stream::session::active_count() == 1 ? 1 : 0);
++      tree.put("root.FarLoomHostAudio", audio::host_playback_state());
++    }
++#endif
+ 
+ #ifdef SUNSHINE_BUILD_X11
+     // Expose display identities only through the paired client's existing TLS channel.
+--- a/src/platform/linux/audio.cpp
++++ b/src/platform/linux/audio.cpp
+@@ -601,9 +601,9 @@
+         // An attempt was made to always use default to match the switching mechanic,
+         // but this happens right after the swap so the default returned by PA was not
+         // the new one just set!
+-        auto sink_name = config::audio.sink;
++        auto sink_name = requested_sink;
+         if (sink_name.empty()) {
+-          sink_name = requested_sink;
++          sink_name = config::audio.sink;
+         }
+         if (sink_name.empty()) {
+           sink_name = get_default_sink_name();
+@@ -624,6 +624,29 @@
+        * @return Status from updating sink.
+        */
+       int set_sink(const std::string &sink) override {
++        // Changing the default only affects new streams on PulseAudio. Move
++        // applications already playing on that output as part of the same action.
++        const auto previous = get_default_sink_name();
++        std::uint32_t previous_index = PA_INVALID_INDEX;
++        auto info_done = safe::make_alarm<int>();
++        cb_t<pa_sink_info *> sink_cb = [&](ctx_t::pointer, const pa_sink_info *info, int eol) {
++          if (info) previous_index = info->index;
++          if (eol) info_done->ring(eol < 0 ? -1 : 0);
++        };
++        op_t info_op {pa_context_get_sink_info_by_name(ctx.get(), previous.c_str(), cb<pa_sink_info *>, &sink_cb)};
++        if (!info_op) return -1;
++        info_done->wait();
++        if (*info_done->status() || previous_index == PA_INVALID_INDEX) return -1;
++        std::vector<std::uint32_t> playing;
++        auto list_done = safe::make_alarm<int>();
++        cb_t<pa_sink_input_info *> inputs_cb = [&](ctx_t::pointer, const pa_sink_input_info *info, int eol) {
++          if (info && info->sink == previous_index) playing.push_back(info->index);
++          if (eol) list_done->ring(eol < 0 ? -1 : 0);
++        };
++        op_t list_op {pa_context_get_sink_input_info_list(ctx.get(), cb<pa_sink_input_info *>, &inputs_cb)};
++        if (!list_op) return -1;
++        list_done->wait();
++        if (*list_done->status()) return -1;
+         auto alarm = safe::make_alarm<int>();
+ 
+         BOOST_LOG(info) << "Setting default sink to: ["sv << sink << "]"sv;
+@@ -650,6 +673,17 @@
+ 
+         requested_sink = sink;
+ 
++        for (const auto input : playing) {
++          auto moved = safe::make_alarm<int>();
++          op_t move_op {pa_context_move_sink_input_by_name(ctx.get(), input, sink.c_str(), success_cb, moved.get())};
++          if (!move_op) return -1;
++          moved->wait();
++          if (*moved->status() && pa_context_errno(ctx.get()) != PA_ERR_NOENTITY) {
++            BOOST_LOG(error) << "Couldn't move playing application to the selected audio output";
++            return -1;
++          }
++        }
++
+         return 0;
+       }
+ 

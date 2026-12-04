@@ -1,0 +1,12 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "FarLoom",
+  "identifier": "dev.farloom.android",
+  "version": "0.1.0",
+  "build": { "frontendDist": "../dist/app", "beforeBuildCommand": "npm run build" },
+  "app": {
+    "windows": [{ "label": "main", "title": "远岚", "width": 1120, "height": 720, "minWidth": 320, "minHeight": 420, "useHttpsScheme": true }],
+    "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src https://open.weixin.qq.com https://*:*/oauth/wechat/callback; form-action 'none'; base-uri 'none'" }
+  },
+  "bundle": { "active": false }
+}

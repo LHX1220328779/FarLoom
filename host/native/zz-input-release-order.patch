@@ -1,0 +1,157 @@
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -741,16 +741,31 @@
+   }
+ 
+   /**
+-   * @brief Forward a client input packet directly to the platform backend.
+-   *
+-   * @param input Platform input backend that receives the event.
+-   * @param packet Protocol packet being processed.
+-   */
++   * @brief Commit an already-received delayed left-button release before later input.
++   * @param input Stream whose delayed release is owned by the input task thread.
++   */
++  void flush_pending_left_button_release(const std::shared_ptr<input_t> &input) {
++    const auto pending = input->mouse_left_button_timeout;
++    if (pending == ENABLE_LEFT_BUTTON_DELAY || pending == DISABLE_LEFT_BUTTON_DELAY) {
++      return;
++    }
++
++    // Receipt of UP already cleared mouse_press, but the platform is still
++    // holding the button until this timer runs. Commit only that pending UP;
++    // a genuinely held drag has no pending release and must remain held.
++    task_pool.cancel(pending);
++    input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
++    if (!mouse_press[BUTTON_LEFT]) {
++      platf::button_mouse(platf_input, BUTTON_LEFT, true);
++    }
++  }
++
+   void passthrough(std::shared_ptr<input_t> &input, PNV_REL_MOUSE_MOVE_PACKET packet) {
+     if (!config::input.mouse) {
+       return;
+     }
+ 
++    flush_pending_left_button_release(input);
+     input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
+     platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
+   }
+@@ -914,6 +929,11 @@
+ 
+     auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
+     auto button = util::endian::big(packet->button);
++    if (button == BUTTON_LEFT && !release) {
++      // Complete a previous click before starting a new press. Otherwise the
++      // old timer can outlive this gesture and release the wrong drag.
++      flush_pending_left_button_release(input);
++    }
+     if (button > 0 && button < mouse_press.size()) {
+       if (mouse_press[button] != release) {
+         // button state is already what we want
+@@ -938,15 +958,14 @@
+      */
+     if (button == BUTTON_LEFT && release && !input->mouse_left_button_timeout) {
+       auto f = [=]() {
+-        auto left_released = mouse_press[BUTTON_LEFT];
+-        if (left_released) {
+-          // Already released left button
++        input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
++        if (mouse_press[BUTTON_LEFT]) {
++          // A new press must not be released by an older delayed callback.
+           return;
+         }
+         platf::button_mouse(platf_input, BUTTON_LEFT, release);
+ 
+         mouse_press[BUTTON_LEFT] = false;
+-        input->mouse_left_button_timeout = nullptr;
+       };
+ 
+       input->mouse_left_button_timeout = task_pool.pushDelayed(std::move(f), 10ms).task_id;
+@@ -1195,6 +1214,7 @@
+       return;
+     }
+ #endif
++    flush_pending_left_button_release(input);
+     auto keyCode = packet->keyCode & 0x00FF;
+ 
+     update_modifier_state(*input, keyCode, release);
+@@ -1306,11 +1326,12 @@
+    *
+    * @param packet Protocol packet being processed.
+    */
+-  void passthrough(const NV_UNICODE_PACKET *packet) {
++  void passthrough(std::shared_ptr<input_t> &input, const NV_UNICODE_PACKET *packet) {
+     if (!config::input.keyboard) {
+       return;
+     }
+ 
++    flush_pending_left_button_release(input);
+     int size = util::endian::big(packet->header.size) - sizeof(packet->header.magic);
+     platf::unicode(platf_input, packet->text, size);
+   }
+@@ -2133,7 +2154,7 @@
+         passthrough(input, (PNV_KEYBOARD_PACKET) payload);
+         break;
+       case UTF8_TEXT_EVENT_MAGIC:
+-        passthrough(static_cast<const NV_UNICODE_PACKET *>(static_cast<const void *>(payload)));
++        passthrough(input, static_cast<const NV_UNICODE_PACKET *>(static_cast<const void *>(payload)));
+         break;
+       case MULTI_CONTROLLER_MAGIC_GEN5:
+         passthrough(input, (PNV_MULTI_CONTROLLER_PACKET) payload);
+@@ -2243,6 +2264,7 @@
+    * @param input Retained stream input state to reset.
+    */
+   void reset_input_state(const std::shared_ptr<input_t> &input) {
++    flush_pending_left_button_release(input);
+     reset_client_pointers(input);
+     reset_mouse_buttons();
+     reset_keyboard_keys();
+--- a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
++++ b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+@@ -2883,7 +2883,15 @@
+             break;
+         }
+ 
+-        XFlush(display_);
++        // Keyboard and mouse use independent X11 connections. Completing a
++        // button release at the server preserves click-before-key ordering
++        // when the next input is sent through the keyboard connection.
++        // Motion and button-down keep the nonblocking flush path.
++        if (event.kind == MouseEventKind::button && !event.pressed) {
++          XSync(display_, False);
++        } else {
++          XFlush(display_);
++        }
+         return OperationStatus::success();
+       }
+ 
+--- a/third-party/libvirtualhid/tests/fixtures/linux_backend_test_hooks.cpp
++++ b/third-party/libvirtualhid/tests/fixtures/linux_backend_test_hooks.cpp
+@@ -353,6 +353,10 @@
+   return 0;
+ }
+ 
++int lvh_linux_test_x_sync(Display *, Bool) {
++  return 0;
++}
++
+ int lvh_linux_test_default_screen(Display *) {
+   return 0;
+ }
+@@ -579,6 +583,7 @@
+     #define DisplayWidth lvh_linux_test_display_width
+     #define XCloseDisplay lvh_linux_test_x_close_display
+     #define XFlush lvh_linux_test_x_flush
++    #define XSync lvh_linux_test_x_sync
+     #define XKeysymToKeycode lvh_linux_test_x_keysym_to_keycode
+     #define XOpenDisplay lvh_linux_test_x_open_display
+     #define XDefaultRootWindow(display) Window {1}
+@@ -611,6 +616,7 @@
+     #undef XNextEvent
+     #undef XKeysymToKeycode
+     #undef XFlush
++    #undef XSync
+     #undef XCloseDisplay
+     #undef DisplayWidth
+     #undef DisplayHeight

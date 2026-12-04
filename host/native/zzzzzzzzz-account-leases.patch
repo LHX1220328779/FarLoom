@@ -1,0 +1,107 @@
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -53,6 +53,8 @@
+   namespace pt = boost::property_tree;
+ 
+   crypto::cert_chain_t cert_chain;  ///< Enabled paired-client certificates accepted by Sunshine's GameStream HTTPS server.
++  static std::set<std::string> account_leases;
++  static std::chrono::steady_clock::time_point account_until;
+ 
+   /**
+    * @brief Get the mutex protecting paired-client authorization state.
+@@ -358,6 +360,15 @@
+    * @note The caller must hold `client_auth_mutex()`.
+    */
+   const char *verify_client_certificate(X509 *certificate) {
++    if (!account_leases.empty() && std::chrono::steady_clock::now() < account_until) {
++      // TLS proves possession of this exact ephemeral key. Persistent pairings remain separate.
++      for (const auto &pem : account_leases) {
++        auto leaf = crypto::x509(pem);
++        if (leaf && X509_cmp(certificate, leaf.get()) == 0) {
++          return nullptr;
++        }
++      }
++    }
+     if (const auto verification_error = cert_chain.verify(certificate); verification_error) {
+       return verification_error;
+     }
+@@ -367,6 +378,26 @@
+   /**
+    * @brief Load state from its backing store.
+    */
++  bool replace_account_leases(const std::string &host, const nlohmann::json &certificates) {
++    if (host.empty() || http::unique_id != host || !certificates.is_array() || certificates.size() > 8) return false;
++    std::set<std::string> next;
++    for (const auto &entry : certificates) {
++      if (!entry.is_string()) return false;
++      const auto pem = entry.get<std::string>();
++      if (pem.size() > 4096 || pem.empty() || canonical_certificate_pem(pem) != pem || !next.insert(pem).second) return false;
++    }
++    std::set<std::string> removed;
++    {
++      std::lock_guard lock {client_auth_mutex()};
++      for (const auto &item : client_root.named_devices) if (next.contains(item.cert)) return false;
++      for (const auto &item : account_leases) if (!next.contains(item)) removed.insert(item);
++      account_leases.swap(next);
++      account_until = std::chrono::steady_clock::now() + 18s;
++    }
++    for (const auto &pem : removed) rtsp_stream::terminate_sessions_by_cert(pem);
++    return true;
++  }
++
+   void load_state() {
+     if (!fs::exists(config::nvhttp.file_state)) {
+       BOOST_LOG(info) << "File "sv << config::nvhttp.file_state << " doesn't exist"sv;
+@@ -1791,8 +1822,14 @@
+     std::jthread ssl {accept_and_run, &https_server};
+     std::jthread tcp {accept_and_run, &http_server};
+ 
+-    // Wait for any event
+-    shutdown_event->view();
++    while (!shutdown_event->view(1s)) {
++      std::set<std::string> expired;
++      {
++        std::lock_guard lock {client_auth_mutex()};
++        if (std::chrono::steady_clock::now() >= account_until) expired.swap(account_leases);
++      }
++      for (const auto &pem : expired) rtsp_stream::terminate_sessions_by_cert(pem);
++    }
+ 
+     https_server.stop();
+     http_server.stop();
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -354,6 +354,7 @@
+    * @examples_end
+    */
+   nlohmann::json get_all_clients();
++  bool replace_account_leases(const std::string &host, const nlohmann::json &certificates);
+ 
+   /**
+    * @brief Remove all paired clients.
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -2364,6 +2364,23 @@
+     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
+     server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
+     server.resource["^/api/clients/update$"]["POST"] = updateClient;
++    server.resource["^/api/account/leases$"]["POST"] = [](resp_https_t response, req_https_t request) {
++      if (!authenticate(response, request)) return;
++      if (!request->remote_endpoint().address().is_loopback()) {
++        bad_request(response, request, "Local management only");
++        return;
++      }
++      if (!check_content_type(response, request, "application/json") ||
++          !validate_csrf_token(response, request, get_client_id(request))) return;
++      try {
++        const auto input = nlohmann::json::parse(request->content.string());
++        nlohmann::json result;
++        result["status"] = nvhttp::replace_account_leases(input.at("host").get<std::string>(), input.at("certificates"));
++        send_response(response, result);
++      } catch (const nlohmann::json::exception &) {
++        bad_request(response, request, "Invalid account lease");
++      }
++    };
+     server.resource["^/api/config$"]["GET"] = getConfig;
+     server.resource["^/api/config$"]["POST"] = saveConfig;
+     server.resource["^/api/configLocale$"]["GET"] = getLocale;

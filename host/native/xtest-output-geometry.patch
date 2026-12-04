@@ -1,0 +1,129 @@
+diff --git a/src/input.cpp b/src/input.cpp
+index 1fa5c08ee37176c1ea795e4a3ffa8ebde31646c8..a301292dc284bdc6bbb1ac5134cf23fd51ae9595 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -1368,14 +1368,14 @@ namespace input {
+   }
+ 
+   /**
+-   * @brief Normalizes coordinates to monitor-local logical touch dimensions.
++   * @brief Normalizes coordinates to the visible monitor, excluding encoded padding.
+    * @param touch_port The current touch port metadata.
+    * @param coords The in/out coordinate pair to normalize.
+    * @return The monitor-local touch port, or std::nullopt if dimensions are invalid.
+    */
+   std::optional<platf::touch_port_t> monitor_touch_port(const input::touch_port_t &touch_port, std::pair<float, float> &coords) {
+-    const float monitor_logical_w = (touch_port.width * touch_port.scalar_inv) / touch_port.scalar_tpcoords;
+-    const float monitor_logical_h = (touch_port.height * touch_port.scalar_inv) / touch_port.scalar_tpcoords;
++    const float monitor_logical_w = (touch_port.width - 2.0f * touch_port.client_offsetX) * touch_port.scalar_inv / touch_port.scalar_tpcoords;
++    const float monitor_logical_h = (touch_port.height - 2.0f * touch_port.client_offsetY) * touch_port.scalar_inv / touch_port.scalar_tpcoords;
+     if (monitor_logical_w <= 0.0f || monitor_logical_h <= 0.0f) {
+       BOOST_LOG(warning) << "Ignoring touch/pen input due to invalid logical touch dimensions"sv;
+       return std::nullopt;
+@@ -1387,10 +1387,10 @@ namespace input {
+     return platf::touch_port_t {
+       touch_port.offset_x,
+       touch_port.offset_y,
+-      static_cast<int>(monitor_logical_w),
+-      static_cast<int>(monitor_logical_h),
+-      static_cast<int>(monitor_logical_w),
+-      static_cast<int>(monitor_logical_h),
++      static_cast<int>(std::lround(monitor_logical_w)),
++      static_cast<int>(std::lround(monitor_logical_h)),
++      static_cast<int>(std::lround(monitor_logical_w)),
++      static_cast<int>(std::lround(monitor_logical_h)),
+     };
+   }
+ 
+diff --git a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+index 20ed3d9f93b781ff787631bec0d0e4f47d83ff03..a149256ddf604e58dc84f9547e0454b962448ab3 100644
+--- a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
++++ b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+@@ -2850,6 +2850,11 @@ namespace lvh::detail {
+           return OperationStatus::failure(ErrorCode::backend_unavailable, "XTest extension is not available");
+         }
+ 
++        root_ = XDefaultRootWindow(display_);
++        XSelectInput(display_, root_, StructureNotifyMask);
++        if (!XGetWindowAttributes(display_, root_, &geometry_)) {
++          return OperationStatus::failure(ErrorCode::backend_unavailable, "failed to read XTest root geometry");
++        }
+         return OperationStatus::success();
+       }
+ 
+@@ -2893,10 +2898,21 @@ namespace lvh::detail {
+     private:
+       void submit_absolute_motion(const MouseEvent &event) {
+         const auto screen = DefaultScreen(display_);
+-        const auto screen_width = DisplayWidth(display_, screen);
+-        const auto screen_height = DisplayHeight(display_, screen);
+-        const auto x = scale_absolute_axis(event.x, event.width) * std::max(screen_width - 1, 0) / absolute_axis_max;
+-        const auto y = scale_absolute_axis(event.y, event.height) * std::max(screen_height - 1, 0) / absolute_axis_max;
++        for (int pending = XEventsQueued(display_, QueuedAfterReading); pending > 0; --pending) {
++          XEvent change {};
++          XNextEvent(display_, &change);
++          if (change.type == ConfigureNotify && change.xconfigure.window == root_) {
++            geometry_.width = change.xconfigure.width;
++            geometry_.height = change.xconfigure.height;
++          }
++        }
++        const auto axis = [](std::int32_t value, std::int32_t extent, int pixels) {
++          const auto last = std::max(pixels - 1, 0);
++          return extent == pixels ? std::clamp<int>(value, 0, last) :
++                                    static_cast<int>(static_cast<std::int64_t>(scale_absolute_axis(value, extent)) * last / absolute_axis_max);
++        };
++        const auto x = axis(event.x, event.width, geometry_.width);
++        const auto y = axis(event.y, event.height, geometry_.height);
+         XTestFakeMotionEvent(display_, screen, x, y, CurrentTime);
+       }
+ 
+@@ -2910,6 +2926,8 @@ namespace lvh::detail {
+       }
+ 
+       Display *display_ = nullptr;
++      Window root_ {};
++      XWindowAttributes geometry_ {};
+     };
+ #else
+     bool can_use_xtest() {
+diff --git a/third-party/libvirtualhid/tests/fixtures/linux_backend_test_hooks.cpp b/third-party/libvirtualhid/tests/fixtures/linux_backend_test_hooks.cpp
+index 0111bb271103571b8841d5792660045b37057fee..92da0067eb86aed83a96151171807dcc4c3cb8ee 100644
+--- a/third-party/libvirtualhid/tests/fixtures/linux_backend_test_hooks.cpp
++++ b/third-party/libvirtualhid/tests/fixtures/linux_backend_test_hooks.cpp
+@@ -365,6 +365,12 @@ int lvh_linux_test_display_height(Display *, int) {
+   return 1080;
+ }
+ 
++int lvh_linux_test_window_attributes(Display *, Window, XWindowAttributes *geometry) {
++  geometry->width = 1920;
++  geometry->height = 1080;
++  return 1;
++}
++
+ int lvh_linux_test_xtest_fake_key_event(Display *, unsigned int, Bool, unsigned long) {
+   return 1;
+ }
+@@ -575,6 +581,11 @@ extern "C" void lvh_linux_test_libevdev_uinput_destroy(libevdev_uinput *raw_uinp
+     #define XFlush lvh_linux_test_x_flush
+     #define XKeysymToKeycode lvh_linux_test_x_keysym_to_keycode
+     #define XOpenDisplay lvh_linux_test_x_open_display
++    #define XDefaultRootWindow(display) Window {1}
++    #define XSelectInput(display, window, mask) static_cast<void>(0)
++    #define XGetWindowAttributes lvh_linux_test_window_attributes
++    #define XEventsQueued(display, mode) 0
++    #define XNextEvent(display, event) static_cast<void>(0)
+     #define XTestFakeButtonEvent lvh_linux_test_xtest_fake_button_event
+     #define XTestFakeKeyEvent lvh_linux_test_xtest_fake_key_event
+     #define XTestFakeMotionEvent lvh_linux_test_xtest_fake_motion_event
+@@ -593,6 +604,11 @@ extern "C" void lvh_linux_test_libevdev_uinput_destroy(libevdev_uinput *raw_uinp
+     #undef XTestFakeKeyEvent
+     #undef XTestFakeButtonEvent
+     #undef XOpenDisplay
++    #undef XDefaultRootWindow
++    #undef XSelectInput
++    #undef XGetWindowAttributes
++    #undef XEventsQueued
++    #undef XNextEvent
+     #undef XKeysymToKeycode
+     #undef XFlush
+     #undef XCloseDisplay

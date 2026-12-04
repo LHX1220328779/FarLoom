@@ -1,0 +1,23 @@
+<resources>
+    <item type="id" name="flSheetBack" />
+    <item type="id" name="flPanelInput" />
+    <item type="id" name="flPanelDisplay" />
+    <item type="id" name="flPanelKeyboard" />
+    <item type="id" name="flPanelZoom" />
+    <item type="id" name="flPanelDisconnect" />
+    <item type="id" name="flPanelRight" />
+    <item type="id" name="flPanelCancel" />
+    <item type="id" name="flPanelConfirm" />
+    <item type="id" name="flDeviceMenuDetails" />
+    <item type="id" name="flDeviceMenuRename" />
+    <item type="id" name="flDeviceNameInput" />
+    <item type="id" name="flDeviceMenuApps" />
+    <item type="id" name="flDeviceMenuPair" />
+    <item type="id" name="flDeviceMenuWake" />
+    <item type="id" name="flDeviceMenuResume" />
+    <item type="id" name="flDeviceMenuNetwork" />
+    <item type="id" name="flDeviceMenuLegacy" />
+    <item type="id" name="flDeviceMenuQuit" />
+    <item type="id" name="flDeviceMenuRemove" />
+    <item type="id" name="flPairPin" />
+</resources>

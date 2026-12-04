@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<title>Desktop assistance session regression</title>
+<div id="root"></div>
+<output id="result" data-result="running"></output>
+<script type="module">
+  const result = document.querySelector('#result');
+  const idle = { configured: true, connecting: false, devices: [], profiles: {}, error: '' };
+  const requests = [];
+  const stateFor = (account = idle, session) => ({
+    platform: 'desktop', devices: [], account, session, darkSystem: false, reduceSystem: true,
+    appearance: { theme: 'light', solid: false, reduceMotion: true, contrast: false },
+  });
+  const reply = ({ id }, ok, account, session) => window.farloomReceive({ id, ok, state: stateFor(account, session) });
+  const publish = (account, session) => window.farloomReceive({ state: stateFor(account, session) });
+  window.FarLoomWorkbench = { postMessage(message) {
+    const request = JSON.parse(message);
+    if (request.action === 'ready') reply(request, true);
+    else requests.push(request);
+  } };
+
+  const wait = async (find, description) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const value = find();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error(`Not found: ${description}`);
+  };
+  const dialog = () => document.querySelector('dialog[open]');
+  const scope = () => dialog() ?? document.querySelector('.desk-shell');
+  const button = label => wait(() => [...scope()?.querySelectorAll('button') ?? []].find(node =>
+    !node.disabled && (node.getAttribute('aria-label') || node.textContent.trim()) === label), label);
+  const click = async label => (await button(label)).click();
+  const type = async (label, value) => {
+    const field = await wait(() => [...scope()?.querySelectorAll('label') ?? []].find(node =>
+      node.textContent.trim() === label)?.querySelector('input'), label);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const escape = () => {
+    const keyCancel = new Event('cancel', { cancelable: true });
+    dialog().dispatchEvent(keyCancel);
+    check(keyCancel.defaultPrevented, 'Native dialog dismissal bypassed the application');
+  };
+  const target = '123456789', password = 'fixture-only';
+
+  try {
+    await import('../src/main.tsx');
+    await click('远程协助');
+    await type('对方设备 ID', target);
+    for (const accepted of [true, false]) {
+      const start = requests.length;
+      await type('授权码', password);
+      await click('连接电脑');
+      const connect = await wait(() => requests[start], 'connection command');
+      check(connect.action === 'account.connect' && connect.target === target && connect.password === password,
+        'Unexpected connection command');
+      await wait(() => dialog()?.querySelector('[role=status]')?.textContent.includes('正在发起连接'), 'pre-ack progress');
+      if (accepted) escape();
+      else await click('取消连接');
+      await wait(() => !dialog(), 'progress closed by cancel');
+      check(requests.length === start + 1, 'Disconnect was sent before the connection acknowledgement');
+      reply(connect, accepted, accepted ? { ...idle, connecting: true } : { ...idle, error: '迟到的拒绝' });
+      const disconnect = await wait(() => requests[start + 1], 'disconnect after connection acknowledgement');
+      check(disconnect.action === 'account.disconnect', 'Expected disconnect immediately after late connection acknowledgement');
+      reply(disconnect, true);
+      await click('我的设备');
+      await button('连接新设备');
+      check(!dialog() && !document.querySelector('.desk-live') && !scope().querySelector('[role=alert]'),
+        'Canceled connection left progress or displayed a late error');
+      await click('远程协助');
+      check(!scope().querySelector('[role=alert]'), 'Canceled connection displayed a late error in assistance');
+      check(requests.length === start + 2, 'Canceled connection triggered an extra command');
+    }
+
+    const connecting = { ...idle, connecting: true };
+    const pending = { busy: true, rendered: false, title: '正在连接' };
+    const resume = { ...pending, confirmResume: true, detail: '是否继续远端当前的「测试桌面」会话？取消将保留原状。' };
+    for (const proceed of [false, true]) {
+      const start = requests.length;
+      await type('授权码', password);
+      await click('连接电脑');
+      const connect = await wait(() => requests[start], 'connection command');
+      check(connect.action === 'account.connect', 'Expected a new assistance connection after cancellation');
+      reply(connect, true, connecting, pending);
+      publish(connecting, resume);
+      await button('继续连接');
+      check(dialog().querySelector('[role=status]')?.textContent.includes(resume.detail), 'Verified remote application not disclosed');
+      if (proceed) {
+        await click('继续连接');
+        const consent = await wait(() => requests[start + 1], 'resume confirmation');
+        check(consent.action === 'session.resume' && consent.value === true, 'Expected explicit resume confirmation');
+        reply(consent, true, connecting, pending);
+      } else {
+        const progress = dialog();
+        progress.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true }));
+        progress.click();
+        check(dialog() === progress && requests.length === start + 1, 'Backdrop click canceled the pending resume');
+        escape();
+        await wait(() => !dialog(), 'resume closed by Escape');
+        const disconnect = await wait(() => requests[start + 1], 'disconnect after canceled resume');
+        check(disconnect.action === 'account.disconnect', 'Escape did not use the grant cancellation path');
+        reply(disconnect, true);
+        await wait(() => !document.querySelector('.desk-live'), 'pending connection cleared after canceled resume');
+      }
+      check(requests.length === start + 2, 'Resume triggered an extra command');
+    }
+    const start = requests.length;
+    await button('取消连接');
+    check(!document.querySelector('.desk-live button')?.textContent.includes('返回远控'), 'Return offered before the first frame');
+
+    const live = { ...pending, rendered: true };
+    const viewNames = ['远程协助', '设置', '本机访问', '我的设备'];
+    publish(connecting, live);
+    await wait(() => !dialog(), 'progress closed on the first frame');
+    for (const [index, view] of viewNames.entries()) {
+      if (index > 0) await click(view);
+      check(document.querySelector('h1')?.textContent === view, `Unexpected page when returning from ${view}`);
+      const returnButton = await button('返回远控');
+      returnButton.focus();
+      check(document.activeElement === returnButton, `Return could not receive focus on ${view}`);
+      returnButton.click();
+      const show = await wait(() => requests[start + index], `return from ${view}`);
+      check(show.action === 'session.show', `Return from ${view} did not show the existing session`);
+      reply(show, true, connecting, live);
+    }
+    check(requests.length === start + viewNames.length, 'Returning triggered an extra command');
+    await click('远程协助');
+    const interruption = '远程连接已中断。请检查两端网络后重新连接。';
+    const ended = { busy: false, rendered: false, failed: true, title: '未完成操作', detail: interruption };
+    publish(connecting, { ...live, failed: true, detail: interruption });
+    publish({ ...idle, error: interruption }, ended);
+    await wait(() => dialog()?.textContent.includes(interruption), 'post-session failure');
+    check(document.querySelectorAll('dialog[open]').length === 1, 'A second modal blocked assistance after the viewer had ended');
+    const beforeReset = requests.length;
+    await click('关闭');
+    const reset = await wait(() => requests[beforeReset], 'acknowledge failure');
+    check(reset.action === 'session.reset', 'Closing a finished session started another cancellation');
+    reply(reset, true, { ...idle, error: interruption }, { busy: false, rendered: false });
+    await wait(() => !dialog(), 'failure dialog closed once');
+    check(document.querySelector('h1')?.textContent === '远程协助', 'Closing the failure left the assistance form');
+    await type('授权码', password);
+    await click('连接电脑');
+    const reconnect = await wait(() => requests[beforeReset + 1], 'new assistance connection');
+    check(reconnect.action === 'account.connect' && reconnect.target === target && reconnect.password === password,
+      'Could not reconnect to the same device after the failure');
+    reply(reconnect, true, connecting, pending);
+    publish(connecting, live);
+    await wait(() => !dialog(), 'progress closed on the reconnected first frame');
+    publish(idle, { busy: false, rendered: false });
+    await wait(() => !document.querySelector('.desk-live'), 'return removed when the session ended');
+    result.dataset.result = 'passed';
+  } catch (error) {
+    result.textContent = error.message;
+    result.dataset.result = 'failed';
+  }
+</script>
+</html>

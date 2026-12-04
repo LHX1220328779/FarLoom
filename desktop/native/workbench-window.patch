@@ -1,0 +1,114 @@
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -25,6 +25,7 @@
+ 
+ #define SDL_CODE_FLUSH_WINDOW_EVENT_BARRIER 100
+ #define SDL_CODE_BRIDGE_PICKER 200
++#define SDL_CODE_BRIDGE_FIRST_FRAME 201
+ #define SDL_CODE_GAMECONTROLLER_RUMBLE 101
+ #define SDL_CODE_GAMECONTROLLER_RUMBLE_TRIGGERS 102
+ #define SDL_CODE_GAMECONTROLLER_SET_MOTION_EVENT_STATE 103
+@@ -672,6 +673,18 @@
+             {"video_format", m_ActiveVideoFormat}, {"hardware_decoder", hardwareDecoder}};
+ }
+ 
++void Session::reportBridgeDecodedFrame(uint64_t monotonicUs, int width, int height)
++{
++    m_BridgeVideoGuard.decoded(monotonicUs);
++    if (m_BridgeObserver && width == m_Preferences->width && height == m_Preferences->height &&
++        !m_BridgeWindowReady.exchange(true)) {
++        SDL_Event event{};
++        event.type = SDL_USEREVENT;
++        event.user.code = SDL_CODE_BRIDGE_FIRST_FRAME;
++        if (SDL_PushEvent(&event) != 1) m_BridgeWindowReady.store(false);
++    }
++}
++
+ void Session::reportBridgeVideoReady()
+ {
+     if (m_BridgeObserver && m_VideoDecoder) {
+@@ -1982,6 +1995,8 @@
+ 
+     // We always want a resizable window with High DPI enabled
+     Uint32 defaultWindowFlags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
++    const bool waitForPicture = bool(m_BridgeObserver);
++    if (waitForPicture) defaultWindowFlags |= SDL_WINDOW_HIDDEN;
+ 
+     // If we're starting in windowed mode and the Moonlight GUI is maximized or
+     // minimized, match that with the streaming window.
+@@ -2071,7 +2086,7 @@
+     updateOptimalWindowDisplayMode();
+ 
+     // Enter full screen if requested
+-    if (m_IsFullScreen) {
++    if (m_IsFullScreen && !waitForPicture) {
+         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+     }
+ 
+@@ -2082,7 +2097,7 @@
+     // We still capture in windowed absolute mode because it doesn't
+     // constrain the motion of the cursor. This allows the user to
+     // easily reposition or resize the window.
+-    if (m_IsFullScreen || m_Preferences->absoluteMouseMode) {
++    if (!waitForPicture && (m_IsFullScreen || m_Preferences->absoluteMouseMode)) {
+         // HACK: For Wayland, we wait until we get the first SDL_WINDOWEVENT_ENTER
+         // event where it seems to work consistently on GNOME. For other platforms,
+         // especially where SDL may call SDL_RecreateWindow(), we must only capture
+@@ -2130,6 +2145,12 @@
+     // Hijack this thread to be the SDL main thread. We have to do this
+     // because we want to suspend all Qt processing until the stream is over.
+     SDL_Event event;
++    if (waitForPicture) {
++        // Hidden windows do not receive the initial SHOWN event that starts the decoder.
++        SDL_Event setup{};
++        setup.type = SDL_RENDER_DEVICE_RESET;
++        SDL_PushEvent(&setup);
++    }
+     for (;;) {
+ #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
+         // SDL 2.0.18 has a proper wait event implementation that uses platform
+@@ -2182,6 +2203,14 @@
+ 
+         case SDL_USEREVENT:
+             switch (event.user.code) {
++            case SDL_CODE_BRIDGE_FIRST_FRAME:
++                if (!(m_BridgeCancelled && m_BridgeCancelled->load()) && !m_BridgePickerOpen.load()) {
++                    if (m_IsFullScreen) SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
++                    SDL_ShowWindow(m_Window);
++                    SDL_RaiseWindow(m_Window);
++                    m_InputHandler->setCaptureActive(m_IsFullScreen || m_Preferences->absoluteMouseMode);
++                }
++                break;
+             case SDL_CODE_BRIDGE_PICKER:
+                 setBridgePicker(event.user.data1 != nullptr);
+                 break;
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -135,7 +135,7 @@
+                          std::function<void(const QJsonObject&)> observer);
+     void reportBridgeVideoStats(const VIDEO_STATS& stats, bool hardwareDecoder, int decodedWidth, int decodedHeight);
+     bool hasBridgeObserver() const { return bool(m_BridgeObserver); }
+-    void reportBridgeDecodedFrame(uint64_t monotonicUs) { m_BridgeVideoGuard.decoded(monotonicUs); }
++    void reportBridgeDecodedFrame(uint64_t monotonicUs, int width, int height);
+     void reportBridgeRenderedFrame() { m_BridgeVideoGuard.rendered(); }
+     bool requestBridgePicker(bool open);
+     bool bridgePickerOpen() const { return m_BridgePickerOpen.load(); }
+@@ -167,6 +167,7 @@
+     std::atomic<bool>* m_BridgeCancelled = nullptr;
+     std::function<void(const QJsonObject&)> m_BridgeObserver;
+     std::atomic<bool> m_BridgeHasRendered{false};
++    std::atomic<bool> m_BridgeWindowReady{false};
+     uint64_t m_BridgeStatsSequence = 0; // decoder thread only, retained across decoder recreation
+     BridgeVideoGuard m_BridgeVideoGuard;
+     bool m_BridgePickerEnabled = false;
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -2077,7 +2077,7 @@
+                     if (Session::get() && Session::get()->hasBridgeObserver()) {
+                         m_BridgeDecodedWidth.store(frame->width);
+                         m_BridgeDecodedHeight.store(frame->height);
+-                        Session::get()->reportBridgeDecodedFrame(LiGetMicroseconds());
++                        Session::get()->reportBridgeDecodedFrame(LiGetMicroseconds(), frame->width, frame->height);
+                     }
+ 
+                     // Queue the frame for rendering (or render now if pacer is disabled)

@@ -1,0 +1,16 @@
+<resources>
+    <item type="id" name="flpMotion"/>
+    <item type="id" name="flpBack"/><item type="id" name="flpVideo"/><item type="id" name="flpInput"/>
+    <item type="id" name="flpResolution"/><item type="id" name="flpFps"/><item type="id" name="flpBitrate"/>
+    <item type="id" name="flpAdvanced"/><item type="id" name="flpStats"/><item type="id" name="flpSave"/>
+    <string name="flp_home">设置</string><string name="flp_video">画质与显示</string><string name="flp_input">触控方式</string>
+    <string name="flp_resolution">分辨率</string><string name="flp_fps">帧率</string><string name="flp_bitrate">码率</string>
+    <string name="flp_advanced">高级设置</string><string name="flp_stats">性能统计</string><string name="flp_session">远程会话</string>
+    <string name="flp_next">下次连接生效</string><string name="flp_save">应用</string><string name="flp_selected">已选</string>
+    <string name="flp_diagnostics">诊断</string>
+    <string name="flp_saved_value">当前保存：%1$s。选择新档位前保留此值。</string>
+    <string name="flp_bitrate_selection">已选 %1$s Mbps</string>
+    <string name="flp_resolution_unavailable">当前设备未确认支持</string>
+    <string name="flp_rate_unavailable">需支持此帧率的屏幕，或在高级设置解锁帧率</string>
+    <string name="flp_fit_desktop">桌面显示：等比适配</string>
+</resources>

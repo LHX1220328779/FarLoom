@@ -1,0 +1,99 @@
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -1226,7 +1226,8 @@
+         return;
+       }
+       if (!release && !packet->modifiers && code >= 0x4600 && code < 0x460c &&
+-          config::video.capture == "x11" && stream::session::active_count() == 1) {
++          (config::video.capture == "x11" || config::video.capture == "nvfbc") &&
++          stream::session::active_count() == 1) {
+         mail::man->event<int>(mail::switch_display)->raise(code - 0x4600);
+       }
+       return;
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -1289,7 +1289,8 @@
+     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+       auto display_args = request->parse_query_string();
+       auto display_request = display_args.find("farloom_displays");
+-      if (config::video.capture == "x11" && display_request != display_args.end() && display_request->second == "1") {
++      if ((config::video.capture == "x11" || config::video.capture == "nvfbc") &&
++          display_request != display_args.end() && display_request->second == "1") {
+         pt::ptree displays;
+         displays.put("<xmlattr>.version", 1);
+         const auto sessions = stream::session::active_count();
+@@ -1298,8 +1299,11 @@
+           displays.put("<xmlattr>.selector", "stable-slot");
+         }
+         const auto outputs = platf::x11::display_inventory();
++        const auto capture_outputs = config::video.capture == "nvfbc" ?
++            platf::display_names(platf::mem_type_e::cuda) : std::vector<std::string> {};
+         for (const auto &output : outputs) {
+-          if (output.slot < 0) {
++          if (output.slot < 0 || (config::video.capture == "nvfbc" &&
++              std::find(capture_outputs.begin(), capture_outputs.end(), output.id) == capture_outputs.end())) {
+             continue;
+           }
+           pt::ptree display;
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -1600,7 +1600,7 @@
+ 
+   static int selected_display_index(int slot, const std::vector<std::string> &names, int current) {
+ #ifdef SUNSHINE_BUILD_X11
+-    if (config::video.capture == "x11") {
++    if (config::video.capture == "x11" || config::video.capture == "nvfbc") {
+       const auto name = platf::x11::display_slot_name(slot);
+       const auto match = std::ranges::find(names, name);
+       return !name.empty() && match != names.end() ? static_cast<int>(match - names.begin()) : current;
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -1172,16 +1172,17 @@
+         }
+ 
+         CUdeviceptr device_ptr;
+-        NVFBC_FRAME_GRAB_INFO info;
++        NVFBC_FRAME_GRAB_INFO frame_info;
+ 
+         NVFBC_TOCUDA_GRAB_FRAME_PARAMS grab {
+           NVFBC_TOCUDA_GRAB_FRAME_PARAMS_VER,
+           NVFBC_TOCUDA_GRAB_FLAGS_NOWAIT,
+           &device_ptr,
+-          &info,
++          &frame_info,
+           (std::uint32_t) timeout.count(),
+         };
+ 
++        const auto capture_started = std::chrono::steady_clock::now();
+         if (auto status = func.nvFBCToCudaGrabFrame(handle.handle, &grab)) {
+           if (status == NVFBC_ERR_MUST_RECREATE) {
+             return platf::capture_e::reinit;
+@@ -1195,6 +1196,18 @@
+           return platf::capture_e::interrupted;
+         }
+         auto img = (img_t *) img_out.get();
++        // Measure host capture/encode/send time; the driver timestamp is in a
++        // different clock domain and is not an end-to-end presentation timestamp.
++        img->frame_timestamp = capture_started;
++        ++capture_samples;
++        if (frame_info.bIsNewFrame) ++new_capture_samples;
++        if (capture_started - capture_sample_started >= 5s) {
++          BOOST_LOG(info) << "FarLoom NvFBC capture: output=" << capture_output
++                          << " grabs=" << capture_samples << " new=" << new_capture_samples
++                          << " repeated=" << capture_samples - new_capture_samples;
++          capture_samples = new_capture_samples = 0;
++          capture_sample_started = capture_started;
++        }
+ 
+         if (img->tex.copy((std::uint8_t *) device_ptr, img->height, img->row_pitch)) {
+           return platf::capture_e::error;
+@@ -1247,6 +1260,9 @@
+       }
+ 
+       std::chrono::nanoseconds delay;  ///< Delay before the timer task becomes eligible to run.
++
++      std::chrono::steady_clock::time_point capture_sample_started = std::chrono::steady_clock::now();
++      unsigned capture_samples = 0, new_capture_samples = 0;
+ 
+       bool cursor_visible;  ///< Whether the cursor should be included in the capture.
+       handle_t handle;  ///< NvFBC capture handle owning the active capture session.

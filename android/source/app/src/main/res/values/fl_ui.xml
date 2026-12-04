@@ -1,0 +1,16 @@
+<resources>
+    <string name="fl_ui_close">关闭</string>
+    <string name="fl_catalog_refresh">刷新应用</string>
+    <string name="fl_catalog_loading">正在读取主机应用…</string>
+    <string name="fl_catalog_failed">暂时无法读取主机应用，请刷新重试。</string>
+    <string name="fl_catalog_empty">主机尚未提供应用</string>
+    <string name="fl_catalog_empty_detail">在主机中配置可用应用，再刷新列表。</string>
+    <string name="fl_catalog_count">%1$d 个应用</string>
+    <string name="fl_catalog_running">正在运行</string>
+    <string name="fl_catalog_hidden">已隐藏</string>
+    <dimen name="fl_ui_card_corner">18dp</dimen>
+    <dimen name="fl_ui_action_corner">26dp</dimen>
+    <dimen name="fl_ui_navigation_corner">24dp</dimen>
+    <dimen name="fl_ui_sheet_corner">28dp</dimen>
+    <dimen name="fl_ui_content_width">680dp</dimen>
+</resources>

@@ -1,0 +1,507 @@
+--- a/src/platform/linux/cuda.h
++++ b/src/platform/linux/cuda.h
+@@ -7,6 +7,7 @@
+ #if defined(SUNSHINE_BUILD_CUDA)
+   // standard includes
+   #include <atomic>
++  #include <chrono>
+   #include <cstddef>
+   #include <cstdint>
+   #include <memory>
+@@ -24,6 +25,11 @@
+   struct img_t;
+ }  // namespace platf
+ 
++namespace safe {
++  template<class T>
++  class event_t;
++}
++
+ namespace cuda {
+ 
+   namespace nvfbc {
+@@ -43,6 +49,25 @@
+ 
+   x11_pin_result_e pin_x11_host_memory(x11_host_pin_t &slot, void *address, std::size_t bytes, ::AVBufferRef *device);
+   bool unpin_x11_host_memory(x11_host_pin_t &slot, void *address);
++
++  /**
++   * @brief One staged BGR texture; the encoder retains sole ownership of the NV12 frame.
++   */
++  class x11_upload_pipeline_t {
++  public:
++    using clock = std::chrono::steady_clock;
++    virtual ~x11_upload_pipeline_t() = default;
++    virtual bool peek() = 0;
++    virtual bool take(std::chrono::duration<double, std::milli> timeout) = 0;
++    virtual std::optional<clock::time_point> timestamp() const = 0;
++    virtual int convert() = 0;
++    virtual void encoded(clock::time_point begin, clock::time_point end) = 0;
++    virtual bool failed() const = 0;
++    virtual bool stop() = 0;
++  };
++
++  std::unique_ptr<x11_upload_pipeline_t> start_x11_upload_pipeline(platf::avcodec_encode_device_t &device,
++    std::shared_ptr<safe::event_t<std::shared_ptr<platf::img_t>>> images);
+ #endif
+ 
+   /**
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -4,6 +4,8 @@
+  */
+ // standard includes
+ #include <bitset>
++#include <condition_variable>
++#include <cstdlib>
+ #include <dlfcn.h>
+ #include <locale>
+ #include <mutex>
+@@ -569,6 +571,296 @@
+ #endif
+   };
+ 
++#ifdef SUNSHINE_BUILD_X11
++  namespace {
++    std::atomic_flag x11_overlap_lease;
++
++    /**
++     * @brief Prefetch into a BGR texture only when the previous CUDA conversion has finished reading it.
++     */
++    class x11_upload_impl_t final: public x11_upload_pipeline_t {
++    public:
++      x11_upload_impl_t(cuda_ram_t &device, video::img_event_t images, CUcontext context):
++          device {device}, images {std::move(images)}, context {context} {}
++
++      ~x11_upload_impl_t() override {
++        stop();
++      }
++
++      bool prepare() {
++        if (cdf->cuStreamSynchronize(device.stream.get()) != CUDA_SUCCESS) {
++          mark_failed(true);
++          return false;
++        }
++        if (cdf->cuStreamCreate(&copy_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS ||
++            cdf->cuEventCreate(&copy_done, CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
++          return false;
++        }
++        try {
++          worker = std::thread([this] { upload(); });
++          return true;
++        } catch (const std::system_error &) {
++          return false;
++        }
++      }
++
++      bool peek() override {
++        std::lock_guard lock {mutex};
++        return ready.has_value();
++      }
++
++      bool take(std::chrono::duration<double, std::milli> timeout) override {
++        std::unique_lock lock {mutex};
++        changed.wait_for(lock, timeout, [this] { return ready || ended || failed(); });
++        if (failed() || !ready) {
++          return false;
++        }
++        current = std::exchange(ready, std::nullopt);
++        return true;
++      }
++
++      std::optional<clock::time_point> timestamp() const override {
++        return current->timestamp;
++      }
++
++      int convert() override {
++        if (current->pageable) {
++          if (device.convert(*current->pageable)) {
++            mark_failed(cdf->cuCtxSynchronize() != CUDA_SUCCESS);
++            return -1;
++          }
++        } else {
++          const auto begin = clock::now();
++          auto *frame = device.frame;
++          const auto status = device.sws.convert_nv12(frame->data[0], frame->data[1], frame->linesize[0],
++            frame->linesize[1], device.tex_obj(device.tex), device.stream.get());
++          if (auto *stages = farloom_host_stages::active_encoder) {
++            stages->convert.upload_api.add(current->copy_end - current->copy_begin);
++            stages->convert.kernel_enqueue.add(clock::now() - begin);
++            if (current->timestamp) {
++              stages->handoff.capture_to_submit.add(current->copy_begin - *current->timestamp);
++            }
++            stages->handoff.completed_to_convert.add(begin - current->copy_end);
++          }
++          if (status) {
++            mark_failed(cdf->cuStreamSynchronize(device.stream.get()) != CUDA_SUCCESS);
++            return -1;
++          }
++        }
++        if (cdf->cuStreamSynchronize(device.stream.get()) != CUDA_SUCCESS) {
++          mark_failed(true);
++          return -1;
++        }
++        if (!current->pageable) {
++          ++device.pinned_uploads;
++          ++converted;
++          if (previous_begin < current->copy_end && current->copy_begin < previous_end) {
++            ++overlapped;
++            completed_during_encode += current->copy_end <= previous_end;
++          }
++        }
++        current.reset();
++        std::lock_guard lock {mutex};
++        occupied = false;
++        changed.notify_all();
++        return 0;
++      }
++
++      void encoded(clock::time_point begin, clock::time_point end) override {
++        previous_begin = begin;
++        previous_end = end;
++      }
++
++      bool failed() const override {
++        return failure.load();
++      }
++
++      bool stop() override {
++        if (stopped) {
++          return !gpu_unknown.load();
++        }
++        stopped = true;
++        {
++          std::lock_guard lock {mutex};
++          stopping = true;
++          changed.notify_all();
++        }
++        if (worker.joinable()) {
++          worker.join();
++        }
++        images.reset();
++        ready.reset();
++        if (!gpu_unknown) {
++          current.reset();
++          if (copy_done && cdf->cuEventDestroy(copy_done) != CUDA_SUCCESS) {
++            mark_failed(true);
++          }
++          if (copy_stream && cdf->cuStreamDestroy(copy_stream) != CUDA_SUCCESS) {
++            mark_failed(true);
++          }
++        }
++        const bool released = !gpu_unknown.load();
++        std::ostringstream line;
++        line.imbue(std::locale::classic());
++        line << "FARLOOM_X11_UPLOAD_OVERLAP v=1 submitted=" << submitted << " completed=" << completed
++             << " converted=" << converted << " overlapped=" << overlapped << " completed_during_encode=" << completed_during_encode
++             << " fallback=" << fallback << " failed=" << failed() << " released=" << released;
++        BOOST_LOG(info) << line.str();
++        if (released) {
++          x11_overlap_lease.clear();
++        }
++        return released;
++      }
++
++    private:
++      struct handoff_t {
++        std::optional<clock::time_point> timestamp;
++        clock::time_point copy_begin {};
++        clock::time_point copy_end {};
++        std::shared_ptr<platf::img_t> pageable;
++      };
++
++      void mark_failed(bool unknown) {
++        if (unknown) {
++          gpu_unknown = true;
++        }
++        failure = true;
++      }
++
++      void upload() {
++        const auto context_status = cdf->cuCtxPushCurrent(context);
++        if (context_status == CUDA_SUCCESS) {
++          upload_frames();
++          CUcontext popped {};
++          if (cdf->cuCtxPopCurrent(&popped) != CUDA_SUCCESS || popped != context) {
++            mark_failed(false);
++          }
++        } else {
++          mark_failed(false);
++        }
++        std::lock_guard lock {mutex};
++        ended = true;
++        changed.notify_all();
++      }
++
++      void upload_frames() {
++        while (true) {
++          {
++            std::unique_lock lock {mutex};
++            changed.wait(lock, [this] { return stopping || !occupied; });
++            if (stopping) {
++              return;
++            }
++          }
++          auto image = images->pop(std::chrono::milliseconds {5});
++          if (!image) {
++            if (!images->running()) {
++              return;
++            }
++            continue;
++          }
++          {
++            std::lock_guard lock {mutex};
++            if (stopping) {
++              return;
++            }
++            occupied = true;
++          }
++          handoff_t handoff;
++          handoff.timestamp = image->frame_timestamp;
++          const auto pinned = platf::x11::pin_upload_buffer(*image, device.pin_device);
++          if (pinned == x11_pin_result_e::context_failed) {
++            mark_failed(false);
++            return;
++          }
++          if (pinned == x11_pin_result_e::pinned) {
++            held_source = std::move(image);
++            CUDA_MEMCPY2D copy {};
++            copy.srcMemoryType = CU_MEMORYTYPE_HOST;
++            copy.srcHost = held_source->data;
++            copy.srcPitch = held_source->row_pitch;
++            copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
++            copy.dstArray = reinterpret_cast<CUarray>(device.tex.array);
++            copy.WidthInBytes = held_source->width * held_source->pixel_pitch;
++            copy.Height = held_source->height;
++            handoff.copy_begin = clock::now();
++            ++submitted;
++            if (cdf->cuMemcpy2DAsync(&copy, copy_stream) != CUDA_SUCCESS ||
++                cdf->cuEventRecord(copy_done, copy_stream) != CUDA_SUCCESS ||
++                cdf->cuEventSynchronize(copy_done) != CUDA_SUCCESS) {
++              const bool drained = cdf->cuStreamSynchronize(copy_stream) == CUDA_SUCCESS;
++              if (drained) {
++                held_source.reset();
++              }
++              mark_failed(!drained);
++              return;
++            }
++            handoff.copy_end = clock::now();
++            held_source.reset();
++            ++completed;
++          } else {
++            ++fallback;
++            handoff.pageable = std::move(image);
++          }
++          std::lock_guard lock {mutex};
++          if (stopping) {
++            return;
++          }
++          ready = std::move(handoff);
++          changed.notify_all();
++        }
++      }
++
++      cuda_ram_t &device;
++      video::img_event_t images;
++      CUcontext context;
++      CUstream copy_stream = nullptr;
++      CUevent copy_done = nullptr;
++      std::mutex mutex;
++      std::condition_variable changed;
++      std::thread worker;
++      std::shared_ptr<platf::img_t> held_source;
++      std::optional<handoff_t> ready, current;
++      bool occupied = false, ended = false, stopping = false, stopped = false;
++      std::atomic<bool> failure {false}, gpu_unknown {false};
++      clock::time_point previous_begin {}, previous_end {};
++      std::uint64_t submitted = 0, completed = 0, converted = 0, overlapped = 0, completed_during_encode = 0, fallback = 0;
++    };
++  }  // namespace
++
++  std::unique_ptr<x11_upload_pipeline_t> start_x11_upload_pipeline(platf::avcodec_encode_device_t &device, video::img_event_t images) {
++    const auto *option = std::getenv("FARLOOM_LAB_X11_UPLOAD_OVERLAP");
++    if (!option || std::string_view {option} != "1") {
++      return nullptr;
++    }
++    auto *ram = dynamic_cast<cuda_ram_t *>(&device);
++    if (!ram || !ram->pin_x11 || !ram->pin_device || ram->is_yuv444 || ram->linear_interpolation) {
++      return nullptr;
++    }
++    const auto expected = x11_pin_context(ram->pin_device)->cuda_ctx;
++    CUcontext current {};
++    CUdevice gpu {};
++    int copy_engines = 0;
++    if (!expected || cdf->cuCtxGetCurrent(&current) != CUDA_SUCCESS || current != expected ||
++        cdf->cuCtxGetDevice(&gpu) != CUDA_SUCCESS ||
++        cdf->cuDeviceGetAttribute(&copy_engines, CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT, gpu) != CUDA_SUCCESS || copy_engines < 1 ||
++        x11_overlap_lease.test_and_set()) {
++      return nullptr;
++    }
++    auto pipeline = std::unique_ptr<x11_upload_impl_t> {};
++    try {
++      pipeline = std::make_unique<x11_upload_impl_t>(*ram, std::move(images), expected);
++    } catch (const std::bad_alloc &) {
++      x11_overlap_lease.clear();
++      return nullptr;
++    }
++    if (pipeline->prepare() || pipeline->failed() || !pipeline->stop()) {
++      return pipeline;
++    }
++    return nullptr;
++  }
++#endif
++
+   /**
+    * @brief CUDA encode device path that keeps converted frames in GPU memory.
+    */
+--- a/src/platform/linux/host_stages.h
++++ b/src/platform/linux/host_stages.h
+@@ -117,7 +117,23 @@
+   };
+ 
++  struct handoff_window {
++    time_point start {};
++    std::uint64_t encoded {};
++    std::uint64_t idr_without_ready {};
++    std::uint64_t take_timeouts {};
++    timing take_wait, capture_to_submit, completed_to_convert;
++
++    void append(std::ostream &out) const {
++      out << " encoded=" << encoded << " idr_without_ready=" << idr_without_ready << " take_timeouts=" << take_timeouts;
++      take_wait.append(out, "take_wait");
++      capture_to_submit.append(out, "capture_to_submit");
++      completed_to_convert.append(out, "completed_to_convert");
++    }
++  };
++
+   struct encoder_windows {
+     convert_window convert;
+     codec_window codec;
++    handoff_window handoff;
+   };
+ 
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -40,6 +40,7 @@
+   #include "platform/linux/x11grab.h"
+ #endif
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++  #include "platform/linux/cuda.h"
+   #include "platform/linux/host_stages.h"
+ #endif
+ 
+@@ -2558,7 +2559,7 @@
+     // hang occurs, this thread may probably never exit, but it will allow
+     // streaming to continue without requiring a full restart of Sunshine.
+     auto fail_guard = util::fail_guard([&encoder, &session] {
+-      if (encoder.flags & ASYNC_TEARDOWN) {
++      if (session && (encoder.flags & ASYNC_TEARDOWN)) {
+         std::jthread encoder_teardown_thread {[session = std::move(session)]() mutable {
+           BOOST_LOG(info) << "Starting async encoder teardown";
+           session.reset();
+@@ -2596,11 +2597,32 @@
+         farloom_host_stages::capture_selected(*disp)) {
+       auto &windows = stage_windows.emplace();
+-      windows.convert.start = windows.codec.start = stage_clock::now();
++      windows.convert.start = windows.codec.start = windows.handoff.start = stage_clock::now();
+       farloom_host_stages::active_encoder = &windows;
+     }
+     auto reset_stages = util::fail_guard([] {
+       farloom_host_stages::active_encoder = nullptr;
+     });
++
++    std::unique_ptr<cuda::x11_upload_pipeline_t> overlap;
++    if (live_rate && config.videoFormat == 1 && disp->width == config.width && disp->height == config.height &&
++        farloom_host_stages::target(config.width, config.height, config.framerate, config.dynamicRange, config.chromaSamplingType)) {
++      overlap = cuda::start_x11_upload_pipeline(*avcodec->device, images);
++    }
++    const auto close_overlap = [&] {
++      if (!overlap) {
++        return true;
++      }
++      const bool drained = overlap->stop();
++      const bool healthy = !overlap->failed();
++      if (!drained) {
++        overlap.release();
++        session.release();
++      } else {
++        overlap.reset();
++      }
++      return drained && healthy;
++    };
++    auto stop_overlap = util::fail_guard([&] { close_overlap(); });
+ #endif
+ 
+     while (true) {
+@@ -2630,6 +2652,36 @@
+       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+ 
+       // Encode at a minimum FPS to avoid image quality issues with static content
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++      bool wait_for_staged = false, staged = false;
++      if (overlap && overlap->failed()) {
++        return fail_stream();
++      }
++      if (overlap) {
++        wait_for_staged = !requested_idr_frame || overlap->peek();
++        const auto take_begin = stage_windows && wait_for_staged ? stage_clock::now() : stage_clock::time_point {};
++        if (wait_for_staged && (staged = overlap->take(max_frametime))) {
++          frame_timestamp = overlap->timestamp();
++          if (stage_windows) {
++            const auto taken = stage_clock::now();
++            stage_windows->handoff.take_wait.add(taken - take_begin);
++            if (frame_timestamp) {
++              stage_windows->convert.capture_age.add(taken - *frame_timestamp);
++            }
++          }
++          if (overlap->convert()) {
++            BOOST_LOG(error) << "Could not convert staged X11 image"sv;
++            return fail_stream();
++          }
++          if (stage_windows) {
++            farloom_host_stages::emit("convert", stage_windows->convert, stage_clock::now());
++          }
++        }
++        if (overlap->failed()) {
++          return fail_stream();
++        }
++      } else
++#endif
+       if (!requested_idr_frame || images->peek()) {
+         if (auto img = images->pop(max_frametime)) {
+           frame_timestamp = img->frame_timestamp;
+@@ -2666,13 +2718,34 @@
+         return encode_e::ok;
+       }
+       if (reinit_event.peek() && frame_nr > 1) {
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++        if (!close_overlap()) {
++          return fail_stream();
++        }
++#endif
+         return encode_e::reinit;
+       }
+ 
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++      const auto encode_begin = overlap ? stage_clock::now() : stage_clock::time_point {};
++#endif
+       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
+         BOOST_LOG(error) << "Could not encode video packet"sv;
+         return fail_stream();
+       }
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++      if (overlap) {
++        const auto encoded_at = stage_clock::now();
++        overlap->encoded(encode_begin, encoded_at);
++        if (stage_windows) {
++          auto &handoff = stage_windows->handoff;
++          ++handoff.encoded;
++          handoff.idr_without_ready += !wait_for_staged;
++          handoff.take_timeouts += wait_for_staged && !staged;
++          farloom_host_stages::emit("handoff", handoff, encoded_at);
++        }
++      }
++#endif
+ 
+       if (live_rate) {
+         encoder_kbps.store(static_cast<int>(avcodec->avcodec_ctx->bit_rate / 1000), std::memory_order_release);

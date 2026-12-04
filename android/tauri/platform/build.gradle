@@ -1,0 +1,30 @@
+apply plugin: 'com.android.library'
+layout.buildDirectory.set(rootProject.layout.buildDirectory.dir('tauri-platform'))
+def platformDir = file(providers.gradleProperty('farloomTauriPlatform').get())
+def generated = file(providers.gradleProperty('farloomTauriBuild').get())
+android {
+    namespace 'app.tauri'
+    compileSdk 37
+    defaultConfig {
+        minSdk 24
+        // Rust resolves these generated Activity and WebView members through JNI.
+        consumerProguardFiles new File(platformDir, 'consumer-rules.pro'),
+                new File(generated, 'proguard-tauri.pro'),
+                new File(generated, 'kotlin/dev/farloom/android/proguard-wry.pro')
+    }
+    sourceSets.main {
+        manifest.srcFile new File(platformDir,'src/main/AndroidManifest.xml')
+        java.srcDir new File(platformDir,'src/main/java')
+        kotlin.srcDir new File(platformDir,'src/main/java')
+        res.srcDir new File(platformDir,'src/main/res')
+    }
+    buildFeatures { buildConfig = true }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+dependencies {
+    implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'com.fasterxml.jackson.core:jackson-databind:2.15.3'
+    implementation('com.fasterxml.jackson.datatype:jackson-datatype-json-org:2.15.3') { exclude group: 'org.json', module: 'json' }
+}

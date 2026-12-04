@@ -1,0 +1,84 @@
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -377,8 +377,11 @@
+     // Change back to the host sink, unless there was none
+     const std::string &sink = ctx.sink.host.empty() ? config::audio.sink : ctx.sink.host;
+     if (!sink.empty()) {
+-      // Best effort, it's allowed to fail
+-      ctx.control->set_sink(sink);
++      if (ctx.control->set_sink(sink) != 0) {
++        BOOST_LOG(error) << "FarLoom could not restore host audio output";
++      } else {
++        BOOST_LOG(info) << "FarLoom host audio output restored";
++      }
+     }
+   }
+ 
+--- a/src/platform/linux/audio.cpp
++++ b/src/platform/linux/audio.cpp
+@@ -653,7 +653,9 @@
+         // Stop the local branch before restoring application streams on disconnect.
+         const bool virtual_sink = sink == "sink-sunshine-stereo" || sink == "sink-sunshine-surround51" ||
+             sink == "sink-sunshine-surround71";
+-        if (!virtual_sink && set_host_playback(false) != 0) return -1;
++        if (!virtual_sink && set_host_playback(false) != 0) {
++          BOOST_LOG(warning) << "FarLoom local playback cleanup failed; restoring application output";
++        }
+         if (virtual_sink) {
+           pa_cvolume volume;
+           pa_cvolume_set(&volume, sink == "sink-sunshine-stereo" ? 2 :
+@@ -672,13 +674,19 @@
+         // Changing the default only affects new streams on PulseAudio. Move
+         // applications already playing on that output as part of the same action.
+         const auto previous = get_default_sink_name();
++        const bool restoring = !virtual_sink && (requested_sink == "sink-sunshine-stereo" ||
++            requested_sink == "sink-sunshine-surround51" || requested_sink == "sink-sunshine-surround71");
++        // Move only applications still on our capture sink. If the user changed
++        // the default output during the session, keep their newer selection.
++        const auto source = restoring ? requested_sink : previous;
++        const auto target = restoring && previous != requested_sink && !previous.empty() ? previous : sink;
+         std::uint32_t previous_index = PA_INVALID_INDEX;
+         auto info_done = safe::make_alarm<int>();
+         cb_t<pa_sink_info *> sink_cb = [&](ctx_t::pointer, const pa_sink_info *info, int eol) {
+           if (info) previous_index = info->index;
+           if (eol) info_done->ring(eol < 0 ? -1 : 0);
+         };
+-        op_t info_op {pa_context_get_sink_info_by_name(ctx.get(), previous.c_str(), cb<pa_sink_info *>, &sink_cb)};
++        op_t info_op {pa_context_get_sink_info_by_name(ctx.get(), source.c_str(), cb<pa_sink_info *>, &sink_cb)};
+         if (!info_op) return -1;
+         info_done->wait();
+         if (*info_done->status() || previous_index == PA_INVALID_INDEX) return -1;
+@@ -694,11 +702,11 @@
+         if (*list_done->status()) return -1;
+         auto alarm = safe::make_alarm<int>();
+ 
+-        BOOST_LOG(info) << "Setting default sink to: ["sv << sink << "]"sv;
++        BOOST_LOG(info) << "Setting default sink to: ["sv << target << "]"sv;
+         op_t op {
+           pa_context_set_default_sink(
+             ctx.get(),
+-            sink.c_str(),
++            target.c_str(),
+             success_cb,
+             alarm.get()
+           ),
+@@ -711,16 +719,16 @@
+ 
+         alarm->wait();
+         if (*alarm->status()) {
+-          BOOST_LOG(error) << "Couldn't set default-sink ["sv << sink << "]: "sv << pa_strerror(pa_context_errno(ctx.get()));
++          BOOST_LOG(error) << "Couldn't set default-sink ["sv << target << "]: "sv << pa_strerror(pa_context_errno(ctx.get()));
+ 
+           return -1;
+         }
+ 
+-        requested_sink = sink;
++        requested_sink = target;
+ 
+         for (const auto input : playing) {
+           auto moved = safe::make_alarm<int>();
+-          op_t move_op {pa_context_move_sink_input_by_name(ctx.get(), input, sink.c_str(), success_cb, moved.get())};
++          op_t move_op {pa_context_move_sink_input_by_name(ctx.get(), input, target.c_str(), success_cb, moved.get())};
+           if (!move_op) return -1;
+           moved->wait();
+           if (*moved->status() && pa_context_errno(ctx.get()) != PA_ERR_NOENTITY) {

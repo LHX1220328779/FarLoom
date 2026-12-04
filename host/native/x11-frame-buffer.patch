@@ -1,0 +1,191 @@
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -539,6 +539,13 @@
+     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.
+ 
+     /**
++     * @brief Return borrowed, padded FFmpeg storage for this image, or null for an unmanaged surface.
++     */
++    virtual const AVBufferRef *capture_buffer() const {
++      return nullptr;
++    }
++
++    /**
+      * @brief Destroy the image.
+      */
+     virtual ~img_t() = default;
+--- a/src/platform/linux/x11grab.cpp
++++ b/src/platform/linux/x11grab.cpp
+@@ -18,6 +18,10 @@
+ #include <xcb/shm.h>
+ #include <xcb/xfixes.h>
+ 
++extern "C" {
++#include <libavutil/imgutils.h>
++}
++
+ // local includes
+ #include "cuda.h"
+ #include "graphics.h"
+@@ -184,7 +188,8 @@
+ 
+     _FN(shm_get_image_unchecked, xcb_shm_get_image_cookie_t, (xcb_connection_t * c, xcb_drawable_t drawable, int16_t x, int16_t y, uint16_t width, uint16_t height, uint32_t plane_mask, uint8_t format, xcb_shm_seg_t shmseg, uint32_t offset));
+ 
+-    _FN(shm_attach, xcb_void_cookie_t, (xcb_connection_t * c, xcb_shm_seg_t shmseg, uint32_t shmid, uint8_t read_only));
++    _FN(shm_attach_checked, xcb_void_cookie_t, (xcb_connection_t * c, xcb_shm_seg_t shmseg, uint32_t shmid, uint8_t read_only));
++    _FN(request_check, xcb_generic_error_t *, (xcb_connection_t * c, xcb_void_cookie_t cookie));
+ 
+     _FN(get_extension_data, xcb_query_extension_reply_t *, (xcb_connection_t * c, xcb_extension_t *ext));
+ 
+@@ -219,7 +224,7 @@
+         {(dyn::apiproc *) &shm_id, "xcb_shm_id"},
+         {(dyn::apiproc *) &shm_get_image_reply, "xcb_shm_get_image_reply"},
+         {(dyn::apiproc *) &shm_get_image_unchecked, "xcb_shm_get_image_unchecked"},
+-        {(dyn::apiproc *) &shm_attach, "xcb_shm_attach"},
++        {(dyn::apiproc *) &shm_attach_checked, "xcb_shm_attach_checked"},
+       };
+ 
+       if (dyn::load(handle, funcs)) {
+@@ -255,6 +260,7 @@
+         {(dyn::apiproc *) &get_setup, "xcb_get_setup"},
+         {(dyn::apiproc *) &disconnect, "xcb_disconnect"},
+         {(dyn::apiproc *) &connection_has_error, "xcb_connection_has_error"},
++        {(dyn::apiproc *) &request_check, "xcb_request_check"},
+         {(dyn::apiproc *) &connect, "xcb_connect"},
+         {(dyn::apiproc *) &setup_roots_iterator, "xcb_setup_roots_iterator"},
+         {(dyn::apiproc *) &generate_id, "xcb_generate_id"},
+@@ -401,9 +407,10 @@
+    * @brief X11 shared-memory image and segment ownership.
+    */
+   struct shm_img_t: public img_t {
+-    ~shm_img_t() override {
+-      delete[] data;
+-      data = nullptr;
++    ::video::avcodec_buffer_t pixels;  ///< Aligned capture pixels owned independently of the X server's staging segment.
++
++    const AVBufferRef *capture_buffer() const override {
++      return pixels.get();
+     }
+   };
+ 
+@@ -621,7 +628,16 @@
+       }
+       auto img = (x11_img_t *) img_out.get();
+ 
+-      XImage *x_img {x11::GetImage(xdisplay.get(), xwindow, offset_x, offset_y, width, height, AllPlanes, ZPixmap)};
++      ximg_t x_img {x11::GetImage(xdisplay.get(), xwindow, offset_x, offset_y, width, height, AllPlanes, ZPixmap)};
++      if (!x_img || !x_img->data) {
++        BOOST_LOG(error) << "X11 returned no captured image";
++        return capture_e::reinit;
++      }
++      if (x_img->bits_per_pixel != 32 || x_img->width != width || x_img->height != height ||
++          x_img->bytes_per_line < width * 4) {
++        BOOST_LOG(error) << "Unsupported X11 capture pixel layout";
++        return capture_e::error;
++      }
+       img->frame_timestamp = std::chrono::steady_clock::now();
+ 
+       img->width = x_img->width;
+@@ -629,7 +645,7 @@
+       img->data = (uint8_t *) x_img->data;
+       img->row_pitch = x_img->bytes_per_line;
+       img->pixel_pitch = x_img->bits_per_pixel / 8;
+-      img->img.reset(x_img);
++      img->img = std::move(x_img);
+ 
+       if (cursor) {
+         blend_cursor(xdisplay.get(), *img, offset_x, offset_y);
+@@ -685,8 +701,7 @@
+         return true;
+       };
+       std::shared_ptr<platf::img_t> img_out;
+-      snapshot(pull_dummy_img_callback, img_out, 0s, true);
+-      return 0;
++      return snapshot(pull_dummy_img_callback, img_out, 0s, true) == capture_e::ok ? 0 : -1;
+     }
+   };
+ 
+@@ -786,6 +801,10 @@
+           BOOST_LOG(error) << "Could not get image reply"sv;
+           return capture_e::reinit;
+         }
++        if (img_reply->size != frame_size()) {
++          BOOST_LOG(error) << "Unsupported X11 shared image layout";
++          return capture_e::error;
++        }
+ 
+         if (!pull_free_image_cb(img_out)) {
+           return platf::capture_e::interrupted;
+@@ -813,7 +832,11 @@
+       img->height = height;
+       img->pixel_pitch = 4;
+       img->row_pitch = img->pixel_pitch * width;
+-      img->data = new std::uint8_t[height * img->row_pitch];
++      img->pixels.reset(av_buffer_allocz(frame_size() + AV_INPUT_BUFFER_PADDING_SIZE));
++      if (!img->pixels) {
++        return nullptr;
++      }
++      img->data = img->pixels->data;
+ 
+       return img;
+     }
+@@ -856,13 +879,15 @@
+       display = iter.data;
+       seg = xcb::generate_id(xcb.get());
+ 
+-      shm_id.id = shmget(IPC_PRIVATE, frame_size(), IPC_CREAT | 0777);
++      if (width <= 0 || height <= 0 || av_image_check_size(width, height, 0, nullptr) < 0) {
++        return 1;
++      }
++      shm_id.id = shmget(IPC_PRIVATE, frame_size(), IPC_CREAT | 0600);
+       if (shm_id.id == -1) {
+         BOOST_LOG(error) << "shmget failed"sv;
+         return -1;
+       }
+ 
+-      xcb::shm_attach(xcb.get(), seg, shm_id.id, false);
+       data.data = shmat(shm_id.id, nullptr, 0);
+ 
+       if ((uintptr_t) data.data == -1) {
+@@ -871,6 +896,14 @@
+         return -1;
+       }
+ 
++      util::c_ptr<xcb_generic_error_t> attach_error {
++        xcb::request_check(xcb.get(), xcb::shm_attach_checked(xcb.get(), seg, shm_id.id, false))
++      };
++      if (attach_error || xcb::connection_has_error(xcb.get()) || shmctl(shm_id.id, IPC_RMID, nullptr) == -1) {
++        BOOST_LOG(warning) << "Private X11 shared memory unavailable; using ordinary X11 capture";
++        return -1;
++      }
++      shm_id.id = -1;
+       return 0;
+     }
+ 
+@@ -879,8 +912,8 @@
+      *
+      * @return Frame size in bytes for BGRA pixels.
+      */
+-    std::uint32_t frame_size() {
+-      return width * height * 4;
++    std::size_t frame_size() const {
++      return static_cast<std::size_t>(width) * height * 4;
+     }
+   };
+ 
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -269,8 +269,13 @@
+     sws_input_frame->data[3] = nullptr;
+     sws_input_frame->linesize[3] = 0;
+ 
++    if (const auto *storage = img.capture_buffer()) {
++      sws_input_frame->buf[0] = av_buffer_ref(storage);
++    }
++
+     // Perform color conversion and scaling to the final size
+     auto status = sws_scale_frame(sws.get(), requires_padding ? sws_output_frame.get() : sw_frame.get(), sws_input_frame.get());
++    av_buffer_unref(&sws_input_frame->buf[0]);
+     if (status < 0) {
+       char string[AV_ERROR_MAX_STRING_SIZE];
+       BOOST_LOG(error) << "Couldn't scale frame: "sv << av_make_error_string(string, AV_ERROR_MAX_STRING_SIZE, status);

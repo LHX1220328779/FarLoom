@@ -1,0 +1,44 @@
+<resources>
+    <color name="fl_canvas">#15171B</color>
+    <color name="fl_ambient">#21252C</color>
+    <color name="fl_surface">#22252B</color>
+    <color name="fl_text">#F3F5F9</color>
+    <color name="fl_muted">#B5BECC</color>
+    <color name="fl_line">#3C4555</color>
+    <color name="fl_accent">#B3CEFF</color>
+    <color name="fl_on_accent">#13223B</color>
+    <color name="fl_icon_bg">#2B3039</color>
+    <color name="fl_instrument">#2D3C54</color>
+    <color name="fl_instrument_ink">#ABCAFF</color>
+    <color name="fl_selected">#2D3C54</color>
+    <color name="fl_good">#96DEB6</color>
+    <color name="fl_caution">#FFBF8B</color>
+    <color name="fl_danger">#FFB7BD</color>
+    <color name="fl_navigation">#E623262C</color>
+    <color name="fl_glass_top">#E62D3440</color>
+    <color name="fl_glass_edge">#687D93B2</color>
+    <color name="fl_sheet">#21252C</color>
+    <color name="fl_grabber">#74777D</color>
+    <color name="fl_focus">#40ABCAFF</color>
+    <bool name="fl_light_system_bars">false</bool>
+
+    <style name="FarLoomTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:alertDialogTheme">@style/FarLoomDialogTheme</item>
+        <item name="android:textColorPrimary">@color/fl_text</item>
+        <item name="android:textColorSecondary">@color/fl_muted</item>
+        <item name="android:colorBackground">@color/fl_canvas</item>
+        <item name="android:windowBackground">@color/fl_canvas</item>
+        <item name="android:colorAccent">@color/fl_accent</item>
+        <item name="android:statusBarColor">@color/fl_canvas</item>
+        <item name="android:navigationBarColor">@color/fl_canvas</item>
+        <item name="android:windowLightStatusBar">@bool/fl_light_system_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/fl_light_system_bars</item>
+    </style>
+    <style name="FarLoomDialogTheme" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/fl_sheet_surface</item>
+        <item name="android:textColorPrimary">@color/fl_text</item>
+        <item name="android:textColorSecondary">@color/fl_muted</item>
+        <item name="android:buttonBarButtonStyle">@style/FlDialogButton</item>
+        <item name="android:colorAccent">@color/fl_accent</item>
+    </style>
+</resources>

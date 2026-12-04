@@ -1,0 +1,157 @@
+--- a/src/thread_safe.h
++++ b/src/thread_safe.h
+@@ -167,6 +167,7 @@
+      * @return True when a value is available to inspect.
+      */
+     bool peek() {
++      std::lock_guard lg {_lock};
+       return _continue && (bool) _status;
+     }
+ 
+@@ -198,6 +199,7 @@
+      * @return True while the queue accepts producers and consumers.
+      */
+     [[nodiscard]] bool running() const {
++      std::lock_guard lg {_lock};
+       return _continue;
+     }
+ 
+@@ -206,7 +208,7 @@
+     status_t _status {util::false_v<status_t>};
+ 
+     std::condition_variable _cv;
+-    std::mutex _lock;
++    mutable std::mutex _lock;
+   };
+ 
+   /**
+@@ -447,6 +449,7 @@
+      * @return True when a value is available to inspect.
+      */
+     bool peek() {
++      std::lock_guard lg {_lock};
+       return _continue && !_queue.empty();
+     }
+ 
+@@ -528,6 +531,7 @@
+      * @return True while the queue accepts producers and consumers.
+      */
+     [[nodiscard]] bool running() const {
++      std::lock_guard lg {_lock};
+       return _continue;
+     }
+ 
+@@ -535,7 +539,7 @@
+     bool _continue {true};
+     std::uint32_t _max_elements;
+ 
+-    std::mutex _lock;
++    mutable std::mutex _lock;
+     std::condition_variable _cv;
+ 
+     std::vector<T> _queue;
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -2458,7 +2458,7 @@
+    * @param encoder Selected encoder.
+    * @param channel_data Opaque channel data passed to packets.
+    */
+-  void encode_run(
++  encode_e encode_run(
+     int &frame_nr,  // Store progress of the frame number
+     safe::mail_t mail,
+     img_event_t images,
+@@ -2469,9 +2469,17 @@
+     const encoder_t &encoder,
+     void *channel_data
+   ) {
++    auto shutdown_event = mail->event<bool>(mail::shutdown);
++    // A failed conversion/upload/codec operation is a terminal stream error.
++    // Signal before joining CPU work or destroying a potentially blocked driver
++    // object. Only the explicit capture reinit result permits another session.
++    const auto fail_stream = [&shutdown_event] {
++      shutdown_event->raise(true);
++      return encode_e::error;
++    };
+     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
+     if (!session) {
+-      return;
++      return fail_stream();
+     }
+ 
+     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
+@@ -2496,7 +2504,6 @@
+     std::chrono::duration<double, std::milli> max_frametime {1000.0 / minimum_fps_target};
+     BOOST_LOG(info) << "Minimum FPS target set to ~"sv << minimum_fps_target << "fps ("sv << max_frametime.count() << "ms)"sv;
+ 
+-    auto shutdown_event = mail->event<bool>(mail::shutdown);
+     auto packets = mail::man->queue<packet_t>(mail::video_packets);
+     auto idr_events = mail->event<bool>(mail::idr);
+     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+@@ -2508,7 +2515,7 @@
+       // in a separate scope.
+       auto dummy_img = disp->alloc_img();
+       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
+-        return;
++        return fail_stream();
+       }
+     }
+ 
+@@ -2538,7 +2545,7 @@
+           frame_timestamp = img->frame_timestamp;
+           if (session->convert(*img)) {
+             BOOST_LOG(error) << "Could not convert image"sv;
+-            return;
++            return fail_stream();
+           }
+         } else if (!images->running()) {
+           break;
+@@ -2555,13 +2562,16 @@
+       //
+       // Ensure that this check occurs as close as possible to the encode call to prevent packets
+       // in flight after encoder teardown.
+-      if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
+-        break;
++      if (shutdown_event->peek() || !images->running()) {
++        return encode_e::ok;
++      }
++      if (reinit_event.peek() && frame_nr > 1) {
++        return encode_e::reinit;
+       }
+ 
+       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
+         BOOST_LOG(error) << "Could not encode video packet"sv;
+-        return;
++        return fail_stream();
+       }
+ 
+       session->request_normal_frame();
+@@ -2570,6 +2580,7 @@
+       // This is useful for KVM switch scenarios where mouse may disappear during streaming
+       platf::enable_mouse_keys();
+     }
++    return encode_e::ok;
+   }
+ 
+   /**
+@@ -3005,7 +3016,7 @@
+       }
+       hdr_event->raise(std::move(hdr_info));
+ 
+-      encode_run(
++      const auto result = encode_run(
+         frame_nr,
+         mail,
+         images,
+@@ -3016,6 +3027,11 @@
+         *ref->encoder_p,
+         channel_data
+       );
++      if (result != encode_e::reinit) {
++        // Includes normal stream termination and fatal video failure. The
++        // scope guard stops this session's mailbox and signals shutdown.
++        return;
++      }
+     }
+   }
+ 

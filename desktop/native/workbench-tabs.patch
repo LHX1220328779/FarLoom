@@ -1,0 +1,108 @@
+--- a/app/cli/farloombridge.cpp
++++ b/app/cli/farloombridge.cpp
+@@ -400,7 +400,8 @@
+             reply(m_Session->requestBridgePicker(command == "open_displays") ? 200 : 409);
+             return;
+         }
+-        if (!m_Session->bridgePickerOpen() || (m_DisplayJob && m_DisplayJob->isRunning())) { reply(409); return; }
++        const bool tabs = qEnvironmentVariableIsSet("FARLOOM_VIEWPORT");
++        if ((!tabs && !m_Session->bridgePickerOpen()) || (m_DisplayJob && m_DisplayJob->isRunning())) { reply(409); return; }
+         auto stop = m_DisplayStop = std::make_shared<std::atomic<bool>>(false);
+         auto address = m_Host->activeAddress;
+         auto port = m_Host->activeHttpsPort;
+@@ -426,7 +427,7 @@
+                 if (output.value("current").toBool()) { reply(200, inventory); return; }
+                 {
+                     QMutexLocker guard(&m_Mutex);
+-                    if (stop->load() || cancelled.load() || !m_Session || !m_Session->bridgePickerOpen()) { reply(499); return; }
++                    if (stop->load() || cancelled.load() || !m_Session || (!tabs && !m_Session->bridgePickerOpen())) { reply(499); return; }
+                     if (LiSendKeyboardEvent2(short(0x4600 + output.value("index").toInt()), KEY_ACTION_DOWN, 0, 0x40) != 0) {
+                         reply(503); return;
+                     }
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -50,6 +50,11 @@
+ 
+ #define CONN_TEST_SERVER "qt.conntest.moonlight-stream.org"
+ 
++#ifdef HAS_X11
++#include <SDL_syswm.h>
++#undef None
++#endif
++
+ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
+     Session::clStageStarting,
+     nullptr,
+@@ -1668,6 +1673,10 @@
+ 
+ void Session::toggleFullscreen()
+ {
++    if (qEnvironmentVariableIsSet("FARLOOM_VIEWPORT")) {
++        if (m_BridgeObserver) m_BridgeObserver({{"state", "viewer_fullscreen"}});
++        return;
++    }
+     bool fullScreen = !(SDL_GetWindowFlags(m_Window) & m_FullScreenFlag);
+ 
+ #if defined(Q_OS_WIN32) || defined(Q_OS_DARWIN)
+@@ -1996,6 +2005,8 @@
+     // We always want a resizable window with High DPI enabled
+     Uint32 defaultWindowFlags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
+     const bool waitForPicture = bool(m_BridgeObserver);
++    const auto viewport = qgetenv("FARLOOM_VIEWPORT").toULong();
++    if (viewport) m_IsFullScreen = false;
+     if (waitForPicture) defaultWindowFlags |= SDL_WINDOW_HIDDEN;
+ 
+     // If we're starting in windowed mode and the Moonlight GUI is maximized or
+@@ -2060,6 +2071,21 @@
+ 
+     m_InputHandler->setWindow(m_Window);
+ 
++#ifdef HAS_X11
++    SDL_SysWMinfo wm{};
++    SDL_VERSION(&wm.version);
++    if (viewport) {
++        if (!SDL_GetWindowWMInfo(m_Window, &wm) || wm.subsystem != SDL_SYSWM_X11) {
++            SDL_Event quit{}; quit.type = SDL_QUIT; SDL_PushEvent(&quit);
++        } else {
++            XReparentWindow(wm.info.x11.display, wm.info.x11.window, viewport, 0, 0);
++            XSync(wm.info.x11.display, False);
++            // Only the child is mapped. Tauri maps its parent after verified video.
++            SDL_ShowWindow(m_Window);
++        }
++    }
++#endif
++
+     QSvgRenderer svgIconRenderer(QString(":/res/moonlight.svg"));
+     QImage svgImage(ICON_SIZE, ICON_SIZE, QImage::Format_RGBA8888);
+     svgImage.fill(0);
+@@ -2207,7 +2233,8 @@
+                 if (!(m_BridgeCancelled && m_BridgeCancelled->load()) && !m_BridgePickerOpen.load()) {
+                     if (m_IsFullScreen) SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+                     SDL_ShowWindow(m_Window);
+-                    SDL_RaiseWindow(m_Window);
++                    if (viewport) m_BridgeObserver({{"state", "viewer_picture"}, {"width", m_Preferences->width}, {"height", m_Preferences->height}});
++                    else SDL_RaiseWindow(m_Window);
+                     m_InputHandler->setCaptureActive(m_IsFullScreen || m_Preferences->absoluteMouseMode);
+                 }
+                 break;
+@@ -2463,7 +2490,8 @@
+                     !event.key.repeat && event.key.keysym.scancode == SDL_SCANCODE_G &&
+                     (event.key.keysym.mod & KMOD_CTRL) && (event.key.keysym.mod & KMOD_ALT) &&
+                     (event.key.keysym.mod & KMOD_SHIFT)) {
+-                setBridgePicker(true);
++                if (viewport) m_BridgeObserver({{"state", "viewer_tabs"}});
++                else setBridgePicker(true);
+                 break;
+             }
+             presence.runCallbacks();
+@@ -2471,6 +2499,10 @@
+             break;
+         case SDL_MOUSEBUTTONDOWN:
+         case SDL_MOUSEBUTTONUP:
++#ifdef HAS_X11
++            if (viewport && event.type == SDL_MOUSEBUTTONDOWN && wm.subsystem == SDL_SYSWM_X11)
++                XSetInputFocus(wm.info.x11.display, wm.info.x11.window, RevertToParent, CurrentTime);
++#endif
+             presence.runCallbacks();
+             m_InputHandler->handleMouseButtonEvent(&event.button);
+             break;
