@@ -1,0 +1,4 @@
+* text=auto eol=lf
+android/source/** -text
+*.patch -text
+*.png binary

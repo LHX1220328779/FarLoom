@@ -1,0 +1,24 @@
+name: Product source checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-3.0 libgtk-3-bin desktop-file-utils
+          command -v broadwayd
+      - name: Test and rebuild
+        run: |
+          JAVA_HOME="$JAVA_HOME_17_X64" make android-check
+          make test verify-package
