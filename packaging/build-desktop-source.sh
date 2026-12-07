@@ -8,6 +8,9 @@ export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=farloom-source"
 npm ci --prefix "$root/frontend/workbench"
 npm --prefix "$root/frontend/workbench" run build
 cargo build --locked --release -j "$jobs" --manifest-path "$root/frontend/workbench/src-tauri/Cargo.toml"
+if [ -d "$root/desktop/updater-rust" ]; then
+  cargo build --locked --release -p farloom-updater --bin farloom-update-install -j "$jobs" --manifest-path "$root/frontend/workbench/src-tauri/Cargo.toml"
+fi
 cmake -S "$root/desktop/viewer" -B "$root/build/noqt-viewer" -DCMAKE_BUILD_TYPE=Release \
   -DMOONLIGHT_COMMON_DIR="$root/vendor/moonlight-common-c" \
   -DJSON_INCLUDE_DIR="$root/vendor/nlohmann-json/single_include" \

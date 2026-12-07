@@ -473,6 +473,19 @@ fn controller_failure_reaches_frontend_without_starting_a_viewer_or_creating_ide
     );
     let accepted = f.send(json!({"action":"session.connect"}));
     assert_eq!(accepted["ok"], true);
+    f.core.enable_updates(f.path.join("update-cache")).unwrap();
+    let blocked = f.send(json!({"action":"update.install"}));
+    assert_eq!(blocked["ok"], false);
+    assert!(blocked["state"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("断开远控"));
+    assert_eq!(
+        f.send(json!({"action":"update.check","url":"https://example.invalid/arbitrary.deb"}))
+            ["ok"],
+        false
+    );
+    assert!(!f.path.join("update-cache").exists());
     // A renderer reload while the native request is active must not attach its
     // status to the next row when the saved list was changed externally.
     fs::remove_file(config.join("devices.json")).unwrap();

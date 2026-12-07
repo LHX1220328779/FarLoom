@@ -93,6 +93,7 @@ impl Api {
                             | "/api/password"
                             | "/api/clients/unpair"
                             | "/api/clients/update"
+                            | "/api/files"
                     )),
             "此管理接口尚未迁移",
         )?;

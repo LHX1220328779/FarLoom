@@ -1,6 +1,8 @@
 //! Native controller identity, pairing and authenticated HTTPS session launch.
 //! Linux/OpenSSL 3; one worker owns bounded I/O. It starts no viewer or Qt process.
 mod crypto;
+mod files;
+pub use files::FileChannel;
 mod protocol;
 mod settings;
 mod transport;
@@ -56,6 +58,7 @@ struct State {
     cancelled: Option<Arc<AtomicBool>>,
     bootstrap: Option<ViewerBootstrap>,
     paired: Option<PairResult>,
+    files: Option<Arc<files::Credentials>>,
 }
 impl State {
     fn new() -> Self {
@@ -71,6 +74,7 @@ impl State {
             cancelled: None,
             bootstrap: None,
             paired: None,
+            files: None,
         }
     }
     fn snapshot(&self) -> Value {
@@ -204,6 +208,7 @@ impl Controller {
         state.requested = Value::Null;
         state.bootstrap = None;
         state.paired = None;
+        state.files = None;
         state.request = Some(request.clone());
         state.cancelled = Some(cancelled.clone());
         state.revision += 1;
@@ -237,6 +242,7 @@ impl Controller {
             }
             s.bootstrap = None;
             s.paired = None;
+            s.files = None;
             s.phase = if s.busy { "cancelling" } else { "cancelled" };
             s.detail = "已取消本地请求；远端应用保持原样".into();
             s.error = false;
@@ -330,10 +336,11 @@ fn run(root: PathBuf, shared: Arc<Shared>, receiver: Receiver<Message>) {
             Option<ViewerBootstrap>,
             Option<PairResult>,
             &'static str,
+            Option<files::Credentials>,
         )> = match job.operation {
             Operation::Inspect => {
                 protocol::inspect(&root, &job.record, &job.cancelled, &mut network)
-                    .map(|r| (r.public, Value::Null, None, None, "inspected"))
+                    .map(|r| (r.public, Value::Null, None, None, "inspected", None))
             }
             Operation::Pair(code) => protocol::pair(
                 &root,
@@ -345,7 +352,7 @@ fn run(root: PathBuf, shared: Arc<Shared>, receiver: Receiver<Message>) {
                 &mut network,
                 &mut stage,
             )
-            .map(|r| (r.public, Value::Null, None, Some(r.result), "paired")),
+            .map(|r| (r.public, Value::Null, None, Some(r.result), "paired", None)),
             Operation::Connect(consent, caps) => protocol::connect(
                 &root,
                 &job.record,
@@ -363,6 +370,7 @@ fn run(root: PathBuf, shared: Arc<Shared>, receiver: Receiver<Message>) {
                     Some(r.bootstrap),
                     None,
                     "launch_ready",
+                    Some(r.files),
                 )
             }),
         };
@@ -381,11 +389,12 @@ fn run(root: PathBuf, shared: Arc<Shared>, receiver: Receiver<Message>) {
                 return;
             }
             match result {
-                Ok((host, requested, bootstrap, paired, phase)) => {
+                Ok((host, requested, bootstrap, paired, phase, files)) => {
                     s.host = host;
                     s.requested = requested;
                     s.bootstrap = bootstrap;
                     s.paired = paired;
+                    s.files = files.map(Arc::new);
                     s.phase = phase;
                     s.error = false;
                     s.detail = match phase {
@@ -442,3 +451,5 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)] mod files_tests;

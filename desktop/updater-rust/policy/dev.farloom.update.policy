@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>FarLoom</vendor>
+  <action id="dev.farloom.update.install">
+    <description>Install a verified FarLoom update</description>
+    <description xml:lang="zh_CN">安装已验证的远岚更新</description>
+    <message>Administrator authentication is required to update FarLoom.</message>
+    <message xml:lang="zh_CN">更新远岚需要管理员授权。</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/farloom/bin/farloom-update-install</annotate>
+  </action>
+</policyconfig>

@@ -2,15 +2,15 @@
 
 Ubuntu 桌面非 Qt 开发试用。普通入口使用 React/Tauri 和 Rust，原生 viewer 使用 SDL、FFmpeg、Opus 和纯 C Moonlight common-C，Host 使用 Sunshine。远程视频不经过 DOM。
 
-当前冻结试用版为 **0.1.0-4~dev411**，不是完整验收通过的稳定发行。首次拉取按下列方式固定到 `desktop-dev411`，随后由签名校验脚本下载同一 Release 资产：
+当前冻结试用版为 **0.1.0-4~dev412**，不是完整验收通过的稳定发行。首次拉取按下列方式固定到 `desktop-dev412`，随后由签名校验脚本下载同一 Release 资产：
 
 ```sh
-git clone --branch desktop-dev411 --depth 1 https://github.com/LHX1220328779/FarLoom.git
+git clone --branch desktop-dev412 --depth 1 https://github.com/LHX1220328779/FarLoom.git
 cd FarLoom
-bash packaging/fetch-release.sh desktop-dev411 "$HOME/FarLoom-dev411"
+bash packaging/fetch-release.sh desktop-dev412 "$HOME/FarLoom-desktop-dev412"
 ```
 
-阅读下载目录中的 RELEASE-NOTES.md，保留该端原包并执行 prepare/install；不要交换两台设备的身份。dev411 没有本轮新增 Rust 更新器，后续更新能力另版交付。开发 prerelease 不使用 GitHub latest 作为发现入口。
+阅读下载目录中的 RELEASE-NOTES.md，保留该端原包并执行 prepare/install；不要交换两台设备的身份。本版已集成Rust签名更新器，在软件内检查、下载并由系统授权安装后重开；实际跨Release升级保留配置仍须使用后续更高版本实测。开发 prerelease 不使用 GitHub latest 作为发现入口。
 
 ## 源码构建
 
@@ -19,5 +19,3 @@ bash packaging/fetch-release.sh desktop-dev411 "$HOME/FarLoom-dev411"
 Android 源码和 `make android-check` 保留；它的既有能力不自动移记到新的桌面候选。账号服务仍在 account/。
 
 版本说明见 docs/DESKTOP-UPDATES.md。许可见 LICENSE、NOTICE.md、desktop/viewer/NOTICE.md 和 licenses/release-supplements；Release 中还附确切包与上游库的许可归档。公开源码不包含用户配置、身份、私钥或 QA 现场日志。
-
-首次主控若缺原版发行包，可使用Release中先保存并核验的first-install.sh在主控本端生成同版本dpkg-repack恢复包，另行备份用户配置后再系统授权安装。恢复包仅留本机，不上传；未核验备份前不安装。GitHub下载资产名使用点号（如0.1.0-4.dev411），包内Debian版本仍是0.1.0-4~dev411。

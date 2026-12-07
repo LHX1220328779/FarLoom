@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
-new_package="$here/farloom_0.1.0-4.dev411_amd64.deb"
+new_package="$here/farloom_0.1.0-4~dev411_amd64.deb"
 new_version='0.1.0-4~dev411'
 action=${1-}
 

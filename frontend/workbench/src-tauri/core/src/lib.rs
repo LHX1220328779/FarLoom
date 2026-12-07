@@ -1,5 +1,8 @@
 //! Workbench's Rust service and owned native host. No Qt fallback is permitted.
+mod files;
+mod files_channel;
 mod json;
+pub use files::FileTicket;
 mod model;
 mod session;
 mod store;
@@ -33,6 +36,9 @@ pub struct Workbench {
     host_exit_requested: bool,
     session: Option<session::Session>,
     runtime_available: bool,
+    files: Option<farloom_files::Files>,
+    updater: Option<farloom_updater::Updater>,
+    restart_requested: bool,
 }
 impl Workbench {
     /// Only the native adapter selects a directory. IPC never accepts paths.
@@ -59,6 +65,9 @@ impl Workbench {
             host_exit_requested: false,
             session: None,
             runtime_available: false,
+            files: None,
+            updater: None,
+            restart_requested: false,
         }
     }
     /// Runtime is derived by the native adapter from its own installed binary.
@@ -81,13 +90,63 @@ impl Workbench {
             .is_some_and(|m| m["runtime_kind"] == "farloom-noqt-v1")
             && runtime.join("bin/farloom-noqt-viewer").is_file();
         let mut core = Self::new(config, dark, reduced);
+        core.files = Some(farloom_files::Files::new().map_err(|e| e.to_string())?);
         core.host = Some(host);
         core.session = Some(session);
         core.runtime = Some(runtime);
         core.runtime_available = runtime_available;
         Ok(core)
     }
+    pub fn enable_updates(&mut self, cache: PathBuf) -> Result<(), String> {
+        self.updater = Some(farloom_updater::Updater::new(
+            self.runtime.clone().ok_or("运行目录缺失")?,
+            cache,
+        )?);
+        Ok(())
+    }
+    pub fn set_update_notifier(&self, notify: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        if let Some(updater) = &self.updater {
+            updater.set_notify(notify);
+        }
+    }
+    fn update_installing(&self) -> bool {
+        self.updater.as_ref().is_some_and(|u| u.installing())
+    }
+    fn install_blocker(&self) -> Option<&'static str> {
+        if self.session.as_ref().is_some_and(|s| s.busy()) {
+            Some("请先断开远控连接，再安装或重启")
+        } else if self.host.as_ref().is_some_and(|h| {
+            let s = h.snapshot();
+            s["active"] == true || s["busy"] == true
+        }) {
+            Some("请先停止本机访问，再安装或重启")
+        } else if self
+            .files
+            .as_ref()
+            .is_some_and(|f| f.snapshot()["busy"] == true)
+        {
+            Some("请先完成或取消文件传输，再安装或重启")
+        } else if self.draft {
+            Some("请先应用或取消画质修改")
+        } else {
+            None
+        }
+    }
+    pub fn restart_requested(&self) -> bool {
+        self.restart_requested
+    }
+    pub fn restart_failed(&mut self, error: String) -> Value {
+        self.closed = false;
+        self.close_requested = false;
+        self.host_exit_requested = false;
+        self.error = error;
+        self.update()
+    }
     pub fn request_close(&mut self) -> Value {
+        if self.update_installing() {
+            self.error = "系统正在安装更新，请等待安装结果后再退出".into();
+            return self.update();
+        }
         self.close_requested = true;
         self.host_exit_requested = false;
         if self.session.as_ref().is_some_and(|s| s.busy()) {
@@ -104,6 +163,7 @@ impl Workbench {
     }
     pub fn exit_ready(&self) -> bool {
         self.close_requested
+            && !self.update_installing()
             && self.host_exit_requested
             && !self.session.as_ref().is_some_and(|s| s.busy())
             && self
@@ -114,6 +174,7 @@ impl Workbench {
     pub fn needs_monitor(&self) -> bool {
         !self.closed
             && (self.close_requested
+                || self.updater.as_ref().is_some_and(|u| u.busy())
                 || self.session.as_ref().is_some_and(|s| s.busy())
                 || self.host.as_ref().is_some_and(|h| {
                     let state = h.snapshot();
@@ -125,6 +186,7 @@ impl Workbench {
             return None;
         }
         let mut changed = self.host.as_ref().is_some_and(|host| host.poll());
+        changed |= self.updater.as_ref().is_some_and(|u| u.poll());
         if let Some(session) = &mut self.session {
             changed |= session.poll(|record| Self::record_matches(&self.store, record));
         }
@@ -149,6 +211,7 @@ impl Workbench {
             self.host_exit_requested = true;
             changed = true;
         }
+        changed |= self.sync_files();
         changed.then(|| self.update())
     }
     fn update(&mut self) -> Value {
@@ -156,6 +219,15 @@ impl Workbench {
         json!({"revision":self.revision,"channel":self.channel,"state":self.state()})
     }
     pub fn close(&mut self) -> Result<(), String> {
+        if self.update_installing() {
+            return Err("系统安装尚未结束".into());
+        }
+        if let Some(updater) = &mut self.updater {
+            if let Err(error) = updater.shutdown(Duration::from_secs(3)) {
+                self.error = error.clone();
+                return Err(error);
+            }
+        }
         // The adapter holds the same mutex for dispatch and close. Every accepted
         // save has completed its fsync/rename before the shell may exit.
         if let Some(session) = &mut self.session {
@@ -166,6 +238,11 @@ impl Workbench {
                 self.error = error.clone();
                 return Err(error);
             }
+        }
+        if let Some(files) = &mut self.files {
+            files
+                .shutdown(Duration::from_secs(3))
+                .map_err(|e| e.to_string())?;
         }
         if let Some(host) = &mut self.host {
             if host.snapshot()["active"] == true && !self.close_requested {
@@ -343,6 +420,33 @@ impl Workbench {
         self.runtime_available
     }
     fn command(&mut self, action: &str, frame: &Value) -> Result<(), String> {
+        if action.starts_with("update.") {
+            Self::only(frame, &[])?;
+            if matches!(action, "update.install" | "update.restart") {
+                if let Some(reason) = self.install_blocker() {
+                    return Err(reason.into());
+                }
+                if self.close_requested {
+                    return Err("窗口正在关闭，未开始安装".into());
+                }
+            }
+            let updater = self.updater.as_ref().ok_or("此安装尚未配置更新器")?;
+            if action == "update.restart" {
+                if !updater.installed() {
+                    return Err("系统尚未确认安装完成".into());
+                }
+                self.restart_requested = true;
+                self.request_close();
+                return Ok(());
+            }
+            return updater.dispatch(action);
+        }
+        if self.update_installing() && action != "ready" {
+            return Err("正在安装更新，请等待完成后再操作".into());
+        }
+        if self.restart_requested && action != "ready" {
+            return Err("更新已完成，请重新打开远岚".into());
+        }
         if action.starts_with("session.") || action == "device.add" {
             Self::only(
                 frame,
@@ -495,6 +599,9 @@ impl Workbench {
                 // A renderer reload starts a new command generation. Delayed
                 // operations from the old page cannot mutate the reloaded state.
                 self.channel += 1;
+                if let Some(files) = &self.files {
+                    files.unbind();
+                }
                 self.ready = true;
                 self.draft = false;
                 // Reloading the renderer cannot associate a live session with
@@ -600,12 +707,27 @@ impl Workbench {
             state["capabilities"]["note"] =
                 "此开发候选支持设备库、画质设置与本机访问；连接其他电脑暂不可用。".into();
         }
+        if let Some(updater) = &self.updater {
+            state["update"] = updater.snapshot();
+            state["update"]["canInstall"] = self.install_blocker().is_none().into();
+            state["update"]["blockedReason"] = self.install_blocker().unwrap_or("").into();
+            state["capabilities"]["update"] = true.into();
+        }
+        if let Some(files) = &self.files {
+            state["files"] = files.snapshot();
+            state["capabilities"]["files"] = true.into();
+        }
         if let Some(session) = &self.session {
             state["session"] = session.snapshot();
+            state["session"]["features"]["files"] = self
+                .files
+                .as_ref()
+                .is_some_and(|f| f.snapshot()["available"] == true)
+                .into();
             state["capabilities"]["connect"] = self.runtime_ready().into();
             if self.runtime_ready() {
                 state["capabilities"]["note"] =
-                    "当前开发候选使用软件解码；剪贴板、文件传输和切屏暂不可用。".into();
+                    "当前开发候选使用软件解码；剪贴板、输入法和切屏仍待迁移。".into();
             }
             if session.rendered() {
                 if let Some(index) = self.selected {

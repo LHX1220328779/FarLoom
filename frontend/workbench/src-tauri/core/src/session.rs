@@ -85,6 +85,13 @@ impl Session {
             || self.exit_requested
             || self.intent != Intent::None
     }
+    pub fn file_channel(&self) -> Result<farloom_controller::FileChannel, String> {
+        if !self.rendered || self.stopping || self.failed {
+            return Err("当前远程画面未连接".into());
+        }
+        self.controller
+            .file_channel(self.request.as_ref().ok_or("当前会话已失效")?)
+    }
     pub fn rendered(&self) -> bool {
         self.rendered
     }
@@ -496,10 +503,12 @@ impl Session {
                         self.exit_app = false;
                     }
                     "stopping" => {
+                        self.controller.cancel();
                         self.stopping = true;
                         self.title = "正在结束本地操作".into();
                     }
                     "failed" => {
+                        self.controller.cancel();
                         self.failed = true;
                         self.detail = "远程连接或媒体已中断。".into();
                     }
@@ -507,6 +516,7 @@ impl Session {
                 }
             }
             if let Some(error) = viewer.failure() {
+                self.controller.cancel();
                 if !self.failed || self.detail != error {
                     self.failed = true;
                     self.detail = error.into();
@@ -514,6 +524,7 @@ impl Session {
                 }
             }
             if !viewer.active() {
+                self.controller.cancel();
                 self.last_exit = viewer.exit().cloned().unwrap_or(Value::Null);
                 self.viewer = None;
                 self.rendered = false;

@@ -1,0 +1,15 @@
+[package]
+name = "farloom-files"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+build = "build.rs"
+
+[features]
+test-support = []
+
+[dependencies]
+serde_json = "1"
+libc = "0.2"
+
+[workspace]

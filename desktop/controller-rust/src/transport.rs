@@ -47,11 +47,12 @@ extern "C" {
 pub(crate) struct Deadline<'a> {
     pub until: Instant,
     pub cancelled: &'a AtomicBool,
+    pub also_cancelled: Option<&'a AtomicBool>,
 }
 impl Deadline<'_> {
     pub fn check(&self) -> Result<()> {
         check(
-            !self.cancelled.load(Ordering::Acquire),
+            !self.cancelled.load(Ordering::Acquire) && !self.also_cancelled.is_some_and(|c| c.load(Ordering::Acquire)),
             "请求已取消，未交付结果",
         )?;
         check(
@@ -329,8 +330,9 @@ impl Transport for Network {
         }
     }
 }
-fn response(bytes: &[u8]) -> Result<Option<&[u8]>> {
-    check(bytes.len() <= 16384 + 512 * 1024, "协议响应过大")?;
+fn response(bytes: &[u8]) -> Result<Option<&[u8]>> { response_limit(bytes, 512 * 1024) }
+fn response_limit(bytes: &[u8], limit: usize) -> Result<Option<&[u8]>> {
+    check(bytes.len() <= 16384 + limit, "协议响应过大")?;
     let Some(split) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
         check(bytes.len() <= 16384, "协议响应头过大")?;
         return Ok(None);
@@ -366,7 +368,7 @@ fn response(bytes: &[u8]) -> Result<Option<&[u8]>> {
             "content-length" => {
                 let n = value.parse::<usize>().map_err(|_| "协议响应长度无效")?;
                 check(
-                    length.is_none() && n <= 512 * 1024 && n.to_string() == value,
+                    length.is_none() && n <= limit && n.to_string() == value,
                     "协议响应长度重复或无效",
                 )?;
                 length = Some(n);
@@ -480,6 +482,7 @@ mod tests {
                 &Deadline {
                     until: Instant::now() + Duration::from_secs(3),
                     cancelled: &cancel,
+                    also_cancelled: None,
                 },
             )
             .unwrap();
@@ -497,10 +500,43 @@ mod tests {
                 "uniqueid=fixture",
                 &Deadline {
                     until: Instant::now() + Duration::from_secs(3),
-                    cancelled: &cancel
+                    cancelled: &cancel,
+                    also_cancelled: None,
                 }
             )
             .is_err());
         assert_eq!(worker.join().unwrap().1, 0);
+    }
+}
+
+/// File data uses the same exact-leaf mTLS code as authenticated controller
+/// launch. There is no proxy, DNS, redirect, client-selected URL or HTTP fallback.
+pub(crate) fn post_files(
+    endpoint: &Endpoint, identity: &Identity, pin: &[u8], body: &serde_json::Value,
+    cancelled: &AtomicBool, session_cancelled: &AtomicBool, timeout: Duration,
+) -> Result<serde_json::Value> {
+    check(body.is_object() && matches!(body["op"].as_str(), Some("capabilities" | "open" | "write" | "file" | "read" | "commit" | "cancel")), "files_invalid_operation")?;
+    let deadline = Deadline { until: Instant::now() + timeout, cancelled, also_cancelled: Some(session_cancelled) };
+    deadline.check()?;
+    let payload = Secret(serde_json::to_vec(body).map_err(|_| "files_invalid_request")?);
+    check(payload.0.len() <= 1024 * 1024, "files_request_limit")?;
+    let socket = connect(endpoint, true, &deadline)?;
+    let mut stream = Stream::Tls(Tls::connect(socket, identity, pin, &deadline)?);
+    let mut request = Secret(format!("POST /farloom/files/v1 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", endpoint.authority(true), payload.0.len()).into_bytes());
+    request.0.extend_from_slice(&payload.0);
+    stream.write_all(&request.0, &deadline)?;
+    let mut bytes = Vec::new();
+    loop {
+        if let Some(line) = bytes.windows(2).position(|w| w == b"\r\n") {
+            if matches!(bytes[..line].split(|b| *b == b' ').nth(1), Some(b"404" | b"405")) { return Err("files_unsupported".into()); }
+        }
+        if let Some(body) = response_limit(&bytes, 1024 * 1024)? {
+            deadline.check()?;
+            let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| "files_invalid_response")?;
+            check(value.is_object(), "files_invalid_response")?;
+            return Ok(value);
+        }
+        let mut chunk = [0u8; 4096];
+        let size = stream.read(&mut chunk, &deadline)?; bytes.extend_from_slice(&chunk[..size]);
     }
 }

@@ -1,30 +1,43 @@
-# FarLoom dev411 — 非 Qt 开发试用
+# FarLoom dev412 — 签名内置更新与非 Qt 文件整合开发试用
 
-本次首次仓库分发面向 Ubuntu 22.04 amd64，保留普通 `farloom` 和桌面入口，包含 React/Tauri 壳、Rust core/Host/controller、原生 SDL viewer、Sunshine 与所需资产及私有媒体库。它是个人开发试用，不是完整功能、性能或正式发行验收通过声明。
+本版是 Ubuntu 22.04 amd64 的统一非 Qt 开发候选，包内版本 **0.1.0-4~dev412**，GitHub实际下载资产名 **farloom_0.1.0-4.dev412_amd64.deb**。这是个人试用，未声明完整产品、性能或实体异网验收通过。
 
-安装包版本 `0.1.0-4~dev411`，大小 **39,824,812 字节**，SHA256 **`10c1ef0051f6bdb5b791806f94e1a4ae4e5fafdbd2360ba249ec0e880c291ce3`**。这是原冻结包，没有把后来的文件传输或新 Rust 更新器挂入此版本；dev411 本身不能据此宣称已经支持本次新签名更新流程，后续统一包另发新版本。
+包大小 **38,600,596 字节**，SHA256 **77dfad32de20b23a800454be23d0e6829edb1e6fb9a00e4f8687de97ec4751fd**。本版使用新的 Rust 壳与安装 helper，没有覆盖或改变 dev411 冻结包。普通入口仍为 `farloom` 和桌面菜单。发布前权限检查发现初次未公开候选继承了组可写目录/配置，已仅修包内权限；实际deb全成员root属主及非组写权限检查通过，四个ELF内容未变，原失败证据保留。
 
-构建、三个产品 ELF 与 26 个私有库的加载解析、入口脚本语法、桌面文件与包结构已检查；没有 Qt 运行库、旧 service/viewer/console 或隐式旧程序回退。真实配对、画面、键鼠、声音、故障恢复与实体异网仍按分项实测记录，未以安装包替代实测。当前 viewer 是 H264/HEVC SDR 4:2:0 软件解码；硬解、HDR、AV1、4:4:4、完整中文 IME、剪贴板、文件传输、显示切换和完整高档性能不在本次完成声明内。
+## 内置更新
 
-## 从仓库拉取并校验
+Rust 更新器使用固定 `LHX1220328779/FarLoom` 的公开 GitHub Releases 列表作为 development 通道，拒绝 draft 和不匹配的 tag，只在 Ed25519 验签之后按真实 Debian 版本比较。开发 prerelease 不依赖 GitHub latest。清单限定包名、amd64、development、精确版本/tag/下载文件名、字节数与 SHA256；不接受界面指定任意更新源。
 
-先从本 tag 的源码检出执行 `packaging/fetch-release.sh desktop-dev411 /一个尚不存在的私密目录`。脚本通过 HTTPS 获取签名校验清单，以源码中固定 Ed25519 公钥验签，然后下载 deb 和安装工具并逐文件校验。源代码归档、完整许可证补充归档也在同一 Release；无需将开发机的整个 build 目录复制到主控。
+应用内检查和下载后，再核包元数据。安装由固定原生 `/opt/farloom/bin/farloom-update-install` 经 pkexec/polkit 请求管理员授权；helper 重新验证签名，在 root 私有暂存内复制并复核包，然后调用系统 apt 安装并核实际版本。活动远控或Host尚未退出时阻止安装，成功后正常重开；没有 Qt updater 或旧服务回退。
 
-在每台设备自己的桌面用户会话下正常退出 FarLoom，保留该端现有原版本包和身份，再执行：
+dev412 是首个包含这条新更新链的版本。主控旧 dev342 或本机 dev411 首次安装仍使用本 Release 的固定下载与备份入口；安装 dev412 后，下一更高签名版本才可用于完整的产品内升级与配置保留实测。当前单元/打包成绩和已公开 manifest 不等于该闭环已经实测通过。
+
+## 首次安装与恢复
+
+主控无需 GitHub 登录或开发工具链，使用固定tag的HTTPS地址先保存包、脚本、公钥、校验清单及签名，再按交付的固定摘要校验后执行。`fetch-release.sh` 可从源码或与可信公钥同目录使用；它不执行下载的安装脚本。
+
+普通用户先正常退出远岚，再执行：
 
 ```sh
-cd /已校验的下载目录
-./deploy.sh prepare /该端已保留的原版本.deb /该端新建的私密备份目录
-./deploy.sh install /该端新建的私密备份目录
-farloom
+bash first-install.sh 0.1.0-4~dev342 /一个新的私密备份目录
 ```
 
-`prepare` 检查原包版本和当前系统安装版本相符，并以 0700 目录保存包及用户配置/数据/状态；`install` 只通过系统 apt 请求授权，不自行启动产品。普通路径为 `/usr/bin/farloom` → `/opt/farloom/bin/farloom-workbench`，Sunshine assets 安装到 `/usr/share/farloom/sunshine`，不能把任意解包目录当作完整可运行 Host。独立配置须在备份与启动时使用同一真实绝对 `XDG_CONFIG_HOME`。两端不交换身份，不修改 ToDesk/RustDesk、Tailscale 或网络，不使用旧 cap-drop ALL 试用环境。
+这条主控命令核当前完整安装状态、版本、amd64 和 `dpkg --verify`。差异保留且停止安装；`dpkg --verify` 不是全面真实性证明。缺 `dpkg-repack` 时通过标准APT请求系统授权安装工具，然后只在该机本地生成同版本恢复deb，核Package/Version/Architecture及关键入口。恢复包有自己的新SHA，不能当作原发行包字节副本，禁止上传。
 
-回退先退出试用 FarLoom，然后执行 `./deploy.sh rollback /该端私密备份目录`；恢复该端原包和配置，并把试用数据留在备份下 `after-trial/`。这是用户主动回退，不是新程序隐式调用旧 Qt。原 dev342 回退包没有随本 Release 公开，使用该端已保留原包。
+随后 `deploy.sh prepare` 另行私密备份该用户的配置、数据与状态，完成才 `install`；XDG试用配置在两步保持同一真实绝对根。已安装dev411的另一端用预期原版本 `0.1.0-4~dev411`，也保留其已有原deb和历史快照。两端身份独立，不复制凭据、不修改ToDesk/RustDesk、Tailscale或网络。
 
-## 来源、签名和许可
+安装后用正常 `farloom` 启动。需要显式回退时先退出新版本，再执行 `bash deploy.sh rollback /上述私密目录/backup`，试用数据保留在 `after-trial/`；实际回退演练仍未完成。安装 assets 固定在 `/usr/share/farloom/sunshine`，任意解包目录不等于完整Host安装。
 
-本 tag 包含对应冻结候选的非 Qt 产品源码与纯 C Moonlight common-C/ENet/nanors；Sunshine 同源补丁、构建输入记录及许可证随来源归档提供。manifest 和 SHA256SUMS 使用新 Ed25519 发行链签名，公钥随源码固定，SPKI DER SHA256 为 `d8181b87131c082bd83e1c3e893dfc7da80fbf9913b23e93d45b1a1991b826a6`。签名证明资产来源与完整性，不代表软件已通过实体或正式验收。
+## 实现与验证范围
 
-冻结 deb 的 dlopen2、dlopen2_derive、selectors 原来只有许可证声明、缺少独立全文；本 Release 的许可证补充归档保留对应上游 MIT/MPL-2.0 完整文本及来源，未声称原包内已经含有这些文本。下一候选会补入包内。冻结二进制含普通源码诊断路径，用于 panic/assert 定位，不是运行查找依赖，也不含用户身份或秘密。开发 Release 设为 prerelease，GitHub `latest` 不会返回它；后续 development 更新通道读取公开 Releases 列表。
+本版整合 native files crate 和前端已有文件入口，使用原有协议及真实传输调用；未把新界面或下载结果冒充真实文件收发成功。core已完成更新器7项、真实发行签名/deb交叉1项、core16项、TypeScript/Vite/打包及Rust release编译；打包检查新壳/helper/viewer实际加载依赖、入口、策略和元数据，复用未变媒体项。
+
+修正包已在一次私有软件X显示中通过普通入口显示与标准关闭：真实工作台出现，应用与显示进程均exit0、无owned产品残留；没有启动Host、远控或更新操作。该短验不能替代root-owned实际安装环境的更新验证。
+
+仍待实体逐项核验：普通启动关闭、配对与授权、首帧、键鼠、实际文件收发、声音、恢复，以及下一更高版本的真正系统授权更新与重开保留配置。viewer仍为H264/HEVC SDR 4:2:0软件解码；硬解、HDR、AV1、4:4:4、完整IME/剪贴板、显示切换、实时/自动码率和完整高档性能未因本次发布而通过。
+
+## 来源与许可
+
+本tag和source归档包含对应的Rust core/Host/controller/files/updater、React/Tauri和原生viewer源，纯C common-C/ENet/nanors及同源Sunshine/媒体依赖来源，许可归档与包内notices保留。248个已编译Rust crate的实际声明及许可文本已归档，dev411缺的dlopen2、dlopen2_derive和selectors全文已补入新包。
+
+发行Ed25519公钥固定在产品与源码，SPKI DER SHA256为 **d8181b87131c082bd83e1c3e893dfc7da80fbf9913b23e93d45b1a1991b826a6**。签名保护来源和完整性，不代表功能验收。新壳/helper已remap本机源码路径；沿用的Sunshine只含普通源码诊断路径，非运行查找依赖。没有用户配置、身份或私钥进入源码/Release。

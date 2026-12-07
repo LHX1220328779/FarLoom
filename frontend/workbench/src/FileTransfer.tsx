@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { fileCommand } from './host';
 import { FileUp, FolderUp, Download, RefreshCw } from 'lucide-react';
 
 type Grant = { id: string; name: string; direction: 'send' | 'receive' };
-export type FileTransferState = { phase: string; generation?: string; peer?: string; grants?: Grant[]; bytes?: number; total?: number; message?: string };
+export type FileTransferState = { phase: string; busy?: boolean; generation?: string; peer?: string; grants?: Grant[]; bytes?: number; total?: number; message?: string };
 export type HostFilesState = { busy?: boolean; message?: string; sessions?: { generation: string; peer: string }[] };
 const bytes = (n = 0) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1048576).toFixed(1)} MiB`;
 const active = (phase?: string) => phase === 'preparing' || phase === 'running';
@@ -20,7 +20,7 @@ export function FileTransfer({ state, enabled }: { state?: FileTransferState; en
   const source = sources.find(g => g.id === receiveSource)?.id ?? sources[0]?.id;
   async function act(action: string, grant?: string) {
     setFailure('');
-    try { await invoke('file_transfer', { action, grant, generation: state?.generation, conflict }); }
+    try { await fileCommand({ action, grant, generation: state?.generation, conflict }); }
     catch { setFailure('未能打开文件操作，请重试。'); }
   }
   return <section className="file-transfer" aria-label="文件传输" aria-busy={busy}>
@@ -49,7 +49,7 @@ export function HostFileAccess({ state }: { state?: HostFilesState }) {
   const selected = sessions.find(s => s.generation === generation)?.generation ?? sessions[0]?.generation;
   async function act(action: string) {
     setFailure('');
-    try { await invoke('file_transfer', { action, generation: selected }); }
+    try { await fileCommand({ action, generation: selected }); }
     catch { setFailure('未能打开文件授权，请重试。'); }
   }
   return <section className="file-transfer" aria-label="本机文件授权">

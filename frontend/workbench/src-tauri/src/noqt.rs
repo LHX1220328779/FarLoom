@@ -45,6 +45,27 @@ fn monitor(app: &AppHandle) {
         if core.exit_ready() {
             match core.close() {
                 Ok(()) => {
+                    if core.restart_requested() {
+                        // Use the installed normal entry after dpkg confirmed
+                        // the target. Never execute an update-supplied path.
+                        let result = std::process::Command::new("/usr/bin/farloom")
+                            .env_remove("LD_LIBRARY_PATH")
+                            .env_remove("LD_PRELOAD")
+                            .env_remove("LD_AUDIT")
+                            .stdin(std::process::Stdio::null())
+                            .spawn();
+                        if result.is_err() {
+                            let _ = app.emit_to(
+                                "main",
+                                "workbench-state",
+                                core.restart_failed(
+                                    "更新已安装，但无法重新打开。请从应用菜单启动远岚。".into(),
+                                ),
+                            );
+                            monitoring.store(false, Ordering::Release);
+                            return;
+                        }
+                    }
                     drop(core);
                     monitoring.store(false, Ordering::Release);
                     app.exit(0);
@@ -61,6 +82,15 @@ fn monitor(app: &AppHandle) {
             // Reset under the dispatch lock so a concurrent start cannot lose
             // its monitor. An idle workbench has no polling thread.
             monitoring.store(false, Ordering::Release);
+            // Updater changes are emitted by its sleeping owner, independently
+            // of this mutex. Drain a change that arrived before the flag reset.
+            if let Some(update) = core.poll() {
+                let _ = app.emit_to("main", "workbench-state", update);
+            }
+            if core.needs_monitor() {
+                drop(core);
+                monitor(&app);
+            }
             return;
         }
         drop(core);
@@ -130,13 +160,27 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|p| p.parent())
         .ok_or("无法定位本机组件")?
         .to_path_buf();
-    let core = Arc::new(Mutex::new(Workbench::with_host(
-        config, runtime, dark, reduced,
-    )?));
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|p| PathBuf::from(p).join(".cache"))
+                .filter(|p| p.is_absolute())
+        })
+        .ok_or("无法确定更新缓存目录")?
+        .join("farloom/updates");
+    let mut workbench = Workbench::with_host(config, runtime, dark, reduced)?;
+    workbench.enable_updates(cache)?;
+    let core = Arc::new(Mutex::new(workbench));
     app.manage(Core {
         state: core.clone(),
         monitoring: Arc::new(AtomicBool::new(false)),
     });
+    let wake = app.handle().clone();
+    core.lock()
+        .map_err(|_| "无法连接更新通知")?
+        .set_update_notifier(Arc::new(move || monitor(&wake)));
     let main = app.get_webview_window("main").ok_or("工作台窗口未创建")?;
     let handle = app.handle().clone();
     main.on_window_event(move |event| {
@@ -158,4 +202,128 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     Ok(())
+}
+
+thread_local! { static FILE_CHOOSER_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[tauri::command]
+pub async fn file_transfer(
+    window: WebviewWindow,
+    channel: u64,
+    action: String,
+    generation: Option<String>,
+    grant: Option<String>,
+    conflict: Option<String>,
+) -> Result<(), String> {
+    if window.label() != "main"
+        || action.len() > 32
+        || generation.as_ref().is_some_and(|s| s.len() > 32)
+        || grant.as_ref().is_some_and(|s| s.len() > 32)
+    {
+        return Err("无效文件操作来源".into());
+    }
+    let choose = matches!(
+        action.as_str(),
+        "send_file"
+            | "send_folder"
+            | "receive"
+            | "host_receive"
+            | "host_send_file"
+            | "host_send_folder"
+    );
+    let state = window.state::<Core>().state.clone();
+    let prepare_state = state.clone();
+    let prepare_action = action.clone();
+    let ticket = tauri::async_runtime::spawn_blocking(move || {
+        let core = prepare_state.lock().map_err(|_| "工作台状态不可用")?;
+        core.prepare_file_action(
+            "main",
+            channel,
+            &prepare_action,
+            generation,
+            grant,
+            conflict,
+        )
+    })
+    .await
+    .map_err(|_| "文件操作未完成")??;
+    let app = window.app_handle().clone();
+    if !choose {
+        let update = tauri::async_runtime::spawn_blocking(move || {
+            state
+                .lock()
+                .map_err(|_| "工作台状态不可用")?
+                .finish_file_action(ticket, None)
+        })
+        .await
+        .map_err(|_| "文件操作未完成")??;
+        let _ = app.emit_to("main", "workbench-state", update);
+        monitor(&app);
+        return Ok(());
+    }
+    window
+        .clone()
+        .run_on_main_thread(move || {
+            if FILE_CHOOSER_ACTIVE.with(|flag| flag.replace(true)) {
+                return;
+            }
+            let folder = !action.ends_with("_file");
+            let title = if action == "receive" || action == "host_receive" {
+                "选择接收位置"
+            } else if folder {
+                "选择发送的文件夹"
+            } else {
+                "选择发送的文件"
+            };
+            let parent = window.gtk_window().ok();
+            let dialog = gtk::FileChooserDialog::new(
+                Some(title),
+                parent.as_ref(),
+                if folder {
+                    gtk::FileChooserAction::SelectFolder
+                } else {
+                    gtk::FileChooserAction::Open
+                },
+            );
+            dialog.add_buttons(&[
+                ("取消", gtk::ResponseType::Cancel),
+                ("选择", gtk::ResponseType::Accept),
+            ]);
+            dialog.set_modal(true);
+            dialog.set_select_multiple(false);
+            if let Some(downloads) =
+                gtk::glib::user_special_dir(gtk::glib::UserDirectory::Downloads)
+            {
+                let _ = dialog.set_current_folder(downloads);
+            }
+            let ticket = std::cell::RefCell::new(Some(ticket));
+            dialog.connect_response(move |dialog, response| {
+                if response == gtk::ResponseType::Accept {
+                    if let (Some(ticket), Some(path)) =
+                        (ticket.borrow_mut().take(), dialog.filename())
+                    {
+                        // Native-only path; no path, certificate or credential crosses WebView IPC.
+                        let state = state.clone();
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let result = tauri::async_runtime::spawn_blocking(move || {
+                                state
+                                    .lock()
+                                    .map_err(|_| "工作台状态不可用")?
+                                    .finish_file_action(ticket, Some(path))
+                            })
+                            .await;
+                            if let Ok(Ok(update)) = result {
+                                let _ = app.emit_to("main", "workbench-state", update);
+                            }
+                            monitor(&app);
+                        });
+                    }
+                }
+                FILE_CHOOSER_ACTIVE.with(|flag| flag.set(false));
+                dialog.close();
+            });
+            dialog.show_all();
+        })
+        .map_err(|_| "无法打开文件选择器".to_string())
 }

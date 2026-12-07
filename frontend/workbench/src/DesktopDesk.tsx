@@ -5,6 +5,7 @@ import { IconButton, Row, Sheet, Toggle } from './controls';
 import { defaultAccountQuality, qualityLabel, send } from './host';
 import type { AccountDevice, Device, Quality, State } from './host';
 import './desk.css';
+import { FileTransfer, HostFileAccess } from './FileTransfer';
 
 type View = 'devices' | 'assist' | 'local' | 'settings';
 type SheetKind = 'identity' | 'password' | 'progress' | 'manage' | 'stop' | null;
@@ -195,6 +196,7 @@ export function DesktopDesk({state, reduced, locked, settings, addressForm, addr
         {active && <div className="desk-live"><MonitorCheck size={19}/><strong>{s?.rendered?'远控已连接':'正在连接'}</strong>
           <button type="button" className="desk-command" disabled={s?.stopping || (!s?.rendered && !a?.connecting && !pendingDevice)}
             onClick={showConnection}>{s?.rendered?'返回远控':'查看连接'}</button></div>}
+        {s?.rendered && state.capabilities?.files && <details className="desk-group"><summary>文件传输</summary><FileTransfer state={state.files} enabled={!s.stopping && !s.failed}/></details>}
         {updateNotice && <div className="desk-live desk-update">
           <Download size={19} aria-hidden="true" />
           <strong role="status">{updateNotice}</strong>
@@ -285,6 +287,7 @@ export function DesktopDesk({state, reduced, locked, settings, addressForm, addr
           {h.ready && <section className="desk-group"><h2>手动配对</h2><Row title="批准配对请求" icon={KeyRound} onClick={()=>hostPage('pair')}/>
             <Row title="已授权设备" icon={Users} onClick={()=>hostPage('clients')}/></section>}
         </>}</div>}
+        {view==='local' && h?.ready && h.capabilities?.files && <details className="desk-group"><summary>文件授权</summary><HostFileAccess state={h.files}/></details>}
         {view==='settings' && <div className="desk-content desk-settings">{settings}</div>}
         {(alert||(sheet!=='password'&&localError)||(!sheet&&view==='local'&&a?.error)) && <p className="error-note" role="alert">{alert||localError||a?.error}</p>}
       </main>

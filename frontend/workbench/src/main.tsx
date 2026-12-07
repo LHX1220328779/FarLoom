@@ -246,11 +246,12 @@ function UpdateSheet({ state, close, compact, reduced }: {
   const update = state.update!;
   const phase = update.phase;
   const busy = ['checking', 'downloading', 'verifying', 'installing'].includes(phase);
-  const canInstall = !state.session?.busy && !state.localHost?.active && !state.localHost?.busy && !state.demo;
+  const canInstall = update.canInstall !== false && !state.session?.busy && !state.localHost?.active && !state.localHost?.busy && !state.files?.busy && !state.demo;
+  const retryInstall = ['ready', 'authorization_cancelled', 'permission_denied', 'install_error'].includes(phase);
   const percent = update.bytes ? Math.min(100, Math.floor(update.received * 100 / update.bytes)) : 0;
   return <Sheet title="软件更新" dismiss={close} compact={compact} reduced={reduced} blockDismiss={phase === 'installing'}>
     <div className="sheet-symbol update-symbol" aria-hidden="true"><Download size={30} strokeWidth={1.6} /></div>
-    <div className="session-status" role="status">
+    <div className="session-status" role={['error','install_error','permission_denied'].includes(phase) ? 'alert' : 'status'}>
       <strong>{update.message || '检查是否有可用的新版本'}</strong>
       <p>当前版本 {update.current || '开发构建'}</p>
       {update.version && phase !== 'current' && <p>新版本 {update.version}{update.bytes ? ` · ${(update.bytes / 1048576).toFixed(1)} MB` : ''}</p>}
@@ -259,14 +260,15 @@ function UpdateSheet({ state, close, compact, reduced }: {
     {phase === 'downloading' && <div className="update-progress">
       <progress aria-label="更新下载进度" value={update.received} max={update.bytes || 1} /><span>{percent}%</span>
     </div>}
-    {(phase === 'ready' || phase === 'installed') && <details className="advanced-options"><summary>下载位置</summary><p className="inline-note update-path">{update.path}</p></details>}
-    {phase === 'ready' && !canInstall && <p className="inline-note">请先断开远控并停止本机被控服务，再安装更新。</p>}
+    {(retryInstall || phase === 'installed') && <details className="advanced-options"><summary>下载位置</summary><p className="inline-note update-path">{update.path}</p></details>}
+    {(retryInstall || phase === 'installed') && !canInstall && <p className="inline-note">{update.blockedReason || '请先断开远控、停止本机访问并完成文件传输，再安装或重启。'}</p>}
     {state.error && <p role="alert" className="error-note">{state.error}</p>}
     <div className="session-actions">
       {phase === 'available' && <button type="button" className="pill primary" onClick={() => void send({ action: 'update.download' })}><Download size={18} />下载更新</button>}
-      {phase === 'ready' && <button type="button" className="pill primary" disabled={!canInstall} onClick={() => void send({ action: 'update.install' })}>安装更新</button>}
-      {!busy && !['available', 'ready', 'installed'].includes(phase) && <button type="button" className="pill primary" onClick={() => void send({ action: 'update.check' })}>检查更新</button>}
-      {['checking', 'downloading'].includes(phase) && <button type="button" className="pill secondary" onClick={() => void send({ action: 'update.cancel' })}>取消</button>}
+      {retryInstall && <button type="button" className="pill primary" disabled={!canInstall} onClick={() => void send({ action: 'update.install' })}>{phase === 'ready' ? '安装更新' : '重新请求安装'}</button>}
+      {phase === 'installed' && <button type="button" className="pill primary" disabled={!canInstall} onClick={() => void send({ action: 'update.restart' })}>重新打开远岚</button>}
+      {!busy && !['available', 'ready', 'installed', 'authorization_cancelled', 'permission_denied', 'install_error'].includes(phase) && <button type="button" className="pill primary" onClick={() => void send({ action: 'update.check' })}>检查更新</button>}
+      {['checking', 'downloading', 'verifying'].includes(phase) && <button type="button" className="pill secondary" onClick={() => void send({ action: 'update.cancel' })}>取消</button>}
     </div>
   </Sheet>;
 }

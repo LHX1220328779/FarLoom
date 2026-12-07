@@ -4,6 +4,8 @@
 #![cfg(target_os = "linux")]
 
 mod api;
+mod files;
+pub use files::FileTicket;
 mod authorization;
 mod engine;
 mod network;
@@ -49,6 +51,7 @@ struct View {
     generation: u64,
     revision: u64,
     epoch: u64,
+    files: Value,
 }
 impl View {
     fn new() -> Self {
@@ -71,6 +74,7 @@ impl View {
             generation: 0,
             revision: 0,
             epoch: 0,
+            files: json!({"busy":false,"sessions":[]}),
         }
     }
     fn snapshot(&self) -> Value {
@@ -78,9 +82,9 @@ impl View {
             "detail":self.detail,"error":self.error,"address":if self.phase=="running" {&self.address} else {""},
             "network":self.network,"page":self.page,"approving":self.approving,"confirmExit":self.confirm_exit,
             "requests":self.requests,"clients":self.clients,"phase":self.phase,"ownedPid":self.pid,"lastExit":self.last_exit,
-            "generation":self.generation,"revision":self.revision,"exitReady":self.exiting && !self.owned,
+            "generation":self.generation,"revision":self.revision,"files":self.files,"exitReady":self.exiting && !self.owned,
             "capabilities":{"lifecycle":true,"manualPairing":true,"clientAccess":true,"revoke":true,
-                "accountLeases":false,"assistanceCodes":false,"files":false,"discovery":false,"customApps":false}})
+                "accountLeases":false,"assistanceCodes":false,"files":true,"discovery":false,"customApps":false}})
     }
 }
 struct Shared {
@@ -120,6 +124,7 @@ enum Action {
         target: String,
         epoch: u64,
     },
+    Files { body: Value, generation: u64 },
     Wake,
 }
 
@@ -352,6 +357,7 @@ impl Host {
         }
         self.shared.cancel.store(true, Ordering::Release);
         state.phase = "stopping";
+        state.files = json!({"busy":false,"sessions":[]});
         state.busy = true;
         state.page.clear();
         state.requests.clear();

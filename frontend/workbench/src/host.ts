@@ -59,7 +59,7 @@ export type State = {
   localHost?: LocalHost;
   account?: Account;
   update?: { phase: string; message: string; current?: string; version?: string; notes?: string;
-    received: number; bytes?: number; path?: string };
+    received: number; bytes?: number; path?: string; canInstall?: boolean; blockedReason?: string };
   demo?: boolean;
   nearbyEnabled?: boolean;
   nearby?: Nearby;
@@ -71,6 +71,7 @@ export type State = {
   quality?: Quality;
   qualityChoices?: Record<Dimension, Choice[]>;
   session?: Session;
+  files?: import('./FileTransfer').FileTransferState;
   stats?: boolean;
   eventLog?: boolean;
   trackpad?: boolean;
@@ -93,7 +94,7 @@ export type Command =
   | { action: 'ready' | 'devices.refresh' | 'devices.discover' | 'devices.stopDiscovery' | 'device.primary' | 'device.details' | 'device.apps' |
       'apps.pinned' | 'apps.refresh' | 'history' | 'help' | 'back.root' | 'add.open' |
       'quality.begin' | 'quality.cancel' | 'advanced.open' | 'update.open' |
-      'update.check' | 'update.download' | 'update.cancel' | 'update.install' |
+      'update.check' | 'update.download' | 'update.cancel' | 'update.install' | 'update.restart' |
       'host.back' | 'host.stop' | 'host.copy' | 'host.clients' | 'host.pair' | 'session.reset' | 'session.inspect' | 'session.connect' | 'session.retry' | 'session.softwareRetry' | 'session.cancel' |
       'session.show' | 'session.displays.open' | 'session.displays.refresh' | 'session.displays.close' }
   | { action: 'session.displays.switch'; display: string }
@@ -145,6 +146,10 @@ let confirmationReady: ((ok: boolean) => void) | undefined;
 let confirmationFallback = false;
 export function subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn); }; }
 export const snapshot = () => current;
+export async function fileCommand(options: {action:string; generation?:string; grant?:string; conflict?:string}) {
+  if (currentChannel === undefined) throw new Error('工作台未就绪');
+  await invoke('file_transfer', {...options, channel:currentChannel});
+}
 
 export function trace(event: UiEvent) {
   if (current?.eventLog) window.FarLoomWorkbench?.logEvent?.(event);

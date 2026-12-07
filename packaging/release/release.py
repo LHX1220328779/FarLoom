@@ -114,6 +114,9 @@ def prepare(args):
     inputs = {"desktop-update.pub.pem": args.public_key, "RELEASE-NOTES.md": args.notes,
               "deploy.sh": args.deploy, "fetch-release.sh": args.fetch,
               f"farloom-{tag}-source.tar.xz": args.sources, f"farloom-{tag}-licenses.tar.xz": args.licenses}
+    if args.first_install:
+        inputs["first-install.sh"] = args.first_install
+    inputs["release-tool.py"] = Path(__file__).resolve()
     for name, source in inputs.items():
         shutil.copyfile(source, args.output / name)
         (args.output / name).chmod(0o755 if name.endswith(".sh") else 0o644)
@@ -185,16 +188,22 @@ def publish(args):
             require((root / name).stat().st_size == expected["bytes"] and sha(root / name) == expected["sha256"], f"Draft asset mismatch: {name}")
     if release["draft"]:
         request = args.verification_dir / "publish-request.json"
-        js(request, {"draft": False, "prerelease": True, "make_latest": "false"})
+        js(request, {"draft": False, "prerelease": True, "make_latest": "false",
+                     "body": (args.assets / "RELEASE-NOTES.md").read_text()})
         run(["gh", "api", "--method", "PATCH", f"repos/{REPO}/releases/{release['id']}", "--input", request])
     published = gh_json("api", f"repos/{REPO}/releases/tags/{tag}")
     require(not published["draft"] and published["prerelease"] and published["published_at"], "Release is not publicly published")
     downloaded = args.verification_dir / "public-downloads"
-    downloaded.mkdir(exist_ok=False)
+    downloaded.mkdir(exist_ok=True)
     checks = {}
     for name, expected in record["assets"].items():
         url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
-        download(url, downloaded / name)
+        destination = downloaded / name
+        if destination.exists():
+            require(destination.stat().st_size == expected["bytes"] and sha(destination) == expected["sha256"],
+                    f"Previous public download is incomplete or differs: {name}; preserve it before retry")
+        else:
+            download(url, destination)
         require(sha(downloaded / name) == expected["sha256"] and (downloaded / name).stat().st_size == expected["bytes"], f"Public asset mismatch: {name}")
         checks[name] = {**expected, "url": url, "anonymous_download_verified": True}
     verify(downloaded, args.public_key)
@@ -212,6 +221,7 @@ if __name__ == "__main__":
         p.add_argument("--" + option, type=Path, required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--summary", required=True)
+    p.add_argument("--first-install", type=Path)
     p = commands.add_parser("verify")
     p.add_argument("assets", type=Path)
     p.add_argument("--public-key", type=Path)

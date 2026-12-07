@@ -338,6 +338,34 @@ impl Engine {
         }
         Ok(())
     }
+
+    fn file_action(&self, shared: &Shared, body: &Value, generation: u64) -> Result<()> {
+        let current = || -> Result<()> {
+            Self::cancel(shared)?;
+            let state = shared.view();
+            ensure(state.phase == "running" && state.generation == generation, "本机已停止或换代，未提交文件授权")
+        };
+        let result = (|| -> Result<()> {
+            current()?;
+            let token = self.token(shared)?;
+            let rows = crate::files::sessions(&self.api()?.post("/api/files", &json!({"op":"sessions"}), &token, &shared.cancel)?)?;
+            current()?;
+            if body["op"] != "sessions" {
+                ensure(rows.as_array().unwrap().iter().any(|s| s["generation"] == body["generation"]), "文件会话已结束，请重新读取")?;
+                // Sunshine rechecks the concrete stream generation at its grant fence.
+                let reply = self.api()?.post("/api/files", body, &token, &shared.cancel)?;
+                ensure(reply["ok"] == true, "文件授权未完成，请检查当前会话和所选项目后重试")?;
+                current()?;
+            }
+            shared.edit(|s| {
+                s.files = json!({"busy":false,"supported":true,"sessions":rows,"message":if body["op"] == "sessions" {"选择当前会话，再选择允许发送的项目或接收位置。"} else if body["op"] == "revoke" {"已撤销此会话的全部文件授权。"} else {"已授权所选项目，仅对当前会话有效。"}});
+            });
+            Ok(())
+        })();
+        if result.is_err() { shared.edit(|s| s.files = json!({"busy":false,"supported":false,"sessions":[],"message":"文件授权未完成，请重新读取当前会话后重试。"})); }
+        result
+    }
+
     fn api(&self) -> Result<&Api> {
         self.api
             .as_ref()
@@ -369,6 +397,7 @@ impl Engine {
         match action {
             Action::Start(network) => return self.start(shared, &network),
             Action::Wake => return Ok(()),
+            Action::Files { body, generation } => return self.file_action(shared, &body, generation),
             Action::Pair(epoch) => {
                 self.check_page(shared, epoch, "pair")?;
                 self.refresh_pairings(shared)?;

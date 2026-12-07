@@ -705,9 +705,19 @@ name = "farloom-core"
 version = "0.1.0"
 dependencies = [
  "farloom-controller",
+ "farloom-files",
  "farloom-host",
+ "farloom-updater",
  "libc",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "farloom-files"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "serde_json",
 ]
 
@@ -719,6 +729,15 @@ dependencies = [
  "libc",
  "serde_json",
  "socket2",
+]
+
+[[package]]
+name = "farloom-updater"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

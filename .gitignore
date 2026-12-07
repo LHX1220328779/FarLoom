@@ -22,3 +22,6 @@ adbkey*
 .env*
 
 !packaging/release/desktop-update.pub.pem
+
+!packaging/release/desktop-update.pub.pem
+!desktop/updater-rust/desktop-update.pub.pem

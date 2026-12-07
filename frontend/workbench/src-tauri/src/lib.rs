@@ -16,6 +16,9 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     let builder = builder
         .setup(noqt::setup)
-        .invoke_handler(tauri::generate_handler![noqt::workbench]);
+        .invoke_handler(tauri::generate_handler![
+            noqt::workbench,
+            noqt::file_transfer
+        ]);
     builder.run(tauri::generate_context!()).expect("FarLoom");
 }

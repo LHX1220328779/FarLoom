@@ -54,6 +54,7 @@ impl<T: Transport> Session<'_, T> {
                 .until
                 .min(Instant::now() + Duration::from_secs(seconds)),
             cancelled: self.cancel,
+            also_cancelled: None,
         };
         self.transport.get(
             &self.endpoint,
@@ -274,6 +275,7 @@ pub(crate) fn pair<T: Transport>(
     })
 }
 pub(crate) struct Connected {
+    pub files: crate::files::Credentials,
     pub bootstrap: ViewerBootstrap,
     pub public: Value,
 }
@@ -396,8 +398,12 @@ pub(crate) fn connect<T: Transport>(
     };
     let server = json!({"address":session.endpoint.ip.to_string(),"app_version":after.app_version,"gfe_version":after.gfe_version,
         "rtsp_session_url":url,"codec_support":after.codec});
+    let endpoint = session.endpoint.clone();
+    drop(session);
+    let files = crate::files::Credentials { identity, endpoint, pin: host.certificate, host_uuid: after.uuid.clone() };
     let bootstrap = types::bootstrap(binding, server, &stream, &key, &iv, cancel)?;
     Ok(Connected {
+        files,
         bootstrap,
         public: json!({"host":after.public(&apps),"requested":stream.public(),"rendered":false,"phase":"launch_ready"}),
     })
