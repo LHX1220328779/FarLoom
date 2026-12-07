@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+case "${1-}" in
+    configure)
+        fail() {
+            printf '%s\n' 'FarLoom: unexpected runtime directory; configuration stopped without following a replacement path.' >&2
+            exit 1
+        }
+        [ "$(id -u)" = 0 ] || fail
+        # Validate all targets before changing anything. /opt itself is checked
+        # as a parent and is never modified by this package.
+        for path in /opt /opt/farloom /opt/farloom/bin; do
+            [ ! -L "$path" ] && [ -d "$path" ] || fail
+            [ "$(readlink -f -- "$path")" = "$path" ] || fail
+        done
+        # Pin both real directory objects. Ownership/mode changes use these
+        # descriptors, so replacing a pathname cannot redirect the operation.
+        exec 8< /opt/farloom
+        exec 9< /opt/farloom/bin
+        [ "$(readlink -- /proc/self/fd/8)" = /opt/farloom ] || fail
+        [ "$(readlink -- /proc/self/fd/9)" = /opt/farloom/bin ] || fail
+        [ "$(stat -Lc '%d:%i' -- /proc/self/fd/8)" = "$(stat -Lc '%d:%i' -- /opt/farloom)" ] || fail
+        [ "$(stat -Lc '%d:%i' -- /proc/self/fd/9)" = "$(stat -Lc '%d:%i' -- /opt/farloom/bin)" ] || fail
+        chown --dereference 0:0 -- /proc/self/fd/8 /proc/self/fd/9
+        chmod 0755 -- /proc/self/fd/8 /proc/self/fd/9
+        [ "$(stat -Lc '%u:%g:%a' -- /proc/self/fd/8)" = 0:0:755 ] || fail
+        [ "$(stat -Lc '%u:%g:%a' -- /proc/self/fd/9)" = 0:0:755 ] || fail
+        [ ! -L /opt/farloom ] && [ ! -L /opt/farloom/bin ] || fail
+        [ "$(readlink -- /proc/self/fd/8)" = /opt/farloom ] || fail
+        [ "$(readlink -- /proc/self/fd/9)" = /opt/farloom/bin ] || fail
+        ;;
+esac
+exit 0
