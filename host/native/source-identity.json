@@ -1,0 +1,126 @@
+{
+  "status": "development build; physical-device performance not implied",
+  "upstream": {
+    "repository": "https://github.com/LizardByte/Sunshine.git",
+    "commit": "63d35f702ee9e362e43263742981836ec0710384",
+    "submodules": {
+      "third-party/build-deps": "a1fe2841cbc0d8c4501a1006d2d1cb88f219cc8c",
+      "third-party/glad": "73db193f853e2ee079bf3ca8a64aa2eaf6459043",
+      "third-party/libdisplaydevice": "6e9722f89103320c948dc1199066c9e17a69e88a",
+      "third-party/libvirtualhid": "53e1a949fc0784af716b782ddfa6c647cafd1f05",
+      "third-party/lizardbyte-common": "f9d91e1d29b7473f58e43acde4579da4e56c4abe",
+      "third-party/moonlight-common-c": "62e066388f1a1b133e0bee947b9a374311a3354b",
+      "third-party/moonlight-common-c/enet": "aca87840b57f045a1f7f9299e4b1b9b8e2a5e2f1",
+      "third-party/moonlight-common-c/nanors": "b1e3c22ca0cdc0bb83e3cd6ed1a2fc77869ed99a",
+      "third-party/Simple-Web-Server": "546895a93a29062bb178367b46c7afb72da9881e"
+    }
+  },
+  "dependencies_sha256": "51186719032b548fcd2cebe4ec2c36a6f00936eee9f3d83e9fef8c11287bef8d",
+  "build_recipe_sha256": "ca0413a435a17850da4403d67097d913ced78834e01ed6c1c86351f1ad8bd6c6",
+  "patches": {
+    "display-switch.patch": "f16e885105efafa4bd348e5e5c13dcbeec94825c7e9ba194ad4cfbf5cbad6a34",
+    "event-access-video-failure.patch": "2bd22151cd74dcb909e5e3d4636be8105c0d0041b28c7fc6144af6a7816d05d0",
+    "nvenc-conversion.patch": "ce7ed21f12582b315b5ee8707c686f2052b9f9ca26c3dc4e1288fa54128fb4c1",
+    "rtsp-setup-timeout.patch": "10cb828e2c09acaf59253660f4b615fe9df9a7adf2a5d521bb455e5c303a8bf9",
+    "sunshine-text.patch": "1e50dda7d4403f1586d0ec45d31b777b2325725464b15fcfc37a5c66ed3eb696",
+    "touch-coordinate.patch": "6ae341686de15838c37ecd2d0a5c592618eb19a9f814d171b40fb1f64e0faa15",
+    "touch-reset.patch": "65ca04f15bd2719d8f92138e04b108b2ad37f27a08c32e14abe20c8558aacc39",
+    "x11-frame-buffer.patch": "450b3c35fa9b42bed57c94b95d066c8ef23d744b214a50c265008ad093e6c08f",
+    "xrandr-display-slots.patch": "75bc9d23f054c58363ac605b3770b5babba8ec4c6daffb2e0bdee073bcb4d64c",
+    "xtest-output-geometry.patch": "6e25c38a3b2e2735e577c496ee5022accecb4c95d87ff80957037d48bb6ae58f",
+    "zz-input-release-order.patch": "56e17d317721bd380140e47fe801ebe2d3c85516097ce81e81a5412ba9a67af6",
+    "zz-native-size-conversion.patch": "d6b9a96883baf39308aaa37b370a771939efeaecf3e066f4a96561eb9e188de3",
+    "zz-x11-direct-shm.patch": "cc7ecbaac97d77c03216af5b631a4c1003d42101bf6fec9b0b34c967eced9870",
+    "zz-xtest-horizontal-wheel.patch": "cbaa00f130f887503f23cfe74ca210021533a522f428cd0b41e6a4659863d161",
+    "zzz-environment-order.patch": "7af4e5a3b5c3c1b309b3006366e3825711506526c1f82eef951dbafbbad5694f",
+    "zzzz-cuda-x11.patch": "24ee5cf693ae176b989eacfc424f6bcec911804276aad2de4d5b362527007a15",
+    "zzzzz-live-audio.patch": "2e1c86566958f198cfc260aed75ae4f9ee2570507aca027647754a85caa453a4",
+    "zzzzzz-video-pacing.patch": "431abb0f25d97fa7f52ec18de4ec73cce2e30a9ff24ee3f38b5c43642567e89b",
+    "zzzzzzz-audio-independent.patch": "e652d5df27d01212e9efaf402fcdcddf16436382e9459ac53cd0e9f8630aa81c",
+    "zzzzzzzz-live-bitrate.patch": "7e48f8c0f52d1ef456f967d030e8ff934f0c8cf4e9dcc489e20442b4ff2d98b4",
+    "zzzzzzzzaccount-pair-leaf.patch": "7488de7c5c8e46edeb1c131d875eb39a63961e6865fee317f75542b9ba029aaf",
+    "zzzzzzzzz-account-leases.patch": "a5df381cdfaf469338c142df56d00b79569e722d1996ad9c32cc2a2d56cb2420",
+    "zzzzzzzzz-nvfbc-session.patch": "efa9e8c713a316172778eb3239dedc4179d3cc3835f774e95d6a56edc00cef59",
+    "zzzzzzzzzz-account-host-identity.patch": "33d8c7405826a344bf0eafb5ac08892e927db716de85e0bf80842d8be13b0ed7",
+    "zzzzzzzzzz-audio-restore.patch": "afbed12fe8e16e40f1c1057b4265c8dd08c313e4c082b299dc2b5140e65dfec0",
+    "zzzzzzzzzzz-x11-current-topology.patch": "ac6ea45e7d0ffd0762a793c8c4d47322ee837d3adb0b4eca9272a6f40538d520",
+    "zzzzzzzzzzzz-lab-host-stages.patch": "67acbd07a101ca6c0e427f50f99fecedb83ae44f0fb5c31cb37b733fae86bf17",
+    "zzzzzzzzzzzzz-lab-x11-pinned.patch": "ccd2240e7fe323755db5f7253f76793c49c34dd0c3ff8847a500168f4d62b296",
+    "zzzzzzzzzzzzzz-lab-x11-upload-overlap.patch": "f05893afa5ce7554d27d3b7de10f76282a00dcd2275f946c284c6cfd455f0d70",
+    "zzzzzzzzzzzzzzz-lab-x11-dri3.patch": "a6fdfcbd629ac0ea427f3619f032758425af2d3006430206d5d9a057f89faa63",
+    "zzzzzzzzzzzzzzzz-dri3-startup-transaction.patch": "29e567a3e8902db58724bc5b521326c94632bc60d4abf9cc20a3d019e3c33f5c",
+    "zzzzzzzzzzzzzzzzzzzzzzzz-file-transfer.patch": "1bc08e2a07cfa04f4bc29be52e754f9fb211d101069f96654ae2b2dae964c78c"
+  },
+  "source_diff_sha256": "0f2ff8e3e54996cfc781f715fa1221aef43539c306492f5304962ff22171ccac",
+  "source_state": {
+    "": {
+      "diff_sha256": "0f2ff8e3e54996cfc781f715fa1221aef43539c306492f5304962ff22171ccac",
+      "new_files": {
+        "src/filetransfercore.h": "0f6b15358a9299c0a6a70ae0b4545c4507c19e7978bdf8f35d5af38e2de3752a",
+        "src/filetransferprotocol.h": "8c24f3db120965472a4cec272ea09309d4888772f06a3e64b70d7d28f19e1fe4",
+        "src/media_startup.h": "80efbd5fae489ef57911593698833712019148db16817a23fd60c77b2d205326",
+        "src/platform/linux/dri3_completion.h": "68a9ac9b81e1ad3104230e0610ac03fcf073bb3981a44d03f9d965bd6c7b970c",
+        "src/platform/linux/dri3_encode_worker.h": "4ab0213b7c8bde83ef724ed4143b0918beed268326413e79d42db180e58a1176",
+        "src/platform/linux/dri3_policy.h": "699d47886d0633a6c9226ad120e65217a83a7f6883fb7b6266434967f8a222a6",
+        "src/platform/linux/fcitx_text.cpp": "8b74eec9fb56831e36ae5e94a583dd7995d239f3cc41f274184cfbe528f87002",
+        "src/platform/linux/fcitx_text.h": "18a07f3f1db29a7a09afea6492fba67962e9f135319f4c68f17ad4336b95a3e4",
+        "src/platform/linux/host_stages.h": "9beba77fa26ec65f2ca69a9eddc9db557fd793dc263e693469cb1ab6c0e7d9fe",
+        "src/platform/linux/touch_coordinate.cpp": "f83b3212c52965cbe057b6e8c2be98c3ce1cf2634a3da77e0c2c5721467aa672",
+        "src/platform/linux/touch_coordinate.h": "caf4392af4f2e288d0d93fb47950e2d398eeeae63c4c52300c6619c57f6f40bb",
+        "src/platform/linux/x11_dri3.h": "e5e5af667ddbc15a2e34641e7a4332b4f3c900c64d2003ad91d02e8fc64fcf1a"
+      }
+    },
+    "third-party/build-deps": {
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "new_files": {}
+    },
+    "third-party/glad": {
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "new_files": {}
+    },
+    "third-party/libdisplaydevice": {
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "new_files": {}
+    },
+    "third-party/libvirtualhid": {
+      "diff_sha256": "4fac68914bd1e79e564b935dc9641bf2e64432a3e79fe3c28afa01f51f524c0e",
+      "new_files": {}
+    },
+    "third-party/lizardbyte-common": {
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "new_files": {}
+    },
+    "third-party/moonlight-common-c": {
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "new_files": {}
+    },
+    "third-party/moonlight-common-c/enet": {
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "new_files": {}
+    },
+    "third-party/moonlight-common-c/nanors": {
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "new_files": {}
+    },
+    "third-party/Simple-Web-Server": {
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "new_files": {}
+    }
+  },
+  "sunshine_sha256": "b67d7d90d55303951ef9da7d744a150344bbac4cf4f7290cb9cf9e1c8dfeb9c4",
+  "elf_runtime_search_path": "absent; verified with readelf --dynamic --wide",
+  "cuda_compute": true,
+  "cuda_runtime": "static",
+  "cuda_toolchain": {
+    "bin/nvcc": "59e4e55f9a38b78c590df1e28a69dad91052958f18a03868ca4a547c043fbba7",
+    "include/cuda_runtime.h": "1aaa84ed2ac4086acdf908390e4f742d28ecfb1bca94766944b9691fb2d47a13",
+    "lib/libcudart_static.a": "548012438f65d00ecc28c30bd4a11ca6b090cc8773a990174ccc33e0b81aa966"
+  },
+  "capture": "X11",
+  "optional_encoders": "NVENC and VAAPI detected at runtime; software fallback",
+  "assets": "/usr/share/farloom/sunshine (same pinned upstream package)",
+  "assets_dir": "/usr/share/farloom/sunshine",
+  "compiler": "x86_64-linux-gnu-g++-13 (Ubuntu 13.4.0-6ubuntu1~22~ppa2) 13.4.0",
+  "configure_log_sha256": "5a56694a45b0953830504ddff186bde0f6aceaa5d47bfc3ea6ce705ea3e6ac28",
+  "build_log_sha256": "baf406dc08143b12835d0b157b9038086cce9be495ba0c16890e5de687164c1e"
+}

@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/src/platform/linux/host_stages.h
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,129 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -30,7 +30,7 @@
 +  }
 +
 +  inline bool target(int width, int height, int fps, int depth, int chroma) {
-+    return width == 3840 && height == 2160 && fps == 120 && depth == 0 && chroma == 0;
++    return width == 3840 && height == 2160 && (fps == 60 || fps == 90 || fps == 120) && depth == 0 && chroma == 0;
 +  }
 +
 +  bool capture_selected(const platf::display_t &display);
@@ -59,13 +59,13 @@
 +  };
 +
 +  template<class fields_t>
-+  void emit(std::string_view stage, fields_t &fields, time_point end) {
-+    if (end - fields.start < std::chrono::seconds {1}) {
++  void emit(std::string_view stage, fields_t &fields, time_point end, bool final = false) {
++    if (!final && end - fields.start < std::chrono::seconds {1}) {
 +      return;
 +    }
 +    std::ostringstream row;
 +    row.imbue(std::locale::classic());
-+    row << "FARLOOM_HOST_STAGES v=1 stage=" << stage
++    row << "FARLOOM_HOST_STAGES v=" << (stage == "convert" ? 2 : 1) << " stage=" << stage
 +        << " end_monotonic_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count()
 +        << " window_us=" << us(end - fields.start);
 +    fields.append(row);
@@ -92,12 +92,16 @@
 +
 +  struct convert_window {
 +    time_point start {};
-+    timing capture_age, upload_api, kernel_enqueue;
++    std::uint64_t completion_failures {}, drain_failures {};
++    timing capture_age, upload_api, kernel_enqueue, completion_wait, failure_drain;
 +
 +    void append(std::ostream &out) const {
++      out << " completion_failures=" << completion_failures << " drain_failures=" << drain_failures;
 +      capture_age.append(out, "capture_age");
 +      upload_api.append(out, "upload_api");
 +      kernel_enqueue.append(out, "kernel_enqueue");
++      completion_wait.append(out, "completion_wait");
++      failure_drain.append(out, "failure_drain");
 +    }
 +  };
 +

@@ -691,16 +691,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "farloom-controller"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "quick-xml",
+ "serde_json",
+ "socket2",
+]
+
+[[package]]
+name = "farloom-core"
+version = "0.1.0"
+dependencies = [
+ "farloom-controller",
+ "farloom-host",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "farloom-host"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "libc",
+ "serde_json",
+ "socket2",
+]
+
+[[package]]
 name = "farloom-workbench"
 version = "0.1.0"
 dependencies = [
- "gdkx11",
+ "farloom-core",
  "gtk",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
- "x11",
 ]
 
 [[package]]

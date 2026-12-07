@@ -226,7 +226,7 @@ function SettingPage({ state, quality, appearance, input, update, host, act }: {
         disabled={state.session?.busy} onClick={host} />}
     </Section>}
     <Section title="显示">
-      <Row title="外观" icon={SunMoon} tone="violet" value={theme} onClick={appearance} />
+      <Row title="外观" icon={SunMoon} tone="violet" value={theme} disabled={state.capabilities?.appearance === false} onClick={appearance} />
     </Section>
     {(state.platform === 'android' || state.update) && <Section title={state.platform==='desktop'?'软件':'更多'}>
       {state.stats !== undefined && <Toggle title="性能统计" icon={Activity} value={state.stats} onChange={value => act({ action: 'stats.set', value })} />}
@@ -458,7 +458,8 @@ function SessionSheet({ state, adding, addressForm, compact, reduced, close, sho
   const confirm = busy && (confirmStop || session?.exitRequested);
   const canShowApps = !adding && !busy && !session?.failed && catalog.length > 0;
   const status = session?.title === '主机可连接' ? '配对身份已核实' : session?.title;
-  const title = confirm ? session?.exitRequested ? '断开并退出？' : '断开连接？' : adding ? session?.deviceSaved ? session.title : session?.pin ? '确认配对' : '添加电脑' : session?.rendered ? '会话操作' : '连接设备';
+  const quittingApp = session?.exitRequested && session.exitScope !== 'viewer';
+  const title = confirm ? quittingApp ? '断开并退出？' : '断开连接？' : adding ? session?.deviceSaved ? session.title : session?.pin ? '确认配对' : '添加电脑' : session?.rendered ? '会话操作' : '连接设备';
   useEffect(() => { if (!busy) setConfirmStop(false); }, [busy, setConfirmStop]);
   function inspect() { selectApp(-1); void send({ action: 'session.inspect' }); }
   function toggleDetails() { setDetails(!details); }
@@ -502,7 +503,7 @@ function SessionSheet({ state, adding, addressForm, compact, reduced, close, sho
         if (session?.exitRequested) void send({ action: 'session.exit', value: true });
         else if (confirm) void send({ action: 'session.cancel' });
         else void send({ action: 'session.cancel' });
-      }}>{session?.stopping ? '正在结束' : session?.exitRequested ? '结束并退出' : confirm ? '确认结束' : session?.rendered ? '断开本地连接' : '取消操作'}</button>}
+      }}>{session?.stopping ? '正在结束' : quittingApp ? '结束并退出' : confirm ? '确认结束' : session?.rendered ? '断开本地连接' : '取消操作'}</button>}
       {confirm && <button type="button" className="pill secondary" onClick={() => session?.exitRequested ? void send({ action: 'session.exit', value: false }) : setConfirmStop(false)}>继续使用</button>}
     </div>
   </Sheet>;
@@ -533,6 +534,7 @@ function Workbench({ state }: { state: State }) {
   const selecting = useRef(false);
   const pairingFromAssist = useRef(false);
   const desktop = state.platform === 'desktop';
+  const exitWindow = location.hash === '#exit-confirmation';
   const device = state.home ?? state.devices.find(row => row.id === state.selected);
   const page = state.screen === 'add' ? 'add' : state.screen === 'device' || (desktop && compact && detail && tab === 'devices' && device) ? 'device' : tab;
   const child = page === 'add' || page === 'device';
@@ -702,6 +704,10 @@ function Workbench({ state }: { state: State }) {
     qualityWork.current = null;
   }
   function closeSession() {
+    if (state.session?.exitRequested) {
+      void send({ action: 'session.exit', value: false }).then(ok => { if (ok) setPanel(null); });
+      return;
+    }
     if (state.session?.rendered) { setPanel(null); return; }
     if (state.session?.busy) return;
     if (panel === 'pair' && (!pairingFromAssist.current || state.session?.deviceSaved)) setAddressDraft(emptyAddressDraft);
@@ -732,6 +738,11 @@ function Workbench({ state }: { state: State }) {
     document.addEventListener('keydown', escape);
     return () => { window.farloomBack = undefined; document.removeEventListener('keydown', escape); };
   });
+
+  if (exitWindow) return <>{state.localHost?.confirmExit
+    ? <HostSheet host={state.localHost} close={() => {}} reduced={reduced} />
+    : <SessionSheet state={state} adding={false} close={() => { void send({action:'session.exit',value:false}); }} showSaved={() => {}}
+        confirmStop={false} setConfirmStop={setConfirmStop} compact={false} reduced={reduced} />}</>;
 
   const tools = <>
     {!desktop && <IconButton icon={History} label="连接历史" onClick={() => void act({ action: 'history' })} />}
@@ -787,7 +798,7 @@ function Workbench({ state }: { state: State }) {
       </div>
       {state.demo && <div className="demo-label">离线演示</div>}
     </div>}
-    {(panel === 'host' || state.localHost?.confirmExit) && state.localHost?.available && <HostSheet host={state.localHost} close={() => setPanel(null)} reduced={reduced} />}
+    {(panel === 'host' || state.localHost?.confirmExit) && !(state.exitInWindow && state.localHost?.confirmExit) && state.localHost?.available && <HostSheet host={state.localHost} close={() => setPanel(null)} reduced={reduced} />}
     {!state.localHost?.confirmExit && <>
     {panel === 'device' && editDevice && <DeviceSheet device={editDevice} close={closeDeviceMenu} compact={compact && !desktop} reduced={reduced} />}
     {panel === 'update' && state.update && <UpdateSheet state={state} close={() => setPanel(null)} compact={compact && !desktop} reduced={reduced} />}
@@ -802,7 +813,7 @@ function Workbench({ state }: { state: State }) {
     {panel === 'input' && state.trackpad !== undefined && <InputSheet trackpad={state.trackpad}
       change={async value => { if (await act({ action: 'input.set', value })) setPanel(panel => panel === 'input' ? null : panel); }}
       close={() => { trace('input.close'); setPanel(null); }} compact={compact && !desktop} reduced={reduced} />}
-    {(panel === 'pair' || panel === 'connect') && <SessionSheet state={state} adding={panel === 'pair'} addressForm={panel === 'pair' ? addressForm(false) : undefined} close={closeSession}
+    {(panel === 'pair' || panel === 'connect') && !(state.exitInWindow && state.session?.exitRequested) && <SessionSheet state={state} adding={panel === 'pair'} addressForm={panel === 'pair' ? addressForm(false) : undefined} close={closeSession}
       showSaved={savedDevice} confirmStop={confirmStop} setConfirmStop={setConfirmStop} compact={compact && !desktop} reduced={reduced} />}
     </>}
   </MotionConfig>;

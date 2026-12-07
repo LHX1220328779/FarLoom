@@ -1,0 +1,1164 @@
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -39,6 +39,9 @@
+ #include "utility.h"
+ #include "uuid.h"
+ #include "video.h"
++#ifdef __linux__
++#include "filetransferprotocol.h"
++#endif
+ #ifdef SUNSHINE_BUILD_X11
+ #include "platform/linux/x11grab.h"
+ #include "stream.h"
+@@ -88,7 +91,40 @@
+       context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
+     }
+ 
+-    std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
++  private:
++    struct request_peer_t {
++      std::string certificate;
++      std::weak_ptr<Connection> connection;
++      std::shared_ptr<const std::atomic_bool> authorization;
++      std::weak_ptr<Request> request;
++      bool valid() const {
++        return !request.expired() && !connection.expired() && authorization && authorization->load();
++      }
++    };
++    std::mutex file_peer_mutex;
++    std::map<std::weak_ptr<Request>, request_peer_t, std::owner_less<std::weak_ptr<Request>>> file_peers;
++
++  public:
++    std::shared_ptr<const request_peer_t> file_identity(const std::shared_ptr<Request> &request) {
++      std::lock_guard lock(file_peer_mutex);
++      const auto peer = file_peers.find(request);
++      if (!request || peer == file_peers.end() || !peer->second.valid()) return {};
++      return std::make_shared<const request_peer_t>(peer->second);
++    }
++    std::string file_peer(const std::shared_ptr<Request> &request) {
++      std::lock_guard lock(file_peer_mutex);
++      const auto peer = file_peers.find(request);
++      if (!request || peer == file_peers.end() || peer->second.connection.expired() ||
++          !peer->second.authorization || !peer->second.authorization->load()) return {};
++      return peer->second.certificate;
++    }
++    std::shared_ptr<const std::atomic_bool> client_authorization(const std::shared_ptr<Request> &request) {
++      std::lock_guard lock(file_peer_mutex);
++      const auto peer = file_peers.find(request);
++      if (!request || peer == file_peers.end() || peer->second.connection.expired()) return {};
++      return peer->second.authorization;
++    }
++    std::function<std::shared_ptr<const std::atomic_bool>(SSL *)> verify;
+     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;  ///< Handler used to return the pairing challenge when client verification fails.
+ 
+   protected:
+@@ -139,9 +175,25 @@
+               return;
+             }
+             if (!ec) {
+-              if (verify && !verify(session->connection->socket->native_handle())) {
++              auto authorization = verify ? verify(session->connection->socket->native_handle()) : nullptr;
++              if (!authorization || !authorization->load()) {
+                 this->write(session, on_verify_failed);
+               } else {
++                crypto::x509_t peer {SSL_get1_peer_certificate(session->connection->socket->native_handle())};
++                bool bound = false;
++                if (peer) {
++                  std::lock_guard lock(file_peer_mutex);
++                  for (auto i = file_peers.begin(); i != file_peers.end();)
++                    if (i->first.expired()) i = file_peers.erase(i); else ++i;
++                  if (file_peers.size() < 64) {
++                    bound = file_peers.emplace(session->request,
++                      request_peer_t{crypto::pem(peer), session->connection, std::move(authorization), session->request}).second;
++                  }
++                }
++                if (!bound) {
++                  this->write(session, on_verify_failed);
++                  return;
++                }
+                 this->read(session);
+               }
+             } else if (this->on_error) {
+@@ -203,11 +255,15 @@
+   }
+ 
+   client_t client_root;  ///< In-memory representation of the paired-client database.
++  std::map<std::string, std::shared_ptr<std::atomic_bool>> client_authorizations;
++
++  void invalidate_client_authorization(const std::string &certificate) {
++    const auto authorization = client_authorizations.find(certificate);
++    if (authorization == client_authorizations.end()) return;
++    authorization->second->store(false);
++    client_authorizations.erase(authorization);
++  }
+   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
+-
+-  // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
+-  std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
+-  std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
+ 
+   /**
+    * @brief Case-insensitive map used for HTTP headers and query parameters.
+@@ -391,7 +447,12 @@
+     {
+       std::lock_guard lock {client_auth_mutex()};
+       for (const auto &item : client_root.named_devices) if (next.contains(item.cert)) return false;
+-      for (const auto &item : account_leases) if (!next.contains(item)) removed.insert(item);
++      for (const auto &item : account_leases) {
++        if (!next.contains(item) || std::chrono::steady_clock::now() >= account_until) {
++          removed.insert(item);
++          invalidate_client_authorization(item);
++        }
++      }
+       account_leases.swap(next);
+       account_until = std::chrono::steady_clock::now() + 18s;
+     }
+@@ -537,7 +598,19 @@
+    * @param args Arguments forwarded to the callable or parser.
+    * @return Constructed launch session object.
+    */
+-  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
++  std::pair<bool, std::string> get_client_status(const std::string_view cert_pem);
++
++  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args,
++      https_server_t &server, const req_https_t &request) {
++    auto client_cert = server.file_peer(request);
++    if (client_cert.empty()) return nullptr;
++    auto authorization = server.client_authorization(request);
++    std::lock_guard lock {client_auth_mutex()};
++    if (!authorization || !authorization->load()) return nullptr;
++    auto certificate = crypto::x509(client_cert);
++    if (!certificate || verify_client_certificate(certificate.get()) != nullptr) return nullptr;
++    auto [enabled, client_name] = get_client_status(client_cert);
++    if (!enabled) return nullptr;
+     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
+ 
+     launch_session->id = ++session_id_counter;
+@@ -583,8 +656,9 @@
+       launch_session->rtsp_iv_counter = 0;
+     }
+     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
+-    launch_session->client_cert = last_verified_client_cert;
+-    launch_session->client_name = last_verified_client_name;
++    launch_session->client_cert = std::move(client_cert);
++    launch_session->client_name = std::move(client_name);
++    launch_session->client_authorization = std::move(authorization);
+ 
+     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
+     unsigned char raw_payload[8];
+@@ -1450,7 +1524,7 @@
+    * @param response HTTP response object to populate.
+    * @param request HTTP request data from the client.
+    */
+-  void launch(bool &host_audio, resp_https_t response, req_https_t request) {
++  void launch(bool &host_audio, resp_https_t response, req_https_t request, https_server_t &server) {
+     print_req<SunshineHTTPS>(request);
+ 
+     pt::ptree tree;
+@@ -1497,7 +1571,13 @@
+     }
+ 
+     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+-    auto launch_session = make_launch_session(host_audio, args);
++    auto launch_session = make_launch_session(host_audio, args, server, request);
++    if (!launch_session) {
++      tree.put("root.gamesession", 0);
++      tree.put("root.<xmlattr>.status_code", 401);
++      tree.put("root.<xmlattr>.status_message", "The client is not authorized");
++      return;
++    }
+ 
+     if (rtsp_stream::session_count() == 0) {
+       // The display should be restored in case something fails as there are no other sessions.
+@@ -1568,7 +1648,7 @@
+    * @param response HTTP response object to populate.
+    * @param request HTTP request data from the client.
+    */
+-  void resume(bool &host_audio, resp_https_t response, req_https_t request) {
++  void resume(bool &host_audio, resp_https_t response, req_https_t request, https_server_t &server) {
+     print_req<SunshineHTTPS>(request);
+ 
+     pt::ptree tree;
+@@ -1612,7 +1692,13 @@
+     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
+       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+     }
+-    const auto launch_session = make_launch_session(host_audio, args);
++    const auto launch_session = make_launch_session(host_audio, args, server, request);
++    if (!launch_session) {
++      tree.put("root.resume", 0);
++      tree.put("root.<xmlattr>.status_code", 401);
++      tree.put("root.<xmlattr>.status_message", "The client is not authorized");
++      return;
++    }
+ 
+     if (no_active_sessions) {
+       // We want to prepare display only if there are no active sessions at
+@@ -1749,7 +1835,7 @@
+     http_server_t http_server;
+ 
+     // Verify certificates after establishing connection
+-    https_server.verify = [](SSL *ssl) {
++    https_server.verify = [](SSL *ssl) -> std::shared_ptr<const std::atomic_bool> {
+       crypto::x509_t x509 {
+ #if OPENSSL_VERSION_MAJOR >= 3
+         SSL_get1_peer_certificate(ssl)
+@@ -1759,7 +1845,7 @@
+       };
+       if (!x509) {
+         BOOST_LOG(info) << "unknown -- denied"sv;
+-        return 0;
++        return {};
+       }
+ 
+       int verified = 0;
+@@ -1777,7 +1863,7 @@
+       if (err_str) {
+         BOOST_LOG(warning) << "SSL Verification error :: "sv << err_str;
+ 
+-        return verified;
++        return {};
+       }
+ 
+       // Check if this client is enabled
+@@ -1785,14 +1871,13 @@
+       auto [enabled, client_name] = get_client_status(pem);
+       if (!enabled) {
+         BOOST_LOG(info) << "Client is disabled -- denied"sv;
+-        return verified;
+-      }
+-
+-      last_verified_client_cert = pem;
+-      last_verified_client_name = client_name;
++        return {};
++      }
++
+       verified = 1;
+-
+-      return verified;
++      auto &authorization = client_authorizations[pem];
++      if (!authorization) authorization = std::make_shared<std::atomic_bool>(true);
++      return authorization;
+     };
+ 
+     https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
+@@ -1817,13 +1902,27 @@
+     };
+     https_server.resource["^/applist$"]["GET"] = applist;
+     https_server.resource["^/appasset$"]["GET"] = appasset;
+-    https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
+-      launch(host_audio, resp, req);
++    https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
++      launch(host_audio, resp, req, https_server);
+     };
+-    https_server.resource["^/resume$"]["GET"] = [&host_audio](auto resp, auto req) {
+-      resume(host_audio, resp, req);
++    https_server.resource["^/resume$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
++      resume(host_audio, resp, req, https_server);
+     };
+     https_server.resource["^/cancel$"]["GET"] = cancel;
++#ifdef __linux__
++    https_server.config.max_request_streambuf_size = farloom_files::request_limit;
++    farloom_files::install_route(https_server,
++      [&https_server](auto request) { return https_server.file_identity(request); },
++      [](const auto &identity, const std::function<void(const std::string &)> &run) {
++        std::lock_guard lock {client_auth_mutex()};
++        farloom_files::require(identity && identity->valid(), "unauthorized");
++        const auto &pem = identity->certificate;
++        auto leaf = crypto::x509(pem);
++        farloom_files::require(leaf && verify_client_certificate(leaf.get()) == nullptr &&
++          get_client_status(pem).first, "unauthorized");
++        rtsp_stream::with_file_session(pem, {}, run, identity->authorization);
++      });
++#endif
+ 
+     https_server.config.reuse_address = true;
+     https_server.config.address = net::get_bind_address(address_family);
+@@ -1859,15 +1958,23 @@
+     std::jthread tcp {accept_and_run, &http_server};
+ 
+     while (!shutdown_event->view(1s)) {
++#ifdef __linux__
++      if (farloom_files::transfers().needs_maintenance())
++        farloom_files::executor().submit([] { farloom_files::transfers().expire(); });
++#endif
+       std::set<std::string> expired;
+       {
+         std::lock_guard lock {client_auth_mutex()};
+         if (std::chrono::steady_clock::now() >= account_until) expired.swap(account_leases);
++        for (const auto &pem : expired) invalidate_client_authorization(pem);
+       }
+       for (const auto &pem : expired) rtsp_stream::terminate_sessions_by_cert(pem);
+     }
+ 
+     https_server.stop();
++#ifdef __linux__
++    farloom_files::executor().stop();
++#endif
+     http_server.stop();
+ 
+     ssl.join();
+@@ -1876,6 +1983,7 @@
+ 
+   void erase_all_clients() {
+     std::lock_guard lock {client_auth_mutex()};
++    for (const auto &client : client_root.named_devices) invalidate_client_authorization(client.cert);
+     client_root = {};
+     cert_chain.clear();
+     save_state();
+@@ -1886,6 +1994,7 @@
+     bool removed = false;
+     for (auto it = client_root.named_devices.begin(); it != client_root.named_devices.end();) {
+       if ((*it).uuid == uuid) {
++        invalidate_client_authorization(it->cert);
+         it = client_root.named_devices.erase(it);
+         removed = true;
+       } else {
+@@ -1902,6 +2011,7 @@
+     std::lock_guard lock {client_auth_mutex()};
+     for (auto &named_cert : client_root.named_devices) {
+       if (named_cert.uuid == uuid) {
++        if (!enabled) invalidate_client_authorization(named_cert.cert);
+         named_cert.enabled = enabled;
+         rebuild_client_cert_chain();
+         save_state();
+@@ -1948,6 +2058,7 @@
+ 
+     void reset_client_state() {
+       std::lock_guard lock {client_auth_mutex()};
++      for (const auto &client : client_root.named_devices) invalidate_client_authorization(client.cert);
+       client_root = {};
+       cert_chain.clear();
+     }
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -28,6 +28,9 @@
+ #include "logging.h"
+ #include "network.h"
+ #include "rtsp.h"
++#ifdef __linux__
++#include "filetransferprotocol.h"
++#endif
+ #include "stream.h"
+ #include "sync.h"
+ #include "video.h"
+@@ -526,6 +529,11 @@
+      * @param req Parsed RTSP request being handled.
+      */
+     void handle_msg(tcp::socket &sock, launch_session_t &session, msg_t &&req) {
++      if (!session.client_authorization || !session.client_authorization->load()) {
++        boost::system::error_code error;
++        sock.close(error);
++        return;
++      }
+       auto func = _map_cmd_cb.find(req->message.request.command);
+       if (func != std::end(_map_cmd_cb)) {
+         func->second(this, sock, session, std::move(req));
+@@ -643,6 +651,48 @@
+       return (int) _session_slots->size();
+     }
+ 
++#ifdef __linux__
++    std::map<const stream::session_t *, std::string> file_generations;
++    void invalidate_files(const stream::session_t *session) {
++      auto i = file_generations.find(session);
++      if (i != file_generations.end()) {
++        farloom_files::transfers().invalidate(i->second);
++        file_generations.erase(i);
++      }
++    }
++    nlohmann::json file_sessions() {
++      auto lock = _session_slots.lock();
++      auto result = nlohmann::json::array();
++      for (auto &slot : *_session_slots) {
++        if (stream::session::state(*slot) != stream::session::state_e::RUNNING) continue;
++        if (!stream::session::client_authorized(*slot)) continue;
++        auto i = file_generations.find(slot.get());
++        if (i != file_generations.end()) {
++          farloom_files::Digest digest; digest.add(stream::session::client_cert(*slot));
++          result.push_back({{"generation", i->second}, {"peer", digest.finish()}});
++        }
++      }
++      return result;
++    }
++    void with_file_session(const std::string &certificate, const std::string &generation,
++                           const std::function<void(const std::string &)> &run,
++                           const std::shared_ptr<const std::atomic_bool> &authorization = {}) {
++      auto lock = _session_slots.lock();
++      std::string selected;
++      for (auto &slot : *_session_slots) {
++        if (stream::session::state(*slot) != stream::session::state_e::RUNNING) continue;
++        if (!stream::session::client_authorized(*slot, authorization)) continue;
++        auto i = file_generations.find(slot.get());
++        if (i == file_generations.end()) continue;
++        if ((!certificate.empty() && stream::session::client_cert(*slot) == certificate) ||
++            (!generation.empty() && i->second == generation)) {
++          farloom_files::require(selected.empty(), "ambiguous_session"); selected = i->second;
++        }
++      }
++      farloom_files::require(!selected.empty(), "session_required");
++      run(selected); // Bounded file operation and commit hold the lifecycle lock.
++    }
++#endif
+     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
+ 
+     /**
+@@ -658,6 +708,9 @@
+       for (auto i = _session_slots->begin(); i != _session_slots->end();) {
+         auto &slot = *(*i);
+         if (all || stream::session::state(slot) == stream::session::state_e::STOPPING) {
++#ifdef __linux__
++          invalidate_files(&slot);
++#endif
+           stream::session::stop(slot);
+           stream::session::join(slot);
+ 
+@@ -678,6 +731,9 @@
+       for (auto i = _session_slots->begin(); i != _session_slots->end();) {
+         auto &slot = *(*i);
+         if (stream::session::client_cert(slot) == cert) {
++#ifdef __linux__
++          invalidate_files(&slot);
++#endif
+           stream::session::stop(slot);
+           stream::session::join(slot);
+           i = _session_slots->erase(i);
+@@ -693,6 +749,9 @@
+      */
+     void remove(const std::shared_ptr<stream::session_t> &session) {
+       auto lg = _session_slots.lock();
++#ifdef __linux__
++      invalidate_files(session.get());
++#endif
+       _session_slots->erase(session);
+     }
+ 
+@@ -703,6 +762,9 @@
+     void insert(const std::shared_ptr<stream::session_t> &session) {
+       auto lg = _session_slots.lock();
+       _session_slots->emplace(session);
++#ifdef __linux__
++      file_generations.emplace(session.get(), farloom_files::random_id());
++#endif
+       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
+     }
+ 
+@@ -745,6 +807,14 @@
+   /**
+    * @brief Queue a launch session until the RTSP client connects.
+    */
++#ifdef __linux__
++  nlohmann::json file_sessions() { return server.file_sessions(); }
++  void with_file_session(const std::string &certificate, const std::string &generation,
++                        const std::function<void(const std::string &)> &run,
++                        const std::shared_ptr<const std::atomic_bool> &authorization) {
++    server.with_file_session(certificate, generation, run, authorization);
++  }
++#endif
+   void launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+     server.session_raise(std::move(launch_session));
+   }
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -6,12 +6,20 @@
+ 
+ // standard includes
+ #include <atomic>
++#include <functional>
++#include <nlohmann/json.hpp>
+ 
+ // local includes
+ #include "crypto.h"
+ #include "thread_safe.h"
+ 
+ namespace rtsp_stream {
++#ifdef __linux__
++  nlohmann::json file_sessions();
++  void with_file_session(const std::string &certificate, const std::string &generation,
++                        const std::function<void(const std::string &)> &run,
++                        const std::shared_ptr<const std::atomic_bool> &authorization = {});
++#endif
+   constexpr auto RTSP_SETUP_PORT = 21;  ///< GameStream base-port offset used for the RTSP setup listener.
+ 
+   /**
+@@ -45,6 +53,7 @@
+     std::string rtsp_url_scheme;  ///< URL scheme selected by the RTSP SETUP flow.
+     uint32_t rtsp_iv_counter;  ///< Counter value mixed into encrypted RTSP IVs.
+     std::string client_cert;  ///< PEM certificate for the paired Moonlight client.
++    std::shared_ptr<const std::atomic_bool> client_authorization;
+   };
+ 
+   /**
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -50,6 +50,9 @@
+ #include "platform/common.h"
+ #include "process.h"
+ #include "rtsp.h"
++#ifdef __linux__
++#include "filetransferprotocol.h"
++#endif
+ #include "system_tray.h"
+ #include "utility.h"
+ #include "uuid.h"
+@@ -2381,6 +2384,32 @@
+         bad_request(response, request, "Invalid account lease");
+       }
+     };
++#ifdef __linux__
++    // The existing local management identity AND CSRF token authorize path
++    // selection. Remote file requests never accept an absolute local path.
++    server.resource["^/api/files$"]["POST"] = [](resp_https_t response, req_https_t request) {
++      if (!authenticate(response, request)) return;
++      if (!request->remote_endpoint().address().is_loopback() ||
++          !check_content_type(response, request, "application/json") ||
++          !validate_csrf_token(response, request, get_client_id(request))) return;
++      nlohmann::json result;
++      try {
++        farloom_files::require(request->content.size() <= 65536, "request_limit");
++        const auto input = nlohmann::json::parse(request->content.string());
++        if (input.at("op") == "sessions") result = {{"ok", true}, {"sessions", rtsp_stream::file_sessions()}};
++        else {
++          const auto generation = input.at("generation").get<std::string>();
++          const auto fence = [&](const std::function<void()> &run) {
++            rtsp_stream::with_file_session({}, generation, [&](const auto &) { run(); });
++          };
++          fence([] {});
++          result = farloom_files::transfers().grant(generation, input, fence);
++        }
++      } catch (const farloom_files::Error &error) { result = {{"ok", false}, {"error", error.what()}}; }
++        catch (const std::exception &) { result = {{"ok", false}, {"error", "invalid_request"}}; }
++      send_response(response, result);
++    };
++#endif
+     server.resource["^/api/config$"]["GET"] = getConfig;
+     server.resource["^/api/config$"]["POST"] = saveConfig;
+     server.resource["^/api/configLocale$"]["GET"] = getLocale;
+--- /dev/null
++++ b/src/filetransfercore.h
+@@ -0,0 +1,333 @@
++#pragma once
++// Shared by the workbench and the native host maintenance patch. No UI, media,
++// shell execution or network ownership lives here. Linux paths are opened from
++// pinned directory descriptors, never by concatenating an untrusted path.
++#include <openssl/evp.h>
++#include <openssl/rand.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/file.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <dirent.h>
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <functional>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace farloom_files {
++constexpr size_t chunk_limit = 65536, entry_limit = 4096, path_limit = 1024;
++constexpr uint64_t byte_limit = uint64_t(16) * 1024 * 1024 * 1024;
++struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
++inline void require(bool yes, const char *why) { if (!yes) throw Error(why); }
++struct Fd {
++  int value = -1;
++  explicit Fd(int fd = -1) : value(fd) {}
++  ~Fd() { if (value >= 0) ::close(value); }
++  Fd(const Fd &) = delete;
++  Fd &operator=(const Fd &) = delete;
++  Fd(Fd &&other) noexcept : value(other.value) { other.value = -1; }
++  Fd &operator=(Fd &&other) noexcept { std::swap(value, other.value); return *this; }
++};
++inline std::string random_id() {
++  std::array<unsigned char, 16> b{};
++  require(RAND_bytes(b.data(), b.size()) == 1, "random_failed");
++  static const char hex[] = "0123456789abcdef";
++  std::string s; for (auto v : b) { s += hex[v >> 4]; s += hex[v & 15]; } return s;
++}
++inline bool id_valid(const std::string &s) {
++  return s.size() == 32 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
++}
++inline std::vector<std::string> components(const std::string &s) {
++  require(!s.empty() && s.size() <= path_limit && s[0] != '/' &&
++          s.find('\0') == std::string::npos && s.find('\\') == std::string::npos, "invalid_path");
++  std::vector<std::string> out;
++  size_t start = 0;
++  do {
++    auto end = s.find('/', start);
++    auto part = s.substr(start, end == std::string::npos ? end : end - start);
++    require(!part.empty() && part != "." && part != ".." && part.size() <= 255 &&
++            part.find(':') == std::string::npos, "invalid_path");
++    for (unsigned char c : part) require(c >= 32 && c != 127, "invalid_path");
++    out.push_back(part);
++    require(out.size() <= 32, "path_too_deep");
++    if (end == std::string::npos) break;
++    start = end + 1;
++  } while (true);
++  return out;
++}
++inline Fd open_directory(const std::string &path) {
++  require(path.size() > 1 && path[0] == '/', "choose_directory");
++  Fd fd(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
++  for (const auto &part : components(path.substr(1))) {
++    Fd next(::openat(fd.value, part.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
++    require(next.value >= 0, "directory_denied_or_link"); fd = std::move(next);
++  }
++  return fd;
++}
++inline Fd descend(int root, const std::vector<std::string> &parts, size_t count) {
++  Fd fd(::fcntl(root, F_DUPFD_CLOEXEC, 0)); require(fd.value >= 0, "open_failed");
++  for (size_t i = 0; i < count; ++i) {
++    Fd next(::openat(fd.value, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
++    require(next.value >= 0, "directory_denied_or_link"); fd = std::move(next);
++  }
++  return fd;
++}
++struct Digest {
++  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx{EVP_MD_CTX_new(), EVP_MD_CTX_free};
++  Digest() { require(ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) == 1, "digest_failed"); }
++  void add(const std::string &s) { require(EVP_DigestUpdate(ctx.get(), s.data(), s.size()) == 1, "digest_failed"); }
++  std::string finish() {
++    std::array<unsigned char, 32> bytes{}; unsigned n = 0;
++    require(EVP_DigestFinal_ex(ctx.get(), bytes.data(), &n) == 1 && n == 32, "digest_failed");
++    const char *hex = "0123456789abcdef"; std::string s;
++    for (auto b : bytes) { s += hex[b >> 4]; s += hex[b & 15]; } return s;
++  }
++};
++struct Entry { std::string path; bool directory = false; uint64_t size = 0; };
++inline uint64_t validate_manifest(const std::vector<Entry> &entries) {
++  require(!entries.empty() && entries.size() <= entry_limit, "entry_limit");
++  std::set<std::string> names, dirs; uint64_t total = 0; size_t path_bytes = 0;
++  const auto top = components(entries.front().path);
++  require(top.size() == 1, "invalid_manifest_root");
++  for (const auto &e : entries) {
++    auto parts = components(e.path);
++    path_bytes += e.path.size(); require(path_bytes <= 512 * 1024, "manifest_limit");
++    require(parts.front() == top.front() && names.insert(e.path).second, "duplicate_or_cross_root");
++    if (parts.size() > 1) require(dirs.count(e.path.substr(0, e.path.rfind('/'))), "missing_parent");
++    require(e.size <= byte_limit && total <= byte_limit - e.size && (!e.directory || e.size == 0), "byte_limit");
++    total += e.size; if (e.directory) dirs.insert(e.path);
++  }
++  return total;
++}
++inline struct stat stat_fd(int fd) { struct stat s{}; require(::fstat(fd, &s) == 0, "stat_failed"); return s; }
++inline bool same_file(const struct stat &a, const struct stat &b) {
++  return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
++    a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
++    a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
++}
++inline void erase_tree_bounded(int parent, const std::string &name, size_t &remaining, unsigned depth) noexcept {
++  if (!remaining || depth > 34) return;
++  --remaining;
++  Fd fd(::openat(parent, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
++  if (fd.value >= 0) {
++    DIR *dir = ::fdopendir(::dup(fd.value));
++    if (dir) { while (auto *ent = ::readdir(dir)) {
++      const std::string child = ent->d_name;
++      if (child != "." && child != "..") erase_tree_bounded(fd.value, child, remaining, depth + 1);
++      if (!remaining) break;
++    } ::closedir(dir); }
++    ::unlinkat(parent, name.c_str(), AT_REMOVEDIR);
++  } else ::unlinkat(parent, name.c_str(), 0);
++}
++inline void erase_tree(int parent, const std::string &name) noexcept {
++  size_t remaining = entry_limit + 64; erase_tree_bounded(parent, name, remaining, 0);
++}
++inline void cleanup_orphans(int root) {
++  // Only inspect the explicitly selected destination. A held flock proves an
++  // active owner; an exact private marker identifies our abandoned staging.
++  Fd scan(::openat(root, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
++  DIR *dir = ::fdopendir(scan.value); if (!dir) return; scan.value = -1;
++  for (size_t count = 0; count < entry_limit; ++count) {
++    auto *entry = ::readdir(dir); if (!entry) break;
++    const std::string name = entry->d_name;
++    if (name.size() != 50 || name.compare(0, 18, ".farloom-transfer-") != 0 || !id_valid(name.substr(18))) continue;
++    Fd stage(::openat(root, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
++    if (stage.value < 0) continue;
++    struct stat s{};
++    if (::fstat(stage.value, &s) || s.st_uid != ::geteuid() || (s.st_mode & 0777) != 0700) continue;
++    Fd owner(::openat(stage.value, ".owner", O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
++    if (owner.value < 0 || ::fstat(owner.value, &s) || !S_ISREG(s.st_mode) || s.st_uid != ::geteuid() ||
++        s.st_nlink != 1 || s.st_size != 17 || ::flock(owner.value, LOCK_EX | LOCK_NB)) continue;
++    char magic[17]{};
++    if (::read(owner.value, magic, sizeof(magic)) == 17 && std::string(magic, 17) == "farloom-files-v1\n\0") erase_tree(root, name);
++  }
++  ::closedir(dir);
++}
++
++class Source {
++  Fd parent, file;
++  std::vector<struct stat> identities;
++  std::unique_ptr<Digest> hash;
++  size_t next = 0; uint64_t offset = 0;
++  size_t metadata_bytes = 0;
++  std::function<void()> checkpoint;
++  void walk(int directory, const std::string &name, const std::string &relative) {
++    if (checkpoint) checkpoint();
++    components(relative); require(entries.size() < entry_limit, "entry_limit");
++    metadata_bytes += relative.size(); require(metadata_bytes <= 512 * 1024, "manifest_limit");
++    struct stat s{}; require(::fstatat(directory, name.c_str(), &s, AT_SYMLINK_NOFOLLOW) == 0, "source_denied");
++    require(S_ISDIR(s.st_mode) || S_ISREG(s.st_mode), "source_link_or_special");
++    require(s.st_size >= 0, "invalid_size");
++    entries.push_back({relative, S_ISDIR(s.st_mode), S_ISDIR(s.st_mode) ? 0 : uint64_t(s.st_size)});
++    identities.push_back(s);
++    if (!S_ISDIR(s.st_mode)) return;
++    Fd child(::openat(directory, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
++    require(child.value >= 0, "source_denied");
++    const auto opened = stat_fd(child.value);
++    require(opened.st_dev == s.st_dev && opened.st_ino == s.st_ino, "source_changed");
++    DIR *raw = ::fdopendir(::dup(child.value)); require(raw, "source_denied");
++    auto close_directory = [](DIR *directory) { ::closedir(directory); };
++    std::unique_ptr<DIR, decltype(close_directory)> dir(raw, close_directory);
++    for (;;) {
++      errno = 0; auto *ent = ::readdir(dir.get());
++      if (!ent) { require(errno == 0, "enumeration_failed"); break; }
++      std::string item = ent->d_name;
++      if (item == "." || item == "..") continue;
++      walk(child.value, item, relative + "/" + item);
++    }
++  }
++  void skip_dirs() { while (next < entries.size() && entries[next].directory) ++next; }
++  Source() = default;
++public:
++  std::vector<Entry> entries;
++  explicit Source(const std::string &selection, std::function<void()> check = {}) : checkpoint(std::move(check)) {
++    require(selection.size() > 1 && selection[0] == '/', "choose_source");
++    auto slash = selection.rfind('/');
++    require(slash > 0, "source_root_denied");
++    parent = open_directory(selection.substr(0, slash));
++    walk(parent.value, selection.substr(slash + 1), selection.substr(slash + 1));
++    validate_manifest(entries); skip_dirs();
++  }
++  struct Block { std::string bytes, sha256; bool eof = false; };
++  Block read(size_t index, uint64_t position) {
++    require(index == next && next < entries.size() && position == offset, "block_order");
++    if (file.value < 0) {
++      const auto parts = components(entries[next].path);
++      auto dir = descend(parent.value, parts, parts.size() - 1);
++      file = Fd(::openat(dir.value, parts.back().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
++      require(file.value >= 0 && S_ISREG(stat_fd(file.value).st_mode) && same_file(identities[next], stat_fd(file.value)), "source_changed_or_denied");
++      hash = std::make_unique<Digest>();
++    }
++    Block block; block.bytes.resize(size_t(std::min<uint64_t>(chunk_limit, entries[next].size - offset)));
++    size_t read = 0;
++    while (read < block.bytes.size()) {
++      auto n = ::read(file.value, block.bytes.data() + read, block.bytes.size() - read);
++      if (n < 0 && errno == EINTR) continue;
++      require(n > 0, "source_truncated"); read += size_t(n);
++    }
++    hash->add(block.bytes); offset += block.bytes.size();
++    if (offset == entries[next].size) {
++      require(same_file(identities[next], stat_fd(file.value)), "source_changed");
++      block.sha256 = hash->finish(); block.eof = true;
++      file = Fd(); hash.reset(); offset = 0; ++next; skip_dirs();
++    }
++    return block;
++  }
++  bool complete() const { return next == entries.size(); }
++  std::unique_ptr<Source> restart() const {
++    auto copy = std::unique_ptr<Source>(new Source());
++    copy->parent = Fd(::fcntl(parent.value, F_DUPFD_CLOEXEC, 0));
++    require(copy->parent.value >= 0, "open_failed");
++    copy->entries = entries; copy->identities = identities; copy->skip_dirs(); return copy;
++  }
++};
++
++class Receiver {
++  Fd root, stage, payload, owner, file;
++  std::string temporary, pending;
++  std::unique_ptr<Digest> hash;
++  size_t next = 0; uint64_t offset = 0;
++  bool finished = false;
++  void check_stage() const {
++    struct stat current{};
++    require(::fstatat(root.value, temporary.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
++            S_ISDIR(current.st_mode) && current.st_ino == stat_fd(stage.value).st_ino &&
++            current.st_dev == stat_fd(stage.value).st_dev, "destination_changed");
++    require(::fstatat(stage.value, "payload", &current, AT_SYMLINK_NOFOLLOW) == 0 &&
++            S_ISDIR(current.st_mode) && current.st_ino == stat_fd(payload.value).st_ino &&
++            current.st_dev == stat_fd(payload.value).st_dev, "destination_changed");
++    if (file.value >= 0) {
++      require(::fstatat(stage.value, pending.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
++              S_ISREG(current.st_mode) && current.st_ino == stat_fd(file.value).st_ino &&
++              current.st_dev == stat_fd(file.value).st_dev, "destination_changed");
++    }
++  }
++  void prepare() {
++    while (next < entries.size() && entries[next].directory) {
++      auto p = components(entries[next].path); auto dir = descend(payload.value, p, p.size() - 1);
++      require(::mkdirat(dir.value, p.back().c_str(), 0700) == 0, "create_directory_failed"); ++next;
++    }
++    if (next == entries.size()) return;
++    pending = ".part-" + random_id();
++    file = Fd(::openat(stage.value, pending.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
++    require(file.value >= 0, "create_file_failed"); hash = std::make_unique<Digest>();
++  }
++public:
++  std::vector<Entry> entries;
++  Receiver(const std::string &destination, std::vector<Entry> manifest) : Receiver(open_directory(destination), std::move(manifest)) {}
++  Receiver(Fd destination, std::vector<Entry> manifest) : root(std::move(destination)), entries(std::move(manifest)) {
++    validate_manifest(entries);
++    cleanup_orphans(root.value);
++    temporary = ".farloom-transfer-" + random_id();
++    require(::mkdirat(root.value, temporary.c_str(), 0700) == 0, "create_stage_failed");
++    try {
++      stage = Fd(::openat(root.value, temporary.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
++      require(stage.value >= 0, "create_stage_failed");
++      owner = Fd(::openat(stage.value, ".owner", O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
++      require(owner.value >= 0 && ::flock(owner.value, LOCK_EX | LOCK_NB) == 0 &&
++              ::write(owner.value, "farloom-files-v1\n", 17) == 17, "create_stage_failed");
++      require(::mkdirat(stage.value, "payload", 0700) == 0, "create_stage_failed");
++      payload = Fd(::openat(stage.value, "payload", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
++      require(payload.value >= 0, "create_stage_failed"); prepare();
++    } catch (...) { erase_tree(root.value, temporary); throw; }
++  }
++  ~Receiver() {
++    struct stat current{}, expected{};
++    if (!temporary.empty() && ::fstatat(root.value, temporary.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
++        ::fstat(stage.value, &expected) == 0 && current.st_ino == expected.st_ino && current.st_dev == expected.st_dev)
++      erase_tree(root.value, temporary);
++  }
++  void write(size_t index, uint64_t position, const std::string &bytes) {
++    check_stage();
++    require(!finished && index == next && next < entries.size() && position == offset &&
++            !bytes.empty() && bytes.size() <= chunk_limit && bytes.size() <= entries[next].size - offset, "block_order_or_length");
++    size_t written = 0;
++    while (written < bytes.size()) {
++      auto n = ::write(file.value, bytes.data() + written, bytes.size() - written);
++      if (n < 0 && errno == EINTR) continue;
++      require(n > 0, "write_failed"); written += size_t(n);
++    }
++    hash->add(bytes); offset += bytes.size();
++  }
++  void finish_file(size_t index, const std::string &digest) {
++    check_stage();
++    require(!finished && next == index && next < entries.size() && offset == entries[next].size, "incomplete_file");
++    require(digest.size() == 64 && hash->finish() == digest, "digest_mismatch");
++    require(::fsync(file.value) == 0, "sync_failed");
++    auto p = components(entries[next].path); auto dir = descend(payload.value, p, p.size() - 1);
++    require(::syscall(SYS_renameat2, stage.value, pending.c_str(), dir.value, p.back().c_str(), 1) == 0, "commit_file_failed");
++    file = Fd(); pending.clear(); hash.reset(); offset = 0; ++next; prepare();
++  }
++  using Fence = std::function<void(const std::function<void()> &)>;
++  std::string commit(const std::string &conflict, const Fence &fence = [](const auto &run) { run(); }) {
++    require(!finished && next == entries.size(), "incomplete_transfer");
++    require(conflict == "rename" || conflict == "skip", "invalid_conflict_policy");
++    check_stage();
++    require(::fsync(stage.value) == 0, "sync_failed");
++    std::string name = entries.front().path;
++    for (int attempt = 0; attempt < 1000; ++attempt) {
++      auto candidate = attempt ? name + " (" + std::to_string(attempt) + ")" : name;
++      require(candidate.size() <= 255, "conflict_name_too_long");
++      int result = -1, failure = 0;
++      fence([&] { result = int(::syscall(SYS_renameat2, payload.value, name.c_str(), root.value, candidate.c_str(), 1)); failure = errno; });
++      if (result == 0) {
++        // A successful rename is the commit point. Never report cancellation or
++        // delete the user's completed item after this point.
++        finished = true; erase_tree(root.value, temporary); temporary.clear();
++        ::fsync(root.value); return candidate;
++      }
++      require(failure == EEXIST || failure == ENOTEMPTY, "commit_failed");
++      if (conflict == "skip") { finished = true; erase_tree(root.value, temporary); temporary.clear(); return {}; }
++    }
++    throw Error("too_many_conflicts");
++  }
++};
++} // namespace farloom_files
+--- /dev/null
++++ b/src/filetransferprotocol.h
+@@ -0,0 +1,240 @@
++#pragma once
++#include "filetransfercore.h"
++#include <nlohmann/json.hpp>
++#include <chrono>
++#include <map>
++#include <mutex>
++#include <condition_variable>
++#include <thread>
++#include <atomic>
++
++namespace farloom_files {
++using Json = nlohmann::json;
++using Clock = std::chrono::steady_clock;
++constexpr size_t request_limit = 1024 * 1024;
++inline Json parse_request(const std::string &body) {
++  return Json::parse(body, [](int depth, Json::parse_event_t, const Json &) {
++    require(depth <= 40, "request_depth"); return true;
++  });
++}
++inline std::string encode(const std::string &bytes) {
++  std::string s(4 * ((bytes.size() + 2) / 3), '\0');
++  if (!s.empty()) EVP_EncodeBlock(reinterpret_cast<unsigned char *>(s.data()),
++      reinterpret_cast<const unsigned char *>(bytes.data()), int(bytes.size()));
++  return s;
++}
++inline std::string decode(const std::string &s) {
++  require(!s.empty() && s.size() <= 4 * ((chunk_limit + 2) / 3) && s.size() % 4 == 0, "invalid_chunk");
++  std::string out(s.size() / 4 * 3, '\0');
++  int n = EVP_DecodeBlock(reinterpret_cast<unsigned char *>(out.data()),
++      reinterpret_cast<const unsigned char *>(s.data()), int(s.size()));
++  require(n >= 0, "invalid_chunk");
++  if (s.back() == '=') --n;
++  if (s.size() > 1 && s[s.size() - 2] == '=') --n;
++  require(n > 0 && size_t(n) <= chunk_limit, "invalid_chunk");
++  out.resize(n); require(encode(out) == s, "invalid_chunk"); return out;
++}
++inline uint64_t number(const Json &v) {
++  require(v.is_number_unsigned() || (v.is_number_integer() && v.get<int64_t>() >= 0), "invalid_number");
++  return v.get<uint64_t>();
++}
++inline std::vector<Entry> manifest_from_json(const Json &items) {
++  require(items.is_array() && items.size() <= entry_limit, "entry_limit");
++  std::vector<Entry> out;
++  for (const auto &i : items) {
++    require(i.is_object() && i.size() == 3 && i.at("directory").is_boolean(), "invalid_manifest");
++    out.push_back({i.at("path").get<std::string>(), i.at("directory").get<bool>(), number(i.at("size"))});
++  }
++  validate_manifest(out); return out;
++}
++inline Json manifest_json(const std::vector<Entry> &entries) {
++  auto out = Json::array(); for (const auto &e : entries)
++    out.push_back({{"path", e.path}, {"directory", e.directory}, {"size", e.size}});
++  return out;
++}
++
++// Disk work holds only this module's mutex. The fence rechecks authorization
++// and the concrete session at the final rename, with no disk scan/hash/fsync
++// under the media/auth locks. Session invalidation is a bounded notification.
++class Transfers {
++  struct Grant {
++    std::string generation, name;
++    Fd destination;
++    std::unique_ptr<Source> source;
++  };
++  struct Transfer {
++    std::string generation, cert, policy;
++    std::unique_ptr<Receiver> receiver;
++    std::unique_ptr<Source> source;
++    Clock::time_point touched = Clock::now();
++  };
++  std::mutex mutex;
++  std::mutex invalidation_mutex;
++  std::set<std::string> invalidated;
++  bool invalidate_all = false;
++  std::atomic_bool maintenance{false};
++  std::map<std::string, Grant> grants;
++  std::map<std::string, Transfer> transfers;
++  void reap() {
++    std::set<std::string> ended; bool all;
++    { std::lock_guard lock(invalidation_mutex); ended.swap(invalidated); all = invalidate_all; invalidate_all = false; }
++    for (auto i = grants.begin(); i != grants.end();)
++      if (all || ended.count(i->second.generation)) i = grants.erase(i); else ++i;
++    for (auto i = transfers.begin(); i != transfers.end();)
++      if (all || ended.count(i->second.generation) || Clock::now() - i->second.touched > std::chrono::seconds(90)) i = transfers.erase(i); else ++i;
++    { std::lock_guard lock(invalidation_mutex); maintenance = !transfers.empty() || !invalidated.empty() || invalidate_all; }
++  }
++public:
++  void invalidate(const std::string &generation) {
++    std::lock_guard lock(invalidation_mutex);
++    if (invalidated.size() < 1024) invalidated.insert(generation); else invalidate_all = true;
++    maintenance = true;
++  }
++  bool needs_maintenance() const { return maintenance.load(); }
++  void expire() { std::lock_guard lock(mutex); reap(); }
++  Json grant(const std::string &generation, const Json &input, const Receiver::Fence &fence) {
++    std::lock_guard lock(mutex); reap();
++    const auto op = input.at("op").get<std::string>();
++    if (op == "revoke") { // All grants and in-flight transfers for this session.
++      for (auto i = grants.begin(); i != grants.end();) if (i->second.generation == generation) i = grants.erase(i); else ++i;
++      for (auto i = transfers.begin(); i != transfers.end();) if (i->second.generation == generation) i = transfers.erase(i); else ++i;
++      return {{"ok", true}};
++    }
++    require(op == "grant" && grants.size() < 8, "grant_limit");
++    Grant value; value.generation = generation;
++    const auto path = input.at("path").get<std::string>();
++    const auto direction = input.at("direction").get<std::string>();
++    if (direction == "receive") value.destination = open_directory(path);
++    else { require(direction == "send", "invalid_direction"); value.source = std::make_unique<Source>(path); }
++    value.name = path.substr(path.rfind('/') + 1);
++    const auto id = random_id(); fence([&] { grants.emplace(id, std::move(value)); });
++    return {{"ok", true}, {"grant", id}};
++  }
++  Json request(const std::string &cert, const std::string &generation, const Json &input, const Receiver::Fence &fence) {
++    std::lock_guard lock(mutex); reap();
++    fence([] {});
++    require(id_valid(generation), "session_required");
++    const auto op = input.at("op").get<std::string>();
++    if (op == "capabilities") {
++      Digest peer; peer.add(cert);
++      Json list = Json::array();
++      for (auto &[id, grant] : grants) if (grant.generation == generation)
++        list.push_back({{"id", id}, {"name", grant.name}, {"direction", grant.source ? "send" : "receive"}});
++      fence([] {});
++      return {{"ok", true}, {"version", 1}, {"generation", generation}, {"peer", peer.finish()}, {"grants", list},
++              {"chunkBytes", chunk_limit}, {"maxEntries", entry_limit}, {"maxBytes", byte_limit}, {"maxPathBytes", path_limit}};
++    }
++    require(input.at("generation") == generation, "session_expired");
++    if (op == "open") {
++      require(transfers.size() < 4, "transfer_limit");
++      const auto found = grants.find(input.at("grant").get<std::string>());
++      require(found != grants.end() && found->second.generation == generation, "grant_expired");
++      Transfer transfer; transfer.cert = cert; transfer.generation = generation;
++      Json result{{"ok", true}};
++      if (found->second.source) {
++        transfer.source = found->second.source->restart();
++        result["entries"] = manifest_json(transfer.source->entries);
++      } else {
++        transfer.policy = input.at("conflict").get<std::string>();
++        require(transfer.policy == "skip" || transfer.policy == "rename", "invalid_conflict_policy");
++        Fd root(::fcntl(found->second.destination.value, F_DUPFD_CLOEXEC, 0)); require(root.value >= 0, "open_failed");
++        transfer.receiver = std::make_unique<Receiver>(std::move(root), manifest_from_json(input.at("entries")));
++      }
++      const auto id = random_id(); fence([&] { transfers.emplace(id, std::move(transfer)); }); maintenance = true; result["transfer"] = id; return result;
++    }
++    const auto id = input.at("transfer").get<std::string>();
++    const auto i = transfers.find(id);
++    require(i != transfers.end() && i->second.cert == cert && i->second.generation == generation, "transfer_expired");
++    auto &transfer = i->second; transfer.touched = Clock::now();
++    try {
++      Json result{{"ok", true}};
++      if (op == "cancel") {
++        decltype(transfers)::node_type cancelled;
++        fence([&] { cancelled = transfers.extract(i); });
++        return result;
++      }
++      if (op == "write" && transfer.receiver) {
++        transfer.receiver->write(number(input.at("index")), number(input.at("offset")), decode(input.at("data").get<std::string>()));
++      } else if (op == "file" && transfer.receiver) {
++        transfer.receiver->finish_file(number(input.at("index")), input.at("sha256").get<std::string>());
++      } else if (op == "read" && transfer.source) {
++        const auto block = transfer.source->read(number(input.at("index")), number(input.at("offset")));
++        result["data"] = encode(block.bytes); result["eof"] = block.eof; result["sha256"] = block.sha256;
++      } else if (op == "commit") {
++        if (transfer.receiver) {
++          const auto name = transfer.receiver->commit(transfer.policy, fence);
++          result["name"] = name; result["skipped"] = name.empty();
++        } else { require(transfer.source->complete(), "incomplete_transfer"); fence([] {}); }
++        transfers.erase(i);
++      } else throw Error("invalid_operation");
++      if (op != "commit") fence([] {});
++      return result;
++    } catch (...) { transfers.erase(i); throw; } // A malformed block terminates this transfer and cleans its staging area.
++  }
++};
++inline Transfers &transfers() { static Transfers value; return value; }
++
++// One lazy disk worker and one queued request. The HTTPS event loop and media
++// threads never do file I/O. Backpressure rejects additional authenticated work.
++class Executor {
++  std::mutex mutex;
++  std::condition_variable ready;
++  std::function<void()> pending;
++  std::thread thread;
++  bool stopped = false;
++public:
++  bool submit(std::function<void()> task) {
++    std::lock_guard lock(mutex);
++    if (stopped || pending) return false;
++    pending = std::move(task);
++    if (!thread.joinable()) thread = std::thread([this] {
++      for (;;) {
++        std::function<void()> work;
++        { std::unique_lock lock(mutex); ready.wait(lock, [&] { return stopped || bool(pending); });
++          if (stopped && !pending) return;
++          work = std::move(pending); pending = {};
++        }
++        work();
++      }
++    });
++    ready.notify_one(); return true;
++  }
++  void stop() {
++    { std::lock_guard lock(mutex); stopped = true; pending = {}; }
++    ready.notify_one(); if (thread.joinable()) thread.join();
++  }
++  ~Executor() { stop(); }
++};
++inline Executor &executor() { static Executor value; return value; }
++
++template<class Server, class Peer, class Authorized>
++void install_route(Server &server, Peer peer, Authorized authorized) {
++  server.resource["^/farloom/files/v1$"]["POST"] = [peer, authorized](auto response, auto request) {
++    response->close_connection_after_response = true;
++    if (!executor().submit([peer, authorized, response, request] {
++    Json result;
++    try {
++      require(request->query_string.empty() && request->content.size() <= request_limit, "request_limit");
++      require(request->header.count("Content-Length") == 1 && request->header.count("Transfer-Encoding") == 0, "invalid_framing");
++      const auto input = parse_request(request->content.string());
++      const auto identity = peer(request); require(identity && !identity->certificate.empty(), "unauthorized");
++      std::string generation;
++      authorized(identity, [&](const std::string &active) { generation = active; });
++      require(!generation.empty(), "session_required");
++      result = transfers().request(identity->certificate, generation, input, [&](const auto &run) {
++        authorized(identity, [&](const std::string &active) { require(active == generation, "session_expired"); run(); });
++      });
++      require(!result.is_null(), "session_required");
++    } catch (const Error &e) { result = {{"ok", false}, {"error", e.what()}}; }
++      catch (const std::exception &) { result = {{"ok", false}, {"error", "invalid_request"}}; }
++    const auto body = result.dump();
++    response->write(body, {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"},
++                           {"Content-Length", std::to_string(body.size())}, {"Connection", "close"}});
++    })) {
++      const std::string body = "{\"ok\":false,\"error\":\"transfer_busy\"}";
++      response->write(body, {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"},
++                             {"Content-Length", std::to_string(body.size())}, {"Connection", "close"}});
++    }
++  };
++}
++} // namespace farloom_files
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -552,6 +552,7 @@
+ 
+     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
+     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
++    std::shared_ptr<const std::atomic_bool> client_authorization;
+     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
+ 
+     safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
+@@ -2186,6 +2187,11 @@
+       return session.client_cert;
+     }
+ 
++    bool client_authorized(session_t &session, const std::shared_ptr<const std::atomic_bool> &authorization) {
++      return session.client_authorization && session.client_authorization->load() &&
++        (!authorization || session.client_authorization == authorization);
++    }
++
+     /**
+      * @brief Stop the active streaming session and prevent new packets from being queued.
+      */
+@@ -2255,6 +2261,7 @@
+      * @brief Start the audio, video, and control workers for a streaming session.
+      */
+     int start(session_t &session, const std::string &addr_string) {
++      if (!client_authorized(session)) return -1;
+       session.input = input::alloc(session.mail, session.input_session_id);
+ 
+       session.broadcast_ref = broadcast.ref();
+@@ -2307,7 +2314,8 @@
+       session->shutdown_event = mail->event<bool>(mail::shutdown);
+       session->launch_session_id = launch_session.id;
+       session->client_cert = launch_session.client_cert;
+-      session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
++      session->client_authorization = launch_session.client_authorization;
++      session->input_session_id = launch_session.client_cert;
+ 
+       session->config = config;
+ 
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -95,5 +95,6 @@
+      * @return PEM certificate associated with the session's client.
+      */
+     const std::string &client_cert(session_t &session);
++    bool client_authorized(session_t &session, const std::shared_ptr<const std::atomic_bool> &authorization = {});
+   }  // namespace session
+ }  // namespace stream

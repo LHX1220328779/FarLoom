@@ -3,6 +3,7 @@ import { ArrowLeft, Check, Copy, KeyRound, Laptop, Monitor, Users } from 'lucide
 import { IconButton, Row, Sheet } from './controls';
 import { send } from './host';
 import type { AuthorizedDevice, Command, LocalHost } from './host';
+import { HostFileAccess } from './FileTransfer';
 
 export function HostSheet({ host, close, reduced }: { host: LocalHost; close: () => void; reduced: boolean }) {
   const [network, setNetwork] = useState('');
@@ -92,6 +93,7 @@ export function HostSheet({ host, close, reduced }: { host: LocalHost; close: ()
           {host.ready && <IconButton icon={copied ? Check : Copy} label={copied ? '已复制' : '复制地址'} onClick={async () => { if (await act({ action:'host.copy' })) setCopied(true); }}/>}</div>
         {host.ready ? <><Row icon={KeyRound} title="配对设备" onClick={() => void act({ action:'host.pair' })}/>
           <Row icon={Users} title="已配对设备" onClick={() => { setSelected(null); void act({ action:'host.clients' }); }}/>
+          {host.capabilities?.files !== false && <details><summary>文件授权</summary><HostFileAccess state={host.files}/></details>}
           <div className="host-actions"><button className="pill secondary destructive" onClick={() => setConfirm('stop')}>停止远控</button></div></> :
           <><div className="host-network" role="group" aria-label="接入网络">{([['','沿用设置'],['lan','局域网'],['tailnet','Tailscale 私网']] as const).map(([v,label]) =>
             <button type="button" key={v} disabled={host.active} aria-pressed={network===v} onClick={() => setNetwork(v)}>{label}</button>)}</div>

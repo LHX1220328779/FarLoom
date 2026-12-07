@@ -57,7 +57,7 @@
  #include <dlfcn.h>
  #include <locale>
  #include <mutex>
-@@ -569,6 +571,296 @@
+@@ -569,6 +571,314 @@
  #endif
    };
  
@@ -116,7 +116,7 @@
 +      int convert() override {
 +        if (current->pageable) {
 +          if (device.convert(*current->pageable)) {
-+            mark_failed(cdf->cuCtxSynchronize() != CUDA_SUCCESS);
++            mark_failed(!wait_conversion(true, true));
 +            return -1;
 +          }
 +        } else {
@@ -133,11 +133,11 @@
 +            stages->handoff.completed_to_convert.add(begin - current->copy_end);
 +          }
 +          if (status) {
-+            mark_failed(cdf->cuStreamSynchronize(device.stream.get()) != CUDA_SUCCESS);
++            mark_failed(!wait_conversion(true));
 +            return -1;
 +          }
 +        }
-+        if (cdf->cuStreamSynchronize(device.stream.get()) != CUDA_SUCCESS) {
++        if (!wait_conversion(false)) {
 +          mark_failed(true);
 +          return -1;
 +        }
@@ -203,6 +203,24 @@
 +      }
 +
 +    private:
++      // Preserve the CUDA/NVENC dependency; measure the wait separately from
++      // kernel submission. Error drains never count as successful completion.
++      bool wait_conversion(bool drain, bool whole_context = false) {
++        auto *stages = farloom_host_stages::active_encoder;
++        const auto begin = stages ? clock::now() : clock::time_point {};
++        const auto status = whole_context ? cdf->cuCtxSynchronize() : cdf->cuStreamSynchronize(device.stream.get());
++        if (stages) {
++          auto &window = stages->convert;
++          const auto end = clock::now();
++          (drain ? window.failure_drain : window.completion_wait).add(end - begin);
++          (drain ? window.drain_failures : window.completion_failures) += status != CUDA_SUCCESS;
++          if (drain || status != CUDA_SUCCESS) {
++            farloom_host_stages::emit("convert", window, end, true);
++          }
++        }
++        return status == CUDA_SUCCESS;
++      }
++
 +      struct handoff_t {
 +        std::optional<clock::time_point> timestamp;
 +        clock::time_point copy_begin {};

@@ -1,7 +1,0 @@
-#!/bin/sh
-set -eu
-unset QML_IMPORT_PATH QML_IMPORT_TRACE QML_DEBUG_SERVER QT_QUICK_CONTROLS_CONF
-export LD_LIBRARY_PATH=/opt/farloom/lib
-export QT_PLUGIN_PATH=/opt/farloom/plugins
-export QML2_IMPORT_PATH=/opt/farloom/qml
-exec /opt/farloom/bin/farloom-studio-auto "$@"

@@ -1,0 +1,626 @@
+//! Workbench's Rust service and owned native host. No Qt fallback is permitted.
+mod json;
+mod model;
+mod session;
+mod store;
+mod viewer;
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::Duration;
+use store::{Snapshot, Store};
+
+pub const SCOPE_NOTE: &str = "此开发候选支持设备库与画质设置；连接和本机访问暂不可用。";
+pub struct Workbench {
+    store: Store,
+    snapshot: Option<Snapshot>,
+    devices: Vec<model::Device>,
+    selected: Option<usize>,
+    draft: bool,
+    ready: bool,
+    closed: bool,
+    last_id: u64,
+    channel: u64,
+    epoch: u64,
+    revision: u64,
+    error: String,
+    appearance: Value,
+    dark: bool,
+    reduced: bool,
+    host: Option<farloom_host::Host>,
+    runtime: Option<PathBuf>,
+    close_requested: bool,
+    host_exit_requested: bool,
+    session: Option<session::Session>,
+    runtime_available: bool,
+}
+impl Workbench {
+    /// Only the native adapter selects a directory. IPC never accepts paths.
+    pub fn new(config_directory: PathBuf, dark: bool, reduced: bool) -> Self {
+        Self {
+            store: Store::new(config_directory),
+            snapshot: None,
+            devices: vec![],
+            selected: None,
+            draft: false,
+            ready: false,
+            closed: false,
+            last_id: 0,
+            channel: 0,
+            epoch: 0,
+            revision: 0,
+            error: String::new(),
+            appearance: json!({"theme":"system","solid":false,"reduceMotion":false,"contrast":false}),
+            dark,
+            reduced,
+            host: None,
+            runtime: None,
+            close_requested: false,
+            host_exit_requested: false,
+            session: None,
+            runtime_available: false,
+        }
+    }
+    /// Runtime is derived by the native adapter from its own installed binary.
+    /// An old Qt package cannot satisfy the new runtime marker on host.start.
+    pub fn with_host(
+        config: PathBuf,
+        runtime: PathBuf,
+        dark: bool,
+        reduced: bool,
+    ) -> Result<Self, String> {
+        let host = farloom_host::Host::new(config.join("host"), runtime.clone())?;
+        let session = session::Session::new(
+            config.parent().ok_or("客户端配置根目录无效")?.to_path_buf(),
+            runtime.join("bin/farloom-noqt-viewer"),
+        )?;
+        let runtime_available = std::fs::read(runtime.join("manifest.json"))
+            .ok()
+            .filter(|b| b.len() <= 512 * 1024)
+            .and_then(|b| json::object(&b).ok())
+            .is_some_and(|m| m["runtime_kind"] == "farloom-noqt-v1")
+            && runtime.join("bin/farloom-noqt-viewer").is_file();
+        let mut core = Self::new(config, dark, reduced);
+        core.host = Some(host);
+        core.session = Some(session);
+        core.runtime = Some(runtime);
+        core.runtime_available = runtime_available;
+        Ok(core)
+    }
+    pub fn request_close(&mut self) -> Value {
+        self.close_requested = true;
+        self.host_exit_requested = false;
+        if self.session.as_ref().is_some_and(|s| s.busy()) {
+            if let Err(error) = self.session.as_mut().unwrap().request_exit(true) {
+                self.error = error;
+            }
+        } else {
+            if let Some(host) = &self.host {
+                host.request_exit();
+            }
+            self.host_exit_requested = true;
+        }
+        self.update()
+    }
+    pub fn exit_ready(&self) -> bool {
+        self.close_requested
+            && self.host_exit_requested
+            && !self.session.as_ref().is_some_and(|s| s.busy())
+            && self
+                .host
+                .as_ref()
+                .is_none_or(|h| h.snapshot()["exitReady"] == true)
+    }
+    pub fn needs_monitor(&self) -> bool {
+        !self.closed
+            && (self.close_requested
+                || self.session.as_ref().is_some_and(|s| s.busy())
+                || self.host.as_ref().is_some_and(|h| {
+                    let state = h.snapshot();
+                    state["active"] == true || state["busy"] == true
+                }))
+    }
+    pub fn poll(&mut self) -> Option<Value> {
+        if !self.ready || self.closed {
+            return None;
+        }
+        let mut changed = self.host.as_ref().is_some_and(|host| host.poll());
+        if let Some(session) = &mut self.session {
+            changed |= session.poll(|record| Self::record_matches(&self.store, record));
+        }
+        if let Some((record, result)) = self.session.as_mut().and_then(|s| s.take_pair_result()) {
+            changed = true;
+            match self.save_pair(record, &result.address, &result.host_uuid) {
+                Ok(()) => self.session.as_mut().unwrap().saved(),
+                Err(error) => self
+                    .session
+                    .as_mut()
+                    .unwrap()
+                    .external_error(&format!("配对已完成，但设备记录未保存：{error}")),
+            }
+        }
+        if self.close_requested
+            && !self.host_exit_requested
+            && !self.session.as_ref().is_some_and(|s| s.busy())
+        {
+            if let Some(host) = &self.host {
+                host.request_exit();
+            }
+            self.host_exit_requested = true;
+            changed = true;
+        }
+        changed.then(|| self.update())
+    }
+    fn update(&mut self) -> Value {
+        self.revision += 1;
+        json!({"revision":self.revision,"channel":self.channel,"state":self.state()})
+    }
+    pub fn close(&mut self) -> Result<(), String> {
+        // The adapter holds the same mutex for dispatch and close. Every accepted
+        // save has completed its fsync/rename before the shell may exit.
+        if let Some(session) = &mut self.session {
+            if session.busy() {
+                return Err("远程连接尚未结束".into());
+            }
+            if let Err(error) = session.shutdown() {
+                self.error = error.clone();
+                return Err(error);
+            }
+        }
+        if let Some(host) = &mut self.host {
+            if host.snapshot()["active"] == true && !self.close_requested {
+                return Err("请先确认停止本机远控".into());
+            }
+            if host.snapshot()["confirmExit"] == true {
+                return Err("请先回答退出确认".into());
+            }
+            if let Err(error) = host.shutdown(Duration::from_secs(8)) {
+                self.error = error.clone();
+                return Err(error);
+            }
+        }
+        self.closed = true;
+        self.draft = false;
+        Ok(())
+    }
+    pub fn failure_update(&mut self) -> Value {
+        self.update()
+    }
+    pub fn host_address(&self) -> Result<String, String> {
+        let state = self.host.as_ref().ok_or("本机远控不可用")?.snapshot();
+        if state["ready"] != true {
+            return Err("本机远控尚未就绪".into());
+        }
+        state["address"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or("本机地址不可用".into())
+    }
+    pub fn dispatch(&mut self, window: &str, frame: &Value) -> Result<Value, String> {
+        if window != "main" || self.closed {
+            return Err("无效窗口或工作台已关闭".into());
+        }
+        let packet = frame.as_object().ok_or("无效操作")?;
+        let id = packet
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|id| (1..2_147_483_646).contains(id))
+            .ok_or("无效操作编号")?;
+        let action = frame["action"].as_str().ok_or("无效操作名称")?;
+        if frame.to_string().len() > 4096 {
+            return Err("操作过大".into());
+        }
+        if action == "ready" {
+            Self::only(frame, &[])?;
+            if frame.get("channel").is_some() {
+                return Err("就绪握手不能沿用旧通道".into());
+            }
+        }
+        if action != "ready"
+            && (id <= self.last_id || frame["channel"].as_u64() != Some(self.channel))
+        {
+            return Err("操作已过期，请重新操作".into());
+        }
+        if !self.ready && action != "ready" {
+            return Err("工作台尚未就绪".into());
+        }
+        self.last_id = id;
+        self.error.clear();
+        let result = self.command(action, frame);
+        if let Err(error) = &result {
+            self.error = error.clone();
+        }
+        self.revision += 1;
+        Ok(
+            json!({"id":id,"ok":result.is_ok(),"channel":self.channel,"revision":self.revision,"state":self.state()}),
+        )
+    }
+    fn only(frame: &Value, keys: &[&str]) -> Result<(), String> {
+        if frame.as_object().unwrap().keys().any(|k| {
+            !["id", "action", "channel"].contains(&k.as_str()) && !keys.contains(&k.as_str())
+        }) {
+            return Err("操作包含未知字段".into());
+        }
+        Ok(())
+    }
+    fn refresh(&mut self) -> Result<(), String> {
+        if self.draft {
+            return Err("请先应用或取消画质修改".into());
+        }
+        self.epoch += 1;
+        let previous = self.selected.map(|i| self.devices[i].address.clone());
+        self.selected = None;
+        self.devices.clear();
+        self.snapshot = None;
+        let snapshot = self.store.load()?;
+        self.devices = model::devices(&snapshot.root)?;
+        self.selected = self
+            .devices
+            .iter()
+            .position(|d| Some(&d.address) == previous.as_ref())
+            .or_else(|| {
+                if self.devices.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                }
+            });
+        self.snapshot = Some(snapshot);
+        Ok(())
+    }
+    fn device_id(&self, index: usize) -> String {
+        format!("{}:{index}", self.epoch)
+    }
+    fn index(&self, frame: &Value) -> Result<usize, String> {
+        let id = frame["device"].as_str().ok_or("设备身份无效")?;
+        self.devices
+            .iter()
+            .enumerate()
+            .position(|(i, _)| self.device_id(i) == id)
+            .ok_or_else(|| "设备列表已更新，请重新选择".into())
+    }
+    fn persist(&mut self, root: Value) -> Result<(), String> {
+        let expected = self.snapshot.as_ref().ok_or("设备库尚未读取")?;
+        let saved = self.store.commit(expected, root)?;
+        self.devices = model::devices(&saved.root)?;
+        self.snapshot = Some(saved);
+        Ok(())
+    }
+    fn current_for_session(&self) -> Result<Value, String> {
+        if self.draft {
+            return Err("请先结束画质修改".into());
+        }
+        let index = self.selected.ok_or("请先选择设备")?;
+        let expected = &self.snapshot.as_ref().ok_or("设备库尚未读取")?.root["devices"][index];
+        let latest = self.store.load()?;
+        let latest_rows = latest.root["devices"].as_array().ok_or("设备库已改变")?;
+        if !latest_rows.iter().any(|r| r == expected) {
+            return Err("设备记录已改变，请刷新后重新选择".into());
+        }
+        let mut record = expected.clone();
+        record["settings"] = self.devices[index].settings.clone();
+        record["address"] = self.devices[index].address.clone().into();
+        Ok(record)
+    }
+    fn record_matches(store: &Store, record: &Value) -> Result<(), String> {
+        let root = store.load()?.root;
+        for saved in root["devices"].as_array().ok_or("设备库已改变")? {
+            let device = model::device(saved)?;
+            if record["address"] != device.address {
+                continue;
+            }
+            let mut expanded = saved.clone();
+            expanded["settings"] = device.settings;
+            expanded["address"] = device.address.into();
+            if expanded == *record {
+                return Ok(());
+            }
+        }
+        Err("已选设备在连接过程中改变，未继续启动".into())
+    }
+    fn save_pair(&mut self, mut record: Value, address: &str, uuid: &str) -> Result<(), String> {
+        if record["address"] != address {
+            return Err("配对地址已改变".into());
+        }
+        record["native_host_uuid"] = uuid.into();
+        model::device(&record)?;
+        let latest = self.store.load()?;
+        if model::devices(&latest.root)?
+            .iter()
+            .any(|d| d.address == address)
+        {
+            return Err("设备已由其他操作加入，请刷新".into());
+        }
+        let mut root = latest.root.clone();
+        root["devices"].as_array_mut().unwrap().push(record);
+        self.store.commit(&latest, root)?;
+        self.refresh()?;
+        self.selected = self.devices.iter().position(|d| d.address == address);
+        Ok(())
+    }
+    fn runtime_ready(&self) -> bool {
+        self.runtime_available
+    }
+    fn command(&mut self, action: &str, frame: &Value) -> Result<(), String> {
+        if action.starts_with("session.") || action == "device.add" {
+            Self::only(
+                frame,
+                match action {
+                    "device.add" => &["name", "address", "existing"],
+                    "session.launch" => &["index"],
+                    "session.resume" | "session.exit" => &["value"],
+                    _ => &[],
+                },
+            )?;
+            if action == "session.reset" && self.session.is_none() {
+                return Ok(());
+            }
+            if self.session.is_none() {
+                return Err("此开发候选尚未提供该功能，操作未执行".into());
+            }
+            match action {
+                "session.inspect" | "session.connect" | "session.retry" => {
+                    if !self.runtime_ready() {
+                        return Err("远程连接组件尚未准备好".into());
+                    }
+                    let record = self.current_for_session()?;
+                    return self
+                        .session
+                        .as_mut()
+                        .unwrap()
+                        .inspect(record, action != "session.inspect");
+                }
+                "device.add" => {
+                    if self.draft {
+                        return Err("请先结束画质修改".into());
+                    }
+                    if !self.runtime_ready() {
+                        return Err("远程连接组件尚未准备好".into());
+                    }
+                    let existing = frame["existing"].as_bool().ok_or("配对方式无效")?;
+                    let record = model::new_record(
+                        frame["name"].as_str().ok_or("设备名称无效")?,
+                        frame["address"].as_str().ok_or("设备地址无效")?,
+                    )?;
+                    if let Some(index) = self
+                        .devices
+                        .iter()
+                        .position(|d| record["address"] == d.address)
+                    {
+                        self.session.as_mut().unwrap().reset()?;
+                        self.selected = Some(index);
+                        self.session.as_mut().unwrap().saved();
+                        return Ok(());
+                    }
+                    return self.session.as_mut().unwrap().pair(record, existing);
+                }
+                "session.launch" => {
+                    self.current_for_session()?;
+                    Self::record_matches(
+                        &self.store,
+                        self.session
+                            .as_ref()
+                            .unwrap()
+                            .record()
+                            .ok_or("请重新检查设备")?,
+                    )?;
+                    let index = frame["index"]
+                        .as_u64()
+                        .filter(|i| *i <= 2048)
+                        .ok_or("应用选择无效")?;
+                    return self.session.as_mut().unwrap().launch_index(index as usize);
+                }
+                "session.resume" => {
+                    let value = frame["value"].as_bool().ok_or("恢复同意无效")?;
+                    // Declining consent must remain available after an external
+                    // config change. Only starting/resuming requires the record.
+                    if value {
+                        self.current_for_session()?;
+                        Self::record_matches(
+                            &self.store,
+                            self.session
+                                .as_ref()
+                                .unwrap()
+                                .record()
+                                .ok_or("请重新检查设备")?,
+                        )?;
+                    }
+                    return self.session.as_mut().unwrap().resume(value);
+                }
+                "session.exit" => {
+                    let value = frame["value"].as_bool().ok_or("退出同意无效")?;
+                    let exit_app = self.session.as_mut().unwrap().answer_exit(value)?;
+                    if exit_app {
+                        self.close_requested = true;
+                        self.host_exit_requested = false;
+                    }
+                    if !value {
+                        self.close_requested = false;
+                        self.host_exit_requested = false;
+                    }
+                    return Ok(());
+                }
+                "session.cancel" => return self.session.as_mut().unwrap().cancel(),
+                "session.show" => return self.session.as_mut().unwrap().show(),
+                "session.reset" => return self.session.as_mut().unwrap().reset(),
+                _ => return Err("该会话能力尚未迁移，操作未执行".into()),
+            }
+        }
+        if self.session.as_ref().is_some_and(|s| s.busy())
+            && action != "ready"
+            && !matches!(action, "host.exit" | "host.stop")
+        {
+            return Err("请先结束当前连接操作".into());
+        }
+        if action.starts_with("host.") {
+            let fields: &[&str] = match action {
+                "host.start" => &["network"],
+                "host.exit" => &["value"],
+                "host.approve" => &["target", "alias", "pin"],
+                "host.access" => &["target", "expected"],
+                "host.revoke" => &["target"],
+                "host.stop" | "host.back" | "host.pair" | "host.clients" | "host.copy" => &[],
+                _ => return Err("此本机操作尚未提供".into()),
+            };
+            Self::only(frame, fields)?;
+            if self.draft && action != "host.exit" {
+                return Err("请先结束画质修改".into());
+            }
+            let host = self.host.as_ref().ok_or("本机远控不可用")?;
+            if action == "host.start" {
+                let runtime = self.runtime.as_ref().ok_or("本机组件尚未准备好")?;
+                let bytes = std::fs::read(runtime.join("manifest.json"))
+                    .map_err(|_| "本机远控组件尚未准备好")?;
+                if bytes.len() > 512 * 1024
+                    || json::object(&bytes)?["runtime_kind"] != "farloom-noqt-v1"
+                {
+                    return Err("本机远控组件版本不匹配，操作未执行".into());
+                }
+            }
+            if action == "host.copy" {
+                self.host_address()?;
+                return Ok(());
+            }
+            host.dispatch(action, frame)?;
+            if action == "host.exit" && frame["value"] == false {
+                self.close_requested = false;
+                self.host_exit_requested = false;
+            }
+            return Ok(());
+        }
+        match action {
+            "ready" => {
+                Self::only(frame, &[])?;
+                // A renderer reload starts a new command generation. Delayed
+                // operations from the old page cannot mutate the reloaded state.
+                self.channel += 1;
+                self.ready = true;
+                self.draft = false;
+                // Reloading the renderer cannot associate a live session with
+                // a different row if another process edited devices.json.
+                if !self.session.as_ref().is_some_and(|s| s.busy()) {
+                    self.refresh()?;
+                }
+                self.appearance = self.store.appearance()?;
+            }
+            "devices.refresh" => {
+                Self::only(frame, &[])?;
+                self.refresh()?;
+            }
+            "device.select" | "device.rename" | "device.remove" => {
+                Self::only(
+                    frame,
+                    if action == "device.rename" {
+                        &["device", "name"]
+                    } else {
+                        &["device"]
+                    },
+                )?;
+                if self.draft {
+                    return Err("请先应用或取消画质修改".into());
+                }
+                let index = self.index(frame)?;
+                if action == "device.select" {
+                    if let Some(session) = &mut self.session {
+                        session.reset()?;
+                    }
+                    self.selected = Some(index);
+                    return Ok(());
+                }
+                let mut root = self.snapshot.as_ref().ok_or("设备库尚未读取")?.root.clone();
+                let rows = root["devices"].as_array_mut().unwrap();
+                if action == "device.rename" {
+                    let name = frame["name"].as_str().ok_or("设备名称无效")?.trim();
+                    rows[index]["name"] = name.into();
+                    model::device(&rows[index])?;
+                } else {
+                    rows.remove(index);
+                }
+                let selected_address = self.selected.map(|i| self.devices[i].address.clone());
+                self.persist(root)?;
+                self.epoch += 1;
+                self.selected = self
+                    .devices
+                    .iter()
+                    .position(|d| Some(&d.address) == selected_address.as_ref())
+                    .or_else(|| {
+                        if self.devices.is_empty() {
+                            None
+                        } else {
+                            Some(0)
+                        }
+                    });
+            }
+            "quality.begin" => {
+                Self::only(frame, &[])?;
+                if self.draft || self.selected.is_none() {
+                    return Err("请先选择设备或结束当前修改".into());
+                }
+                self.draft = true;
+            }
+            "quality.cancel" => {
+                Self::only(frame, &[])?;
+                self.draft = false;
+            }
+            "quality.apply" => {
+                Self::only(frame, &["draft"])?;
+                if !self.draft {
+                    return Err("请重新打开画质设置".into());
+                }
+                let index = self.selected.ok_or("请先选择设备")?;
+                let next = model::apply(&self.devices[index].settings, &frame["draft"])?;
+                // Even an unchanged form must revalidate the file revision.
+                let mut root = self.snapshot.as_ref().ok_or("设备库尚未读取")?.root.clone();
+                root["devices"][index]["settings"] = next;
+                self.persist(root)?;
+                self.draft = false;
+            }
+            // Closing an unstarted connection sheet is local bookkeeping only.
+            "session.reset" => {
+                Self::only(frame, &[])?;
+            }
+            _ => return Err("此开发候选尚未提供该功能，操作未执行".into()),
+        }
+        Ok(())
+    }
+    fn state(&self) -> Value {
+        let rows: Vec<_> = self.devices.iter().enumerate().map(|(i,d)| {
+            let name = d.name.split_whitespace().collect::<Vec<_>>().join(" ");
+            json!({"id":self.device_id(i),"name":if name.eq_ignore_ascii_case(&d.address) { format!("已保存的设备 {}",i+1) } else {name},
+                "address":d.address,"status":"已保存"})
+        }).collect();
+        let mut state = json!({"platform":"desktop","demo":false,"devices":rows,
+            "capabilities":{"deviceLibrary":true,"connect":false,"host":false,"account":false,"files":false,"appearance":false,"update":false,"note":SCOPE_NOTE},
+            "nearbyEnabled":false,"localHost":{"available":false},
+            "darkSystem":self.dark,"reduceSystem":self.reduced,"appearance":self.appearance,"error":self.error});
+        if let Some(host) = &self.host {
+            state["localHost"] = host.snapshot();
+            state["capabilities"]["host"] = true.into();
+            state["capabilities"]["note"] =
+                "此开发候选支持设备库、画质设置与本机访问；连接其他电脑暂不可用。".into();
+        }
+        if let Some(session) = &self.session {
+            state["session"] = session.snapshot();
+            state["capabilities"]["connect"] = self.runtime_ready().into();
+            if self.runtime_ready() {
+                state["capabilities"]["note"] =
+                    "当前开发候选使用软件解码；剪贴板、文件传输和切屏暂不可用。".into();
+            }
+            if session.rendered() {
+                if let Some(index) = self.selected {
+                    state["devices"][index]["status"] = "已连接".into();
+                    state["devices"][index]["tone"] = "ready".into();
+                }
+            }
+        }
+        if let Some(index) = self.selected {
+            state["selected"] = self.device_id(index).into();
+            state["quality"] = model::quality(&self.devices[index].settings);
+            if self.draft {
+                state["qualityChoices"] = model::choices(&self.devices[index].settings);
+            }
+        }
+        state
+    }
+}

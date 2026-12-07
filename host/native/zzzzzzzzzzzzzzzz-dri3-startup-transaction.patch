@@ -1,0 +1,3026 @@
+--- /dev/null
++++ b/src/media_startup.h
+@@ -0,0 +1,300 @@
++/**
++ * @file src/media_startup.h
++ * @brief One capture-owner transaction before the first display publication.
++ */
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <tuple>
++#include <utility>
++
++namespace media_startup {
++  /** @brief Only automatic DRI3 candidates permit one same-output replacement. */
++  enum class mode_e { disabled, automatic, explicit_ };
++  /** @brief The last preparation boundary entered, never inferred from a null pointer. */
++  enum class phase_e { capture, device, hardware_context, frames, codec, frame_binding, ready };
++  /** @brief A checked release result; absence of a result is always unknown. */
++  enum class cleanup_e { unknown, complete };
++
++  /** @brief Move-only receipt consumed once by the capture owner after encoder acknowledgement. */
++  class receipt_t {
++  public:
++    receipt_t() = default;
++    explicit receipt_t(cleanup_e value): value(value) {}
++    receipt_t(const receipt_t &) = delete;
++    receipt_t &operator=(const receipt_t &) = delete;
++    receipt_t(receipt_t &&other) noexcept: value(std::exchange(other.value, cleanup_e::unknown)) {}
++    receipt_t &operator=(receipt_t &&other) noexcept {
++      value = std::exchange(other.value, cleanup_e::unknown);
++      return *this;
++    }
++    /** @brief Consume the release proof; subsequent reads cannot authorize another retry. */
++    bool consume() { return std::exchange(value, cleanup_e::unknown) == cleanup_e::complete; }
++    /** @brief Observe a receipt for diagnostics without granting retry permission. */
++    cleanup_e status() const { return value; }
++  private:
++    cleanup_e value = cleanup_e::unknown;  ///< Unknown until a checked cleanup path issues a receipt.
++  };
++
++  /** @brief Encoder preparation outcome passed across the startup barrier. */
++  struct result_t {
++    phase_e phase = phase_e::device;  ///< Last boundary entered.
++    receipt_t cleanup;  ///< Destruction alone cannot issue this receipt.
++    bool no_work = false;  ///< Explicitly proven to precede capture/conversion/encode submission.
++    /** @brief Construct a failed preparation with its checked cleanup result. */
++    static result_t failed(phase_e phase, cleanup_e cleanup, bool no_work) {
++      return {phase, receipt_t {cleanup}, no_work};
++    }
++    /** @brief Construct a successfully prepared, unpublished session. */
++    static result_t ready() { return {phase_e::ready, {}, true}; }
++  };
++
++  /**
++   * @brief Production failed-session cleanup boundary, shared with the AVCodec factory.
++   * @param phase Last initialization boundary entered.
++   * @param opaque_resources True once a driver-owning API with unobservable teardown was entered.
++   * @param device Initial converter owner.
++   * @param final_device Converter after ownership transfer for set_frame.
++   * @param poison Prohibit subsequent use of an uncertain backend.
++   * @param handles Every outer-scope FFmpeg owner, including partial allocations.
++   * @return A consumable receipt only when cleanup actually returned success.
++   */
++  template<class Device, class Poison, class... Handles>
++  result_t fail_preparation(phase_e phase, bool opaque_resources, Device &device, Device &final_device,
++                           Poison poison, Handles &...handles) {
++    auto *owned = device ? device.get() : final_device.get();
++    const auto released = !opaque_resources && owned ? owned->release_startup() : cleanup_e::unknown;
++    if (released != cleanup_e::complete) {
++      (handles.release(), ...);
++      device.release();
++      final_device.release();
++      poison();
++    }
++    return result_t::failed(phase, released, !opaque_resources);
++  }
++
++  /** @brief Snapshot of selected output and real geometry, including logical coordinate space. */
++  using identity_t = std::tuple<std::string, int, int, int, int, int, int, int, int, int, int>;
++
++  /** @brief Retain uncertain resources without running deleters on another thread or retrying them. */
++  template<class T>
++  void quarantine(std::shared_ptr<T> value) {
++    // Deliberately process-lifetime. A destructor is not completion evidence.
++    (void) new std::shared_ptr<T>(std::move(value));
++  }
++
++  /** @brief Take the owner's first real image without calling capture from the encoder thread. */
++  template<class Take, class Running>
++  auto first_image(Take take, Running running,
++                   std::chrono::steady_clock::duration timeout = std::chrono::seconds(10)) {
++    using image_t = decltype(take(std::chrono::milliseconds(20)));
++    const auto deadline = std::chrono::steady_clock::now() + timeout;
++    while (running() && std::chrono::steady_clock::now() < deadline) {
++      if (auto image = take(std::chrono::milliseconds(20))) return image;
++    }
++    return image_t {};
++  }
++
++  /** @brief Bounded two-thread rendezvous; only the capture thread offers or commits displays. */
++  template<class Display>
++  class gate_t {
++  public:
++    using clock = std::chrono::steady_clock;  ///< Monotonic timeout clock.
++    explicit gate_t(clock::duration timeout = std::chrono::seconds(10)): timeout(timeout) {}
++
++    /** @brief Offer one unpublished display to the encoder without starting capture. */
++    bool offer(const std::shared_ptr<Display> &display) {
++      std::lock_guard lock {mutex};
++      if (state != state_e::waiting && state != state_e::reported) return false;
++      candidate = display;
++      state = state_e::offered;
++      changed.notify_all();
++      return true;
++    }
++
++    /** @brief Transfer the private preparation reference to the encoding thread. */
++    template<class Running>
++    std::shared_ptr<Display> take(Running running) {
++      std::unique_lock lock {mutex};
++      if (!wait(lock, running, [&] { return state == state_e::offered || state == state_e::bypass; })) return {};
++      if (state == state_e::bypass) return {};
++      state = state_e::preparing;
++      return std::exchange(candidate, {});
++    }
++
++    /** @brief Encoder acknowledgement after releasing its failed candidate reference. */
++    bool report(result_t result) {
++      std::lock_guard lock {mutex};
++      if (state != state_e::preparing) return false;
++      outcome.emplace(std::move(result));
++      state = state_e::reported;
++      changed.notify_all();
++      return true;
++    }
++
++    /** @brief Wait for the encoder's typed result before considering a replacement. */
++    template<class Running>
++    std::optional<result_t> await_report(Running running) {
++      std::unique_lock lock {mutex};
++      if (!wait(lock, running, [&] { return state == state_e::reported; })) return {};
++      return std::exchange(outcome, {});
++    }
++
++    /** @brief Publish permission only after the owner has published the prepared display. */
++    void commit() {
++      std::lock_guard lock {mutex};
++      if (state == state_e::reported) state = state_e::committed;
++      changed.notify_all();
++    }
++
++    /** @brief Keep an already-running or non-DRI3 capture on its existing path. */
++    void bypass() {
++      std::lock_guard lock {mutex};
++      if (state == state_e::waiting) state = state_e::bypass;
++      changed.notify_all();
++    }
++
++    /** @brief Observe bypass under the same lock as the preparation protocol. */
++    bool bypassed() {
++      std::lock_guard lock {mutex};
++      return state == state_e::bypass;
++    }
++
++    /** @brief Prevent startup waiters from surviving a stopped capture or canceled session. */
++    void stop() {
++      std::lock_guard lock {mutex};
++      stop_locked();
++    }
++
++    /** @brief Encoder waits for publication, not merely successful allocation. */
++    template<class Running>
++    bool await_commit(Running running) {
++      std::unique_lock lock {mutex};
++      return wait(lock, running, [&] { return state == state_e::committed; });
++    }
++
++  private:
++    enum class state_e { waiting, offered, preparing, reported, committed, bypass, stopped };
++    /** @brief Timeout/cancellation is terminal; it never grants cleanup or retry permission. */
++    template<class Running, class Predicate>
++    bool wait(std::unique_lock<std::mutex> &lock, Running running, Predicate predicate) {
++      const auto deadline = clock::now() + timeout;
++      while (state != state_e::stopped && !predicate()) {
++        if (!running() || clock::now() >= deadline) { stop_locked(); return false; }
++        changed.wait_until(lock, std::min(deadline, clock::now() + std::chrono::milliseconds(20)));
++      }
++      if (state == state_e::stopped || !running()) { stop_locked(); return false; }
++      return true;
++    }
++    /** @brief Drop only the gate's unused reference; never destroy an encoder-owned resource. */
++    void stop_locked() { state = state_e::stopped; candidate.reset(); changed.notify_all(); }
++    std::mutex mutex;  ///< Protects every protocol field.
++    std::condition_variable changed;  ///< Cross-thread preparation/publication acknowledgement.
++    state_e state = state_e::waiting;  ///< No offered display before the capture owner creates one.
++    std::shared_ptr<Display> candidate;  ///< Consumed by exactly one encoder.
++    std::optional<result_t> outcome;  ///< Consumed by exactly one owner.
++    clock::duration timeout;  ///< Each acknowledgement has a finite deadline.
++  };
++
++  /**
++   * @brief Production capture-owner startup boundary; called only before the initial publication.
++   * @param display Candidate owned by the capture thread.
++   * @param gate Rendezvous with the initial encoder.
++   * @param config Unmodified negotiated stream configuration.
++   * @param exclusive True only before publication with one consumer and no pool/in-flight work.
++   * @param running Capture/session cancellation check.
++   * @param publish Owner-only publication of the ready display.
++   * @return True when capture may begin; false is terminal.
++   */
++  template<class Display, class Config, class Exclusive, class Running, class Publish>
++  bool prepare_capture(std::shared_ptr<Display> &display, gate_t<Display> &gate,
++                       const Config &config, Exclusive exclusive, Running running, Publish publish) {
++    if (display->startup_mode() == mode_e::disabled) {
++      publish(display);
++      gate.bypass();
++      return true;
++    }
++    if (!exclusive() || !running()) {
++      gate.stop();
++      return false;
++    }
++    const auto mode = display->startup_mode();
++    const auto identity = display->startup_identity();
++    bool fallback_used = false;
++    for (;;) {
++      std::optional<result_t> outcome;
++      if (!display->startup_capture_ready()) {
++        // No encoder reference or driver initialization has been offered yet.
++        outcome.emplace(result_t::failed(phase_e::capture, cleanup_e::complete, true));
++      } else {
++        if (!gate.offer(display)) break;
++        outcome = gate.await_report(running);
++      }
++      if (!outcome) break;
++      if (outcome->phase == phase_e::ready) {
++        publish(display);
++        gate.commit();
++        return true;
++      }
++      // The encoder must have dropped its candidate reference BEFORE reporting.
++      // No other queued/active consumer, pool allocation or published resource is allowed.
++      if (!running() || !exclusive() || display.use_count() != 1 || !outcome->no_work ||
++          !outcome->cleanup.consume()) break;
++      if (display->release_startup() != cleanup_e::complete) break;
++      if (mode != mode_e::automatic || fallback_used || !running() || !exclusive()) {
++        gate.stop();
++        return false;
++      }
++      fallback_used = true;
++      // The backend reconstructs only this output; it must not reenumerate or use a global override.
++      auto replacement = display->make_startup_fallback(config);
++      if (!replacement || replacement->startup_identity() != identity) {
++        gate.stop();
++        return false;
++      }
++      display = std::move(replacement);
++    }
++    gate.stop();
++    display->quarantine_startup();
++    quarantine(display);
++    return false;
++  }
++
++  /** @brief Encoder-owned result; session preparation and destruction stay on this thread. */
++  template<class Display, class Session>
++  struct prepared_t {
++    std::shared_ptr<Display> display;  ///< Encoding reference, published only after commit.
++    std::unique_ptr<Session> session;  ///< Prepared once, passed into the actual encode loop.
++    bool bypass = false;  ///< Existing/non-DRI3 capture uses its normal initialization path.
++  };
++
++  /** @brief Production encoder boundary, including reference release BEFORE failure acknowledgement. */
++  template<class Display, class Session, class Prepare, class Running>
++  prepared_t<Display, Session> prepare_encoder(gate_t<Display> &gate, Prepare prepare, Running running) {
++    for (;;) {
++      auto display = gate.take(running);
++      if (!display) return {{}, {}, gate.bypassed()};
++      try {
++        auto [session, result] = prepare(*display);
++        if (!session) {
++          if (result.phase == phase_e::ready) result = result_t::failed(phase_e::device, cleanup_e::unknown, false);
++          display.reset();
++          if (!gate.report(std::move(result))) return {};
++          continue;
++        }
++        if (!gate.report(result_t::ready()) || !gate.await_commit(running)) return {};
++        return {std::move(display), std::move(session), false};
++      } catch (...) {
++        display.reset();
++        gate.report(result_t::failed(phase_e::device, cleanup_e::unknown, false));
++        return {};
++      }
++    }
++  }
++}
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -22,6 +22,7 @@
+ // local includes
+ #include "src/config.h"
+ #include "src/logging.h"
++#include "src/media_startup.h"
+ #include "src/thread_safe.h"
+ #include "src/utility.h"
+ #include "src/video_colorspace.h"
+@@ -578,6 +579,9 @@
+   struct encode_device_t {
+     virtual ~encode_device_t() = default;
+ 
++    /** @brief Release unpublished initialization resources on their creating thread. */
++    virtual media_startup::cleanup_e release_startup() { return media_startup::cleanup_e::unknown; }
++
+     /**
+      * @brief Convert a captured image into the encoder input representation.
+      *
+@@ -686,6 +690,23 @@
+    */
+   class display_t {
+   public:
++    /** @brief Ordinary backends do not enter the DRI3 preparation transaction. */
++    virtual media_startup::mode_e startup_mode() const { return media_startup::mode_e::disabled; }
++    /** @brief Preserve initialization failure as an owned, inspectable candidate. */
++    virtual bool startup_capture_ready() const { return true; }
++    /** @brief Checked release by the capture owner before any replacement is constructed. */
++    virtual media_startup::cleanup_e release_startup() { return media_startup::cleanup_e::unknown; }
++    /** @brief Recreate exactly the selected output with unchanged negotiated configuration. */
++    virtual std::shared_ptr<display_t> make_startup_fallback(const video::config_t &) { return {}; }
++    /** @brief Poison backend reuse when an unpublished owner cannot prove completion/release. */
++    virtual void quarantine_startup() {}
++    /** @brief Consume device-factory cleanup evidence, never treat nullptr as a receipt. */
++    virtual media_startup::receipt_t take_startup_device_cleanup() { return {}; }
++    /** @brief Identify both the source pixels and the input coordinate mapping. */
++    media_startup::identity_t startup_identity() const {
++      return {capture_output, offset_x, offset_y, width, height, env_width, env_height,
++              logical_width, logical_height, env_logical_width, env_logical_height};
++    }
+     /**
+      * @brief Callback for when a new image is ready.
+      * When display has a new image ready or a timeout occurs, this callback will be called with the image.
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -634,160 +634,161 @@
+     void request_normal_frame() override {
+       force_idr = false;
+     }
+ 
+     /**
+      * @brief Mark the frame range whose references must be invalidated.
+      *
+      * @param first_frame First frame.
+      * @param last_frame Last frame.
+      */
+     void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
+       if (!device || !device->nvenc) {
+         return;
+       }
+ 
+       if (!device->nvenc->invalidate_ref_frames(first_frame, last_frame)) {
+         force_idr = true;
+       }
+     }
+ 
+     /**
+      * @brief Submit the next frame to NVENC and return the encoded payload.
+      *
+      * @param frame_index Monotonic frame index assigned by the video pipeline.
+      * @return Encoded NVENC frame payload and frame metadata.
+      */
+     nvenc::nvenc_encoded_frame encode_frame(uint64_t frame_index) {
+       if (!device || !device->nvenc) {
+         return {};
+       }
+ 
+       auto result = device->nvenc->encode_frame(frame_index, force_idr);
+       force_idr = false;
+       return result;
+     }
+ 
+   private:
+     std::unique_ptr<platf::nvenc_encode_device_t> device;
+     bool force_idr = false;
+   };
+ 
+   /**
+    * @brief Context object used while synchronizing encode sessions.
+    */
+   struct sync_session_ctx_t {
+     safe::signal_t *join_event;  ///< Signal raised when the capture and encode workers should join.
+     safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
+     safe::mail_raw_t::queue_t<packet_t> packets;  ///< Queue receiving encoded video packets for the stream sender.
+     safe::mail_raw_t::event_t<bool> idr_events;  ///< Event raised when an IDR frame is requested.
+     safe::mail_raw_t::event_t<hdr_info_t> hdr_events;  ///< Event carrying updated HDR metadata.
+     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_events;  ///< Event carrying updated touch viewport metadata.
+ 
+     config_t config;  ///< Stream or encoder configuration captured for the worker.
+     int frame_nr;  ///< Next capture-frame number assigned to encoded packets.
+     void *channel_data;  ///< Platform-specific channel data forwarded to packet senders.
+   };
+ 
+   /**
+    * @brief Synchronization state for one encode session.
+    */
+   struct sync_session_t {
+     sync_session_ctx_t *ctx;  ///< Shared capture/encode synchronization context.
+     std::unique_ptr<encode_session_t> session;  ///< Active encoder session used by the capture thread.
+   };
+ 
+   /**
+    * @brief Queue of encode-session contexts waiting for capture work.
+    */
+   using encode_session_ctx_queue_t = safe::queue_t<sync_session_ctx_t>;
+   /**
+    * @brief Platform capture status returned by encode operations.
+    */
+   using encode_e = platf::capture_e;
+ 
+   /**
+    * @brief Capture thread context shared with the encoder session.
+    */
+   struct capture_ctx_t {
+     img_event_t images;  ///< Queue of captured images waiting for encode.
+     config_t config;  ///< Stream or encoder configuration captured for the worker.
++    std::shared_ptr<media_startup::gate_t<platf::display_t>> startup;  ///< Initial unpublished preparation only.
+   };
+ 
+   /**
+    * @brief Asynchronous capture thread state.
+    */
+   struct capture_thread_async_ctx_t {
+     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue;  ///< Capture ctx queue.
+     std::jthread capture_thread;  ///< Capture thread.
+ 
+     safe::signal_t reinit_event;  ///< Reinit event.
+     const encoder_t *encoder_p;  ///< Encoder p.
+     sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;  ///< Display wp.
+   };
+ 
+   /**
+    * @brief Synchronous capture thread state.
+    */
+   struct capture_thread_sync_ctx_t {
+     encode_session_ctx_queue_t encode_session_ctx_queue {30};  ///< Encode session ctx queue.
+   };
+ 
+   /**
+    * @brief Start the synchronous multi-client capture thread.
+    *
+    * @param ctx Native context object used by the operation or callback.
+    * @return 0 when the capture thread is started.
+    */
+   int start_capture_sync(capture_thread_sync_ctx_t &ctx);
+   /**
+    * @brief Stop capture sync processing.
+    *
+    * @param ctx Native context object used by the operation or callback.
+    */
+   void end_capture_sync(capture_thread_sync_ctx_t &ctx);
+   /**
+    * @brief Start the asynchronous capture thread.
+    *
+    * @param ctx Native context object used by the operation or callback.
+    * @return 0 when the capture thread is started; nonzero on setup failure.
+    */
+   int start_capture_async(capture_thread_async_ctx_t &ctx);
+   /**
+    * @brief Stop capture async processing.
+    *
+    * @param ctx Native context object used by the operation or callback.
+    */
+   void end_capture_async(capture_thread_async_ctx_t &ctx);
+ 
+   // Keep a reference counter to ensure the capture thread only runs when other threads have a reference to the capture thread
+   auto capture_thread_async = safe::make_shared<capture_thread_async_ctx_t>(start_capture_async, end_capture_async);  ///< Capture thread async.
+   auto capture_thread_sync = safe::make_shared<capture_thread_sync_ctx_t>(start_capture_sync, end_capture_sync);  ///< Capture thread sync.
+ 
+ #ifdef _WIN32
+   /**
+    * @brief NVENC.
+    */
+   encoder_t nvenc {
+     "nvenc"sv,
+     std::make_unique<encoder_platform_formats_nvenc>(
+       platf::mem_type_e::dxgi,
+       platf::pix_fmt_e::nv12,
+       platf::pix_fmt_e::p010,
+       platf::pix_fmt_e::ayuv,
+       platf::pix_fmt_e::yuv444p16
+     ),
+     {
+       {},  // Common options
+       {},  // SDR-specific options
+       {},  // HDR-specific options
+       {},  // YUV444 SDR-specific options
+       {},  // YUV444 HDR-specific options
+       {},  // Fallback options
+       "av1_nvenc"s,
+       {},  // capabilities
+     },
+     {
+       {},  // Common options
+       {},  // SDR-specific options
+       {},  // HDR-specific options
+       {},  // YUV444 SDR-specific options
+@@ -1573,311 +1574,324 @@
+   void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
+     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
+     const auto output_name {display_device::map_output_name(config::video.output_name)};
+     std::string current_display_name;
+ 
+     // If we have a current display index, let's start with that
+     if (current_display_index >= 0 && current_display_index < display_names.size()) {
+       current_display_name = display_names.at(current_display_index);
+     }
+ 
+     // Refresh the display names
+     auto old_display_names = std::move(display_names);
+     display_names = platf::display_names(dev_type);
+ 
+     // If we now have no displays, let's put the old display array back and fail
+     if (display_names.empty() && !old_display_names.empty()) {
+       BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
+       display_names = std::move(old_display_names);
+       return;
+     } else if (display_names.empty()) {
+       display_names.emplace_back(output_name);
+     }
+ 
+     // We now have a new display name list, so reset the index back to 0
+     current_display_index = 0;
+ 
+     // If we had a name previously, let's try to find it in the new list
+     if (!current_display_name.empty()) {
+       for (int x = 0; x < display_names.size(); ++x) {
+         if (display_names[x] == current_display_name) {
+           current_display_index = x;
+           return;
+         }
+       }
+ 
+       // The old display was removed, so we'll start back at the first display again
+       BOOST_LOG(warning) << "Previous active display ["sv << current_display_name << "] is no longer present"sv;
+     } else {
+       for (int x = 0; x < display_names.size(); ++x) {
+         if (display_names[x] == output_name) {
+           current_display_index = x;
+           return;
+         }
+       }
+     }
+   }
+ 
+   static int selected_display_index(int slot, const std::vector<std::string> &names, int current) {
+ #ifdef SUNSHINE_BUILD_X11
+     if (config::video.capture == "x11" || config::video.capture == "nvfbc") {
+       const auto name = platf::x11::display_slot_name(slot);
+       const auto match = std::ranges::find(names, name);
+       return !name.empty() && match != names.end() ? static_cast<int>(match - names.begin()) : current;
+     }
+ #endif
+     return std::clamp(slot, 0, static_cast<int>(names.size()) - 1);
+   }
+ 
+   /**
+    * @brief Run the shared display capture thread for asynchronous encoding.
+    *
+    * @param capture_ctx_queue Capture context queue.
+    * @param display_wp Weak pointer holder for the active display.
+    * @param reinit_event Signal raised while the display is being reinitialized.
+    * @param encoder Selected encoder.
+    */
+   void captureThread(
+     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
+     sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
+     safe::signal_t &reinit_event,
+     const encoder_t &encoder
+   ) {
+     std::vector<capture_ctx_t> capture_ctxs;
+ 
+     auto fg = util::fail_guard([&]() {
+       capture_ctx_queue->stop();
+ 
+       // Stop all sessions listening to this thread
+       for (auto &capture_ctx : capture_ctxs) {
+         capture_ctx.images->stop();
++        if (capture_ctx.startup) capture_ctx.startup->stop();
+       }
+       for (auto &capture_ctx : capture_ctx_queue->unsafe()) {
+         capture_ctx.images->stop();
++        if (capture_ctx.startup) capture_ctx.startup->stop();
+       }
+     });
+ 
+     auto switch_display_event = mail::man->event<int>(mail::switch_display);
+ 
+     // Wait for the initial capture context or a request to stop the queue
+     auto initial_capture_ctx = capture_ctx_queue->pop();
+     if (!initial_capture_ctx) {
+       return;
+     }
+     capture_ctxs.emplace_back(std::move(*initial_capture_ctx));
+ 
+     // Get all the monitor names now, rather than at boot, to
+     // get the most up-to-date list available monitors
+     std::vector<std::string> display_names;
+     int display_p = -1;
+     refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+     if (!disp) {
+       return;
+     }
+-    display_wp = disp;
++    // This owner has not published a display, allocated a pool or entered capture().
++    // The encoder prepares on its own thread and explicitly acknowledges release on failure.
++    auto &initial = capture_ctxs.front();
++    if (!media_startup::prepare_capture(disp, *initial.startup, initial.config,
++          [&] { return capture_ctxs.size() == 1 && !capture_ctx_queue->peek(); },
++          [&] { return capture_ctx_queue->running() && initial.images->running(); },
++          [&](const auto &ready) { display_wp = ready; })) {
++      BOOST_LOG(error) << "FARLOOM_DRI3 startup_terminal=1 no_capture_publication=1";
++      return;
++    }
+ 
+     constexpr auto capture_buffer_size = 12;
+     std::list<std::shared_ptr<platf::img_t>> imgs(capture_buffer_size);
+ 
+     std::vector<std::optional<std::chrono::steady_clock::time_point>> imgs_used_timestamps;
+     const std::chrono::seconds trim_timeot = 3s;
+     auto trim_imgs = [&]() {
+       // count allocated and used within current pool
+       size_t allocated_count = 0;
+       size_t used_count = 0;
+       for (const auto &img : imgs) {
+         if (img) {
+           allocated_count += 1;
+           if (img.use_count() > 1) {
+             used_count += 1;
+           }
+         }
+       }
+ 
+       // remember the timestamp of currently used count
+       const auto now = std::chrono::steady_clock::now();
+       if (imgs_used_timestamps.size() <= used_count) {
+         imgs_used_timestamps.resize(used_count + 1);
+       }
+       imgs_used_timestamps[used_count] = now;
+ 
+       // decide whether to trim allocated unused above the currently used count
+       // based on last used timestamp and universal timeout
+       size_t trim_target = used_count;
+       for (size_t i = used_count; i < imgs_used_timestamps.size(); i++) {
+         if (imgs_used_timestamps[i] && now - *imgs_used_timestamps[i] < trim_timeot) {
+           trim_target = i;
+         }
+       }
+ 
+       // trim allocated unused above the newly decided trim target
+       if (allocated_count > trim_target) {
+         size_t to_trim = allocated_count - trim_target;
+         // prioritize trimming least recently used
+         for (auto it = imgs.rbegin(); it != imgs.rend(); it++) {
+           auto &img = *it;
+           if (img && img.use_count() == 1) {
+             img.reset();
+             to_trim -= 1;
+             if (to_trim == 0) {
+               break;
+             }
+           }
+         }
+         // forget timestamps that no longer relevant
+         imgs_used_timestamps.resize(trim_target + 1);
+       }
+     };
+ 
+     auto pull_free_image_callback = [&](std::shared_ptr<platf::img_t> &img_out) -> bool {
+       img_out.reset();
+       while (capture_ctx_queue->running()) {
+         // pick first allocated but unused
+         for (auto it = imgs.begin(); it != imgs.end(); it++) {
+           if (*it && it->use_count() == 1) {
+             img_out = *it;
+             if (it != imgs.begin()) {
+               // move image to the front of the list to prioritize its reusal
+               imgs.erase(it);
+               imgs.push_front(img_out);
+             }
+             break;
+           }
+         }
+         // otherwise pick first unallocated
+         if (!img_out) {
+           for (auto it = imgs.begin(); it != imgs.end(); it++) {
+             if (!*it) {
+               // allocate image
+               *it = disp->alloc_img();
+               img_out = *it;
+               if (it != imgs.begin()) {
+                 // move image to the front of the list to prioritize its reusal
+                 imgs.erase(it);
+                 imgs.push_front(img_out);
+               }
+               break;
+             }
+           }
+         }
+         if (img_out) {
+           // trim allocated but unused portion of the pool based on timeouts
+           trim_imgs();
+           img_out->frame_timestamp.reset();
+           return true;
+         } else {
+           // sleep and retry if image pool is full
+           std::this_thread::sleep_for(1ms);
+         }
+       }
+       return false;
+     };
+ 
+     // Capture takes place on this thread
+     platf::set_thread_name("video::capture");
+     platf::adjust_thread_priority(platf::thread_priority_e::critical);
+ 
+     while (capture_ctx_queue->running()) {
+       bool artificial_reinit = false;
+ 
+       auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
+         KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
+           if (!capture_ctx->images->running()) {
+             capture_ctx = capture_ctxs.erase(capture_ctx);
+ 
+             continue;
+           }
+ 
+           if (frame_captured) {
+             capture_ctx->images->raise(img);
+           }
+ 
+           ++capture_ctx;
+         })
+ 
+         if (!capture_ctx_queue->running()) {
+           return false;
+         }
+ 
+         while (capture_ctx_queue->peek()) {
+-          capture_ctxs.emplace_back(std::move(*capture_ctx_queue->pop()));
++          auto next = std::move(*capture_ctx_queue->pop());
++          next.startup->bypass();  // An already-published capture never enters startup fallback.
++          capture_ctxs.emplace_back(std::move(next));
+         }
+ 
+         if (switch_display_event->peek()) {
+           artificial_reinit = true;
+           return false;
+         }
+ 
+         return true;
+       };
+ 
+       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+ 
+       if (artificial_reinit && status != platf::capture_e::error) {
+         status = platf::capture_e::reinit;
+ 
+         artificial_reinit = false;
+       }
+ 
+       switch (status) {
+         case platf::capture_e::reinit:
+           {
+             reinit_event.raise(true);
+ 
+             // Some classes of images contain references to the display --> display won't delete unless img is deleted
+             for (auto &img : imgs) {
+               img.reset();
+             }
+ 
+             // display_wp is modified in this thread only
+             // Wait for the other shared_ptr's of display to be destroyed.
+             // New displays will only be created in this thread.
+             while (display_wp->use_count() != 1) {
+               // Free images that weren't consumed by the encoders. These can reference the display and prevent
+               // the ref count from reaching 1. We do this here rather than on the encoder thread to avoid race
+               // conditions where the encoding loop might free a good frame after reinitializing if we capture
+               // a new frame here before the encoder has finished reinitializing.
+               KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
+                 if (!capture_ctx->images->running()) {
+                   capture_ctx = capture_ctxs.erase(capture_ctx);
+                   continue;
+                 }
+ 
+                 while (capture_ctx->images->try_pop()) {
+                 }
+ 
+                 ++capture_ctx;
+               });
+ 
+               std::this_thread::sleep_for(20ms);
+             }
+ 
+             while (capture_ctx_queue->running()) {
+               // Release the display before reenumerating displays, since some capture backends
+               // only support a single display session per device/application.
+               disp.reset();
+ 
+               // Refresh display names since a display removal might have caused the reinitialization
+               refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+ 
+               // Process any pending display switch with the new list of displays
+               if (switch_display_event->peek()) {
+                 display_p = selected_display_index(*switch_display_event->pop(), display_names, display_p);
+               }
+ 
+               // reset_display() will sleep between retries
+               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+               if (disp) {
+                 break;
+               }
+             }
+             if (!disp) {
+               return;
+             }
+ 
+             display_wp = disp;
+ 
+             reinit_event.reset();
+             continue;
+           }
+         case platf::capture_e::error:
+@@ -2016,670 +2030,705 @@
+       packet->channel_data = channel_data;
+       packet->encoder_bitrate_kbps = static_cast<int>(ctx->bit_rate / 1000);
+       packets->raise(std::move(packet));
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+       if (stages) {
+         stages->codec.publish_api.add(stage_clock::now() - received);
+       }
+ #endif
+     }
+ 
+     return 0;
+   }
+ 
+   /**
+    * @brief Encode one frame through NVENC and queue the resulting packet.
+    *
+    * @param frame_nr Monotonic frame index assigned by the video pipeline.
+    * @param session Active NVENC encoder session.
+    * @param packets Output queue that receives the encoded packet.
+    * @param channel_data Platform or protocol state attached to the packet.
+    * @param frame_timestamp Capture timestamp associated with the encoded frame.
+    * @return 0 when packets are queued; nonzero when NVENC encoding fails.
+    */
+   int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+     auto encoded_frame = session.encode_frame(frame_nr);
+     if (encoded_frame.data.empty()) {
+       BOOST_LOG(error) << "NvENC returned empty packet";
+       return -1;
+     }
+ 
+     if (frame_nr != encoded_frame.frame_index) {
+       BOOST_LOG(error) << "NvENC frame index mismatch " << frame_nr << " " << encoded_frame.frame_index;
+     }
+ 
+     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
+     packet->channel_data = channel_data;
+     packet->after_ref_frame_invalidation = encoded_frame.after_ref_frame_invalidation;
+     packet->frame_timestamp = frame_timestamp;
+     packets->raise(std::move(packet));
+ 
+     return 0;
+   }
+ 
+   /**
+    * @brief Encode one captured frame and queue packets for transmission.
+    *
+    * @param frame_nr Frame nr.
+    * @param session Active streaming or pairing session for the request.
+    * @param packets Packets queued or emitted by the stream.
+    * @param channel_data Channel data.
+    * @param frame_timestamp Frame timestamp.
+    * @return 0 when the frame is encoded and queued; nonzero on encoder failure.
+    */
+   int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
+       return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp);
+     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
+       return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp);
+     }
+ 
+     return -1;
+   }
+ 
+   /**
+    * @brief Create an AVCodec encode session.
+    *
+    * @param disp Display being encoded.
+    * @param encoder Selected encoder.
+    * @param config Video configuration.
+    * @param width Encoded frame width.
+    * @param height Encoded frame height.
+    * @param encode_device AVCodec encode device.
+    * @return AVCodec encode session, or nullptr on failure.
+    */
+   std::unique_ptr<avcodec_encode_session_t> make_avcodec_encode_session(
+     platf::display_t *disp,
+     const encoder_t &encoder,
+     const config_t &config,
+     int width,
+     int height,
+-    std::unique_ptr<platf::avcodec_encode_device_t> encode_device
++    std::unique_ptr<platf::avcodec_encode_device_t> encode_device,
++    media_startup::result_t *startup_result = nullptr
+   ) {
++    const bool strict_startup = startup_result || disp->startup_mode() != media_startup::mode_e::disabled;
++    auto startup_phase = media_startup::phase_e::device;
++    bool opaque_resources = false;
++    avcodec_ctx_t ctx;
++    avcodec_frame_t frame;
++    avcodec_buffer_t encoding_stream_context, derived_context, frame_ref;
++    std::unique_ptr<platf::avcodec_encode_device_t> encode_device_final;
++    // All possibly partial hardware owners live outside the guard. No scope-local
++    // FFmpeg deleter may run first and be mistaken for a successful GPU cleanup.
++    auto startup_failure = util::fail_guard([&] {
++      if (!strict_startup) return;
++      auto failed = media_startup::fail_preparation(startup_phase, opaque_resources, encode_device, encode_device_final, [] {
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++        cuda::quarantine_x11_dri3_startup();
++#endif
++      }, ctx, frame, encoding_stream_context, derived_context, frame_ref);
++      if (startup_result) *startup_result = std::move(failed);
++    });
+     auto platform_formats = dynamic_cast<const encoder_platform_formats_avcodec *>(encoder.platform_formats.get());
+     if (!platform_formats) {
+       return nullptr;
+     }
+ 
+     bool hardware = platform_formats->avcodec_base_dev_type != AV_HWDEVICE_TYPE_NONE;
+ 
+     auto &video_format = encoder.codec_from_config(config);
+     if (!video_format[encoder_t::PASSED] || !disp->is_codec_supported(video_format.name, config)) {
+       BOOST_LOG(error) << encoder.name << ": "sv << video_format.name << " mode not supported"sv;
+       return nullptr;
+     }
+ 
+     if (config.chromaSamplingType == 1) {
+       if (!video_format[encoder_t::YUV444]) {
+         BOOST_LOG(error) << video_format.name << ": YUV 4:4:4 not supported"sv;
+         return nullptr;
+       }
+ 
+       if (config.dynamicRange && !video_format[encoder_t::DYNAMIC_RANGE_YUV444]) {
+         BOOST_LOG(error) << video_format.name << ": YUV 4:4:4 dynamic range not supported"sv;
+         return nullptr;
+       }
+ 
+     } else {
+       if (config.dynamicRange && !video_format[encoder_t::DYNAMIC_RANGE]) {
+         BOOST_LOG(error) << video_format.name << ": dynamic range not supported"sv;
+         return nullptr;
+       }
+     }
+ 
+     auto codec = avcodec_find_encoder_by_name(video_format.name.c_str());
+     if (!codec) {
+       BOOST_LOG(error) << "Couldn't open ["sv << video_format.name << ']';
+ 
+       return nullptr;
+     }
+ 
+     auto colorspace = encode_device->colorspace;
+     auto sw_fmt = (colorspace.bit_depth == 8 && config.chromaSamplingType == 0)  ? platform_formats->avcodec_pix_fmt_8bit :
+                   (colorspace.bit_depth == 8 && config.chromaSamplingType == 1)  ? platform_formats->avcodec_pix_fmt_yuv444_8bit :
+                   (colorspace.bit_depth == 10 && config.chromaSamplingType == 0) ? platform_formats->avcodec_pix_fmt_10bit :
+                   (colorspace.bit_depth == 10 && config.chromaSamplingType == 1) ? platform_formats->avcodec_pix_fmt_yuv444_10bit :
+                                                                                    AV_PIX_FMT_NONE;
+ 
+     // Allow up to 1 retry to apply the set of fallback options.
+     //
+     // Note: If we later end up needing multiple sets of
+     // fallback options, we may need to allow more retries
+     // to try applying each set.
+-    avcodec_ctx_t ctx;
+     for (int retries = 0; retries < 2; retries++) {
+       ctx.reset(avcodec_alloc_context3(codec));
++      if (!ctx) return nullptr;
+       ctx->width = config.width;
+       ctx->height = config.height;
+       const AVRational fps = video::framerate_to_rational(config);
+       ctx->framerate = fps;
+       ctx->time_base = AVRational {fps.den, fps.num};
+ 
+       switch (config.videoFormat) {
+         case 0:
+           // 10-bit h264 encoding is not supported by our streaming protocol
+           assert(!config.dynamicRange);
+           ctx->profile = select_h264_profile(video_format.name, config, config::video.amd.amd_coder);
+           break;
+ 
+         case 1:
+           if (config.chromaSamplingType == 1) {
+             // HEVC uses the same RExt profile for both 8 and 10 bit YUV 4:4:4 encoding
+             ctx->profile = AV_PROFILE_HEVC_REXT;
+           } else {
+             ctx->profile = config.dynamicRange ? AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_HEVC_MAIN;
+           }
+           break;
+ 
+         case 2:
+           // AV1 supports both 8 and 10 bit encoding with the same Main profile
+           // but YUV 4:4:4 sampling requires High profile
+           ctx->profile = (config.chromaSamplingType == 1) ? AV_PROFILE_AV1_HIGH : AV_PROFILE_AV1_MAIN;
+           break;
+       }
+ 
+       // B-frames delay decoder output, so never use them
+       ctx->max_b_frames = 0;
+ 
+       // Use an infinite GOP length since I-frames are generated on demand
+       // Exception: encoders with FIXED_GOP_SIZE flag don't support on-demand IDR
+       if (encoder.flags & FIXED_GOP_SIZE) {
+         // Fixed GOP for encoders that don't support on-demand IDR (e.g. Media Foundation)
+         ctx->gop_size = 120;  // ~2 seconds at 60 FPS - larger to reduce oversized IDR frame frequency
+         ctx->keyint_min = 120;
+       } else {
+         ctx->gop_size = encoder.flags & LIMITED_GOP_SIZE ?
+                           std::numeric_limits<std::int16_t>::max() :
+                           std::numeric_limits<int>::max();
+         ctx->keyint_min = std::numeric_limits<int>::max();
+       }
+ 
+       // Some client decoders have limits on the number of reference frames
+       if (config.numRefFrames) {
+         if (video_format[encoder_t::REF_FRAMES_RESTRICT]) {
+           ctx->refs = config.numRefFrames;
+         } else {
+           BOOST_LOG(warning) << "Client requested reference frame limit, but encoder doesn't support it!"sv;
+         }
+       }
+ 
+       // We forcefully reset the flags to avoid clash on reuse of AVCodecContext
+       ctx->flags = 0;
+       ctx->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY;
+ 
+       ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+ 
+       auto avcodec_colorspace = avcodec_colorspace_from_sunshine_colorspace(colorspace);
+ 
+       ctx->color_range = avcodec_colorspace.range;
+       ctx->color_primaries = avcodec_colorspace.primaries;
+       ctx->color_trc = avcodec_colorspace.transfer_function;
+       ctx->colorspace = avcodec_colorspace.matrix;
+ 
+       // Used by cbs::make_sps_hevc
+       ctx->sw_pix_fmt = sw_fmt;
+ 
+       if (hardware) {
+-        avcodec_buffer_t encoding_stream_context;
+-
++        startup_phase = media_startup::phase_e::hardware_context;
++        opaque_resources = true;
+         ctx->pix_fmt = platform_formats->avcodec_dev_pix_fmt;
+ 
+         // Create the base hwdevice context
+         auto buf_or_error = platform_formats->init_avcodec_hardware_input_buffer(encode_device.get());
+         if (buf_or_error.has_right()) {
+           return nullptr;
+         }
+         encoding_stream_context = std::move(buf_or_error.left());
+ 
+         // If this encoder requires derivation from the base, derive the desired type
+         if (platform_formats->avcodec_derived_dev_type != AV_HWDEVICE_TYPE_NONE) {
+-          avcodec_buffer_t derived_context;
+-
+           // Allow the hwdevice to prepare for this type of context to be derived
+           if (encode_device->prepare_to_derive_context(platform_formats->avcodec_derived_dev_type)) {
+             return nullptr;
+           }
+ 
+           auto err = av_hwdevice_ctx_create_derived(&derived_context, platform_formats->avcodec_derived_dev_type, encoding_stream_context.get(), 0);
+           if (err) {
+             char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
+             BOOST_LOG(error) << "Failed to derive device context: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, err);
+ 
+             return nullptr;
+           }
+ 
+           encoding_stream_context = std::move(derived_context);
+         }
+ 
+         // Initialize avcodec hardware frames
+         {
+-          avcodec_buffer_t frame_ref {av_hwframe_ctx_alloc(encoding_stream_context.get())};
++          startup_phase = media_startup::phase_e::frames;
++          frame_ref.reset(av_hwframe_ctx_alloc(encoding_stream_context.get()));
++          if (!frame_ref) return nullptr;
+ 
+           auto frame_ctx = (AVHWFramesContext *) frame_ref->data;
+           frame_ctx->format = ctx->pix_fmt;
+           frame_ctx->sw_format = sw_fmt;
+           frame_ctx->height = ctx->height;
+           frame_ctx->width = ctx->width;
+           frame_ctx->initial_pool_size = 0;
+ 
+           // Allow the hwdevice to modify hwframe context parameters
+           encode_device->init_hwframes(frame_ctx);
+ 
+           if (auto err = av_hwframe_ctx_init(frame_ref.get()); err < 0) {
+             return nullptr;
+           }
+ 
+           ctx->hw_frames_ctx = av_buffer_ref(frame_ref.get());
++          if (!ctx->hw_frames_ctx) return nullptr;
+         }
+ 
+         ctx->slices = config.slicesPerFrame;
+       } else /* software */ {
+         ctx->pix_fmt = sw_fmt;
+ 
+         // Clients will request for the fewest slices per frame to get the
+         // most efficient encode, but we may want to provide more slices than
+         // requested to ensure we have enough parallelism for good performance.
+         ctx->slices = std::max(config.slicesPerFrame, config::video.min_threads);
+       }
+ 
+       if (encoder.flags & SINGLE_SLICE_ONLY) {
+         ctx->slices = 1;
+       }
+ 
+       ctx->thread_type = FF_THREAD_SLICE;
+       ctx->thread_count = ctx->slices;
+ 
+       AVDictionary *options {nullptr};
+       auto handle_option = [&options, &config](const encoder_t::option_t &option) {
+         std::visit(
+           util::overloaded {
+             [&](int v) {
+               av_dict_set_int(&options, option.name.c_str(), v, 0);
+             },
+             [&](int *v) {
+               av_dict_set_int(&options, option.name.c_str(), *v, 0);
+             },
+             [&](std::optional<int> *v) {
+               if (*v) {
+                 av_dict_set_int(&options, option.name.c_str(), **v, 0);
+               }
+             },
+             [&](const std::function<int()> &v) {
+               av_dict_set_int(&options, option.name.c_str(), v(), 0);
+             },
+             [&](const std::string &v) {
+               av_dict_set(&options, option.name.c_str(), v.c_str(), 0);
+             },
+             [&](std::string *v) {
+               if (!v->empty()) {
+                 av_dict_set(&options, option.name.c_str(), v->c_str(), 0);
+               }
+             },
+             [&](const std::function<const std::string(const config_t &cfg)> &v) {
+               av_dict_set(&options, option.name.c_str(), v(config).c_str(), 0);
+             }
+           },
+           option.value
+         );
+       };
+ 
+       // Apply common options, then format-specific overrides
+       for (auto &option : video_format.common_options) {
+         handle_option(option);
+       }
+       for (auto &option : (config.dynamicRange ? video_format.hdr_options : video_format.sdr_options)) {
+         handle_option(option);
+       }
+       if (config.chromaSamplingType == 1) {
+         for (auto &option : (config.dynamicRange ? video_format.hdr444_options : video_format.sdr444_options)) {
+           handle_option(option);
+         }
+       }
+       if (retries > 0) {
+         for (auto &option : video_format.fallback_options) {
+           handle_option(option);
+         }
+       }
+ 
+       auto bitrate = ((config::video.max_bitrate > 0) ? std::min(config.bitrate, config::video.max_bitrate) : config.bitrate) * 1000;
+       BOOST_LOG(info) << "Streaming bitrate is " << bitrate;
+       ctx->rc_max_rate = bitrate;
+       ctx->bit_rate = bitrate;
+ 
+       if (encoder.flags & CBR_WITH_VBR) {
+         // Ensure rc_max_bitrate != bit_rate to force VBR mode
+         ctx->bit_rate--;
+       } else {
+         ctx->rc_min_rate = bitrate;
+       }
+ 
+       if (encoder.flags & RELAXED_COMPLIANCE) {
+         ctx->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+       }
+ 
+       if (!(encoder.flags & NO_RC_BUF_LIMIT)) {
+         if (!hardware && (ctx->slices > 1 || config.videoFormat == 1)) {
+           // Use a larger rc_buffer_size for software encoding when slices are enabled,
+           // because libx264 can severely degrade quality if the buffer is too small.
+           // libx265 encounters this issue more frequently, so always scale the
+           // buffer by 1.5x for software HEVC encoding.
+           ctx->rc_buffer_size = bitrate / ((config.framerate * 10) / 15);
+         } else {
+           ctx->rc_buffer_size = bitrate / config.framerate;
+ 
+ #ifndef __APPLE__
+           if (encoder.name == "nvenc" && config::video.nv_legacy.vbv_percentage_increase > 0) {
+             ctx->rc_buffer_size += ctx->rc_buffer_size * config::video.nv_legacy.vbv_percentage_increase / 100;
+           }
+ #endif
+         }
+       }
+ 
+       // Allow the encoding device a final opportunity to set/unset or override any options
+       encode_device->init_codec_options(ctx.get(), &options);
+ 
++      startup_phase = media_startup::phase_e::codec;
++      opaque_resources = true;
+       if (auto status = avcodec_open2(ctx.get(), codec, &options)) {
+         char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
+ 
+-        if (!video_format.fallback_options.empty() && retries == 0) {
++        if (!strict_startup && !video_format.fallback_options.empty() && retries == 0) {
+           BOOST_LOG(info)
+             << "Retrying with fallback configuration options for ["sv << video_format.name << "] after error: "sv
+             << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, status);
+ 
+           continue;
+         } else {
+           BOOST_LOG(error)
+             << "Could not open codec ["sv
+             << video_format.name << "]: "sv
+             << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, status);
+ 
+           return nullptr;
+         }
+       }
+ 
+       // Successfully opened the codec
+       break;
+     }
+ 
+-    avcodec_frame_t frame {av_frame_alloc()};
++    startup_phase = media_startup::phase_e::frame_binding;
++    frame.reset(av_frame_alloc());
++    if (!frame) return nullptr;
+     frame->format = ctx->pix_fmt;
+     frame->width = ctx->width;
+     frame->height = ctx->height;
+     frame->color_range = ctx->color_range;
+     frame->color_primaries = ctx->color_primaries;
+     frame->color_trc = ctx->color_trc;
+     frame->colorspace = ctx->colorspace;
+     frame->chroma_location = ctx->chroma_sample_location;
+ 
+     // Attach HDR metadata to the AVFrame
+     if (colorspace_is_hdr(colorspace)) {
+       SS_HDR_METADATA hdr_metadata;
+       if (disp->get_hdr_metadata(hdr_metadata)) {
+         auto mdm = av_mastering_display_metadata_create_side_data(frame.get());
+ 
+         mdm->display_primaries[0][0] = av_make_q(hdr_metadata.displayPrimaries[0].x, 50000);
+         mdm->display_primaries[0][1] = av_make_q(hdr_metadata.displayPrimaries[0].y, 50000);
+         mdm->display_primaries[1][0] = av_make_q(hdr_metadata.displayPrimaries[1].x, 50000);
+         mdm->display_primaries[1][1] = av_make_q(hdr_metadata.displayPrimaries[1].y, 50000);
+         mdm->display_primaries[2][0] = av_make_q(hdr_metadata.displayPrimaries[2].x, 50000);
+         mdm->display_primaries[2][1] = av_make_q(hdr_metadata.displayPrimaries[2].y, 50000);
+ 
+         mdm->white_point[0] = av_make_q(hdr_metadata.whitePoint.x, 50000);
+         mdm->white_point[1] = av_make_q(hdr_metadata.whitePoint.y, 50000);
+ 
+         mdm->min_luminance = av_make_q(hdr_metadata.minDisplayLuminance, 10000);
+         mdm->max_luminance = av_make_q(hdr_metadata.maxDisplayLuminance, 1);
+ 
+         mdm->has_luminance = hdr_metadata.maxDisplayLuminance != 0 ? 1 : 0;
+         mdm->has_primaries = hdr_metadata.displayPrimaries[0].x != 0 ? 1 : 0;
+ 
+         if (hdr_metadata.maxContentLightLevel != 0 || hdr_metadata.maxFrameAverageLightLevel != 0) {
+           auto clm = av_content_light_metadata_create_side_data(frame.get());
+ 
+           clm->MaxCLL = hdr_metadata.maxContentLightLevel;
+           clm->MaxFALL = hdr_metadata.maxFrameAverageLightLevel;
+         }
+       } else {
+         BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
+       }
+     }
+ 
+-    std::unique_ptr<platf::avcodec_encode_device_t> encode_device_final;
+-
+     if (!encode_device->data) {
+       auto software_encode_device = std::make_unique<avcodec_software_encode_device_t>();
+ 
+       const bool tuned_mode = (width == 2560 && height == 1440 && (config.framerate == 60 || config.framerate == 120)) ||
+                               (width == 3840 && height == 2160 && (config.framerate == 60 || config.framerate == 120));
+       const bool tune_conversion = config::video.capture == "x11" && video_format.name == "hevc_nvenc" &&
+                                    sw_fmt == AV_PIX_FMT_NV12 && tuned_mode &&
+                                    config.width == width && config.height == height;
+       if (software_encode_device->init(width, height, frame.get(), sw_fmt, hardware, tune_conversion)) {
+         return nullptr;
+       }
+       software_encode_device->colorspace = colorspace;
+ 
+       encode_device_final = std::move(software_encode_device);
+     } else {
+       encode_device_final = std::move(encode_device);
+     }
+ 
+     if (encode_device_final->set_frame(frame.release(), ctx->hw_frames_ctx)) {
+       return nullptr;
+     }
+ 
+     encode_device_final->apply_colorspace();
+ 
+     auto session = std::make_unique<avcodec_encode_session_t>(
+       std::move(ctx),
+       std::move(encode_device_final),
+ 
+       // 0 ==> don't inject, 1 ==> inject for h264, 2 ==> inject for hevc
+       config.videoFormat <= 1 ? (1 - static_cast<int>(video_format[encoder_t::VUI_PARAMETERS])) * (1 + config.videoFormat) : 0
+     );
+ 
++    startup_failure.disable();
++    if (startup_result) *startup_result = media_startup::result_t::ready();
+     return session;
+   }
+ 
+   /**
+    * @brief Create NVENC encode session.
+    *
+    * @param client_config Client stream configuration negotiated for this session.
+    * @param encode_device Encode device.
+    * @return Constructed NVENC encode session object.
+    */
+   std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(const config_t &client_config, std::unique_ptr<platf::nvenc_encode_device_t> encode_device) {
+     if (!encode_device->init_encoder(client_config, encode_device->colorspace)) {
+       return nullptr;
+     }
+ 
+     return std::make_unique<nvenc_encode_session_t>(std::move(encode_device));
+   }
+ 
+   /**
+    * @brief Create encode session.
+    *
+    * @param disp Display connection or display handle.
+    * @param encoder Encoder configuration or encoder instance.
+    * @param config Configuration values to apply.
+    * @param width Frame or display width in pixels.
+    * @param height Frame or display height in pixels.
+    * @param encode_device Encode device.
+    * @return Constructed encode session object.
+    */
+-  std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
++  std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device,
++                                                        media_startup::result_t *startup_result = nullptr) {
+     if (dynamic_cast<platf::avcodec_encode_device_t *>(encode_device.get())) {
+       auto avcodec_encode_device = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(encode_device));
+-      return make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device));
++      return make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device), startup_result);
+     } else if (dynamic_cast<platf::nvenc_encode_device_t *>(encode_device.get())) {
+       auto nvenc_encode_device = boost::dynamic_pointer_cast<platf::nvenc_encode_device_t>(std::move(encode_device));
+       return make_nvenc_encode_session(config, std::move(nvenc_encode_device));
+     }
+ 
+     return nullptr;
+   }
+ 
+   /**
+    * @brief Run one encode loop for a display capture stream.
+    *
+    * @param frame_nr Frame counter updated as frames are encoded.
+    * @param mail Session mail bus.
+    * @param images Captured image event source.
+    * @param config Video configuration.
+    * @param disp Display being encoded.
+    * @param encode_device Platform encode device.
+    * @param reinit_event Signal raised while the encoder/display is reinitializing.
+    * @param encoder Selected encoder.
+    * @param channel_data Opaque channel data passed to packets.
+    */
+   encode_e encode_run(
+     int &frame_nr,  // Store progress of the frame number
+     safe::mail_t mail,
+     img_event_t images,
+     config_t config,
+     std::shared_ptr<platf::display_t> disp,
+     std::unique_ptr<platf::encode_device_t> encode_device,
+     safe::signal_t &reinit_event,
+     const encoder_t &encoder,
+     void *channel_data,
+-    int &requested_percent
++    int &requested_percent,
++    std::unique_ptr<encode_session_t> prepared_session = {}
+   ) {
+     auto shutdown_event = mail->event<bool>(mail::shutdown);
+     // A failed conversion/upload/codec operation is a terminal stream error.
+     // Signal before joining CPU work or destroying a potentially blocked driver
+     // object. Only the explicit capture reinit result permits another session.
+     const auto fail_stream = [&shutdown_event] {
+       shutdown_event->raise(true);
+       return encode_e::error;
+     };
+-    auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
++    auto session = prepared_session ? std::move(prepared_session) :
++      make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
+     if (!session) {
+       return fail_stream();
+     }
+ 
+     // FFmpeg NVENC reconfigures bitrate on the next frame without replacing
+     // the capture, decoder or transport session. Other backends stay fixed.
+     auto avcodec = dynamic_cast<avcodec_encode_session_t *>(session.get());
+     const bool live_rate = avcodec && encoder.name == "nvenc";
+     bool concurrent_encode = false;
+     auto rate_event = mail->event<int>(bitrate_mail);
+     const int64_t initial_rate = live_rate ? avcodec->avcodec_ctx->bit_rate : 0;
+     const int initial_buffer = live_rate ? avcodec->avcodec_ctx->rc_buffer_size : 0;
+     const auto apply_rate = [&] {
+       auto &codec = avcodec->avcodec_ctx;
+       codec->bit_rate = initial_rate * requested_percent / 100;
+       codec->rc_max_rate = codec->bit_rate;
+       if (codec->rc_min_rate > 0) codec->rc_min_rate = codec->bit_rate;
+       codec->rc_buffer_size = initial_buffer * requested_percent / 100;
+       session->request_idr_frame();
+       BOOST_LOG(info) << "FarLoom live bitrate: percent=" << requested_percent
+                       << " encoder_kbps=" << codec->bit_rate / 1000;
+     };
+     if (live_rate) apply_rate();
+ 
+     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
+     // we will complete the encoder teardown in a separate thread if supported.
+     // This will move expensive processing off the encoder thread to allow us
+     // to restart encoding as soon as possible. For cases where the NVENC driver
+     // hang occurs, this thread may probably never exit, but it will allow
+     // streaming to continue without requiring a full restart of Sunshine.
+     auto fail_guard = util::fail_guard([&encoder, &session] {
+       if (session && (encoder.flags & ASYNC_TEARDOWN)) {
+         std::jthread encoder_teardown_thread {[session = std::move(session)]() mutable {
+           BOOST_LOG(info) << "Starting async encoder teardown";
+           session.reset();
+           BOOST_LOG(info) << "Async encoder teardown complete";
+         }};
+         encoder_teardown_thread.detach();
+       }
+     });
+ 
+     // set max frame time based on client-requested target framerate.
+     double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ? config::video.minimum_fps_target : (config.framerate / 2);
+     std::chrono::duration<double, std::milli> max_frametime {1000.0 / minimum_fps_target};
+     BOOST_LOG(info) << "Minimum FPS target set to ~"sv << minimum_fps_target << "fps ("sv << max_frametime.count() << "ms)"sv;
+ 
+     auto packets = mail::man->queue<packet_t>(mail::video_packets);
+     auto idr_events = mail->event<bool>(mail::idr);
+     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+ 
+-    {
++    if (disp->startup_mode() != media_startup::mode_e::disabled) {
++      // Only the capture owner may allocate/snapshot a DRI3 image. The inherited
++      // X11 dummy_img() calls snapshot(), which would race that owner on this thread.
++      auto first = media_startup::first_image([&](auto wait) { return images->pop(wait); }, [&] {
++        return !shutdown_event->peek() && images->running() && !reinit_event.peek();
++      });
++      if (reinit_event.peek()) return encode_e::reinit;
++      if (!first || session->convert(*first)) return fail_stream();
++    } else {
+       // Load a dummy image into the AVFrame to ensure we have something to encode
+       // even if we timeout waiting on the first frame. This is a relatively large
+       // allocation which can be freed immediately after convert(), so we do this
+       // in a separate scope.
+       auto dummy_img = disp->alloc_img();
+       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
+         return fail_stream();
+       }
+     }
+ 
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+     using stage_clock = farloom_host_stages::clock;
+     std::optional<farloom_host_stages::encoder_windows> stage_windows;
+     if (live_rate && farloom_host_stages::enabled() &&
+         farloom_host_stages::target(config.width, config.height, config.framerate, config.dynamicRange, config.chromaSamplingType) &&
+         farloom_host_stages::capture_selected(*disp)) {
+       auto &windows = stage_windows.emplace();
+       windows.convert.start = windows.codec.start = windows.handoff.start = stage_clock::now();
+       farloom_host_stages::active_encoder = &windows;
+     }
+     auto reset_stages = util::fail_guard([] {
+       farloom_host_stages::active_encoder = nullptr;
+     });
+ 
+     std::unique_ptr<cuda::x11_upload_pipeline_t> overlap;
+     if (live_rate && config.videoFormat == 1 && disp->width == config.width && disp->height == config.height &&
+         farloom_host_stages::target(config.width, config.height, config.framerate, config.dynamicRange, config.chromaSamplingType)) {
+       overlap = cuda::start_x11_upload_pipeline(*avcodec->device, images);
+     }
+     const auto close_overlap = [&] {
+       if (!overlap) {
+         return true;
+       }
+       const bool drained = overlap->stop();
+       const bool healthy = !overlap->failed();
+       if (!drained) {
+         overlap.release();
+         session.release();
+       } else {
+         overlap.reset();
+       }
+       return drained && healthy;
+     };
+     auto stop_overlap = util::fail_guard([&] { close_overlap(); });
+ 
+     /** @brief A frame stays immutable until its only encode operation completes. */
+     struct encode_job_t {
+       AVFrame *frame;  ///< One of two independently allocated NV12 surfaces.
+       int number;  ///< Stream frame number, in submission order.
+       int percent;  ///< Target acknowledged only after this operation succeeds.
+       std::optional<std::chrono::steady_clock::time_point> timestamp;  ///< Source capture time.
+     };
+     using encode_worker_t = cuda::dri3_encode_worker_t<encode_job_t, std::function<bool(const encode_job_t &)>>;
+     std::unique_ptr<encode_worker_t> encode_worker;
+     AVFrame *second_frame = nullptr;
+     AVFrame *primary_frame = avcodec ? avcodec->device->frame : nullptr;
+     AVFrame *last_submitted_frame = primary_frame;
+     int64_t encode_started_ns = 0, encode_finished_ns = 0;
+     uint64_t parallel_conversions = 0, encode_completed = 0;
+     if (live_rate && config.videoFormat == 1 && config.framerate == 120 &&
+         config.width == 3840 && config.height == 2160 &&
+         cuda::x11_dri3_concurrent_encode(avcodec->device.get())) {
+       avcodec->concurrent_frame.reset(av_frame_alloc());
+       second_frame = avcodec->concurrent_frame.get();
+       if (!second_frame || !avcodec->avcodec_ctx->hw_frames_ctx ||
+           av_hwframe_get_buffer(avcodec->avcodec_ctx->hw_frames_ctx, second_frame, 0) < 0 ||
+           av_frame_copy_props(second_frame, primary_frame) < 0 ||
+           second_frame->data[0] == primary_frame->data[0]) return fail_stream();
+       try {
+         encode_worker = std::make_unique<encode_worker_t>([&](const encode_job_t &job) {
+           farloom_host_stages::active_encoder = stage_windows ? &*stage_windows : nullptr;
+           auto reset = util::fail_guard([] { farloom_host_stages::active_encoder = nullptr; });
+           encode_started_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+             stage_clock::now().time_since_epoch()).count();
+           const auto status = encode_avcodec(job.number, *avcodec, packets, channel_data, job.timestamp, job.frame);
+           encode_finished_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+             stage_clock::now().time_since_epoch()).count();
+           if (status) { shutdown_event->raise(true); return false; }
+           ++encode_completed;
+           encoder_kbps.store(static_cast<int>(avcodec->avcodec_ctx->bit_rate / 1000), std::memory_order_release);
+@@ -2915,160 +2964,176 @@
+ 
+     return input::touch_port_t {
+       {
+         display->offset_x,
+         display->offset_y,
+         config.width,
+         config.height,
+         display->logical_width,
+         display->logical_height,
+       },
+       display->env_width,
+       display->env_height,
+       offsetX,
+       offsetY,
+       1.0f / scalar,
+       scalar_tpcoords,
+       display_env_logical_width,
+       display_env_logical_height
+     };
+   }
+ 
+   /**
+    * @brief Create encode device.
+    *
+    * @param disp Display connection or display handle.
+    * @param encoder Encoder configuration or encoder instance.
+    * @param config Configuration values to apply.
+    * @return Constructed encode device object.
+    */
+   std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &config) {
+     std::unique_ptr<platf::encode_device_t> result;
+ 
+     auto colorspace = colorspace_from_client_config(config, disp.is_hdr());
+ 
+     platf::pix_fmt_e pix_fmt;
+     if (config.chromaSamplingType == 1) {
+       // YUV 4:4:4
+       if (!(encoder.flags & YUV444_SUPPORT)) {
+         // Encoder can't support YUV 4:4:4 regardless of hardware capabilities
+         return {};
+       }
+       pix_fmt = (colorspace.bit_depth == 10) ?
+                   encoder.platform_formats->pix_fmt_yuv444_10bit :
+                   encoder.platform_formats->pix_fmt_yuv444_8bit;
+     } else {
+       // YUV 4:2:0
+       pix_fmt = (colorspace.bit_depth == 10) ?
+                   encoder.platform_formats->pix_fmt_10bit :
+                   encoder.platform_formats->pix_fmt_8bit;
+     }
+ 
+     {
+       auto encoder_name = encoder.codec_from_config(config).name;
+ 
+       BOOST_LOG(info) << "Creating encoder " << logging::bracket(encoder_name);
+ 
+       auto color_coding = colorspace.colorspace == colorspace_e::bt2020    ? "HDR (Rec. 2020 + SMPTE 2084 PQ)" :
+                           colorspace.colorspace == colorspace_e::rec601    ? "SDR (Rec. 601)" :
+                           colorspace.colorspace == colorspace_e::rec709    ? "SDR (Rec. 709)" :
+                           colorspace.colorspace == colorspace_e::bt2020sdr ? "SDR (Rec. 2020)" :
+                                                                              "unknown";
+ 
+       BOOST_LOG(info) << "Color coding: " << color_coding;
+       BOOST_LOG(info) << "Color depth: " << colorspace.bit_depth << "-bit";
+       BOOST_LOG(info) << "Color range: " << (colorspace.full_range ? "JPEG" : "MPEG");
+     }
+ 
+     if (dynamic_cast<const encoder_platform_formats_avcodec *>(encoder.platform_formats.get())) {
+       result = disp.make_avcodec_encode_device(pix_fmt);
+     } else if (dynamic_cast<const encoder_platform_formats_nvenc *>(encoder.platform_formats.get())) {
+       result = disp.make_nvenc_encode_device(pix_fmt);
+     }
+ 
+     if (result) {
+       result->colorspace = colorspace;
+     }
+ 
+     return result;
+   }
+ 
++  /** @brief Prepare the actual production session while capture remains unpublished. */
++  std::pair<std::unique_ptr<encode_session_t>, media_startup::result_t> prepare_startup_session(
++      platf::display_t &display, const encoder_t &encoder, const config_t &config) {
++    auto result = media_startup::result_t::failed(media_startup::phase_e::device, media_startup::cleanup_e::unknown, true);
++    auto device = make_encode_device(display, encoder, config);
++    if (!device) {
++      result.cleanup = display.take_startup_device_cleanup();
++      BOOST_LOG(error) << "FARLOOM_DRI3 prepare_failed phase=device cleanup=" << int(result.cleanup.status());
++      return {std::unique_ptr<encode_session_t> {}, std::move(result)};
++    }
++    auto session = make_encode_session(&display, encoder, config, display.width, display.height, std::move(device), &result);
++    if (!session) BOOST_LOG(error) << "FARLOOM_DRI3 prepare_failed phase=" << int(result.phase)
++                                  << " cleanup=" << int(result.cleanup.status());
++    return {std::move(session), std::move(result)};
++  }
++
+   /**
+    * @brief Create synced session.
+    *
+    * @param disp Display connection or display handle.
+    * @param encoder Encoder configuration or encoder instance.
+    * @param img Image or frame object to read from or populate.
+    * @param ctx Native context object used by the operation or callback.
+    * @return Constructed synced session object.
+    */
+   std::optional<sync_session_t> make_synced_session(platf::display_t *disp, const encoder_t &encoder, platf::img_t &img, sync_session_ctx_t &ctx) {
+     sync_session_t encode_session;
+ 
+     encode_session.ctx = &ctx;
+ 
+     auto encode_device = make_encode_device(*disp, encoder, ctx.config);
+     if (!encode_device) {
+       return std::nullopt;
+     }
+ 
+     // absolute mouse coordinates require that the dimensions of the screen are known
+     ctx.touch_port_events->raise(make_port(disp, ctx.config));
+ 
+     // Update client with our current HDR display state
+     hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
+     if (colorspace_is_hdr(encode_device->colorspace)) {
+       if (disp->get_hdr_metadata(hdr_info->metadata)) {
+         hdr_info->enabled = true;
+       } else {
+         BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
+       }
+     }
+     ctx.hdr_events->raise(std::move(hdr_info));
+ 
+     auto session = make_encode_session(disp, encoder, ctx.config, img.width, img.height, std::move(encode_device));
+     if (!session) {
+       return std::nullopt;
+     }
+ 
+     // Load the initial image to prepare for encoding
+     if (session->convert(img)) {
+       BOOST_LOG(error) << "Could not convert initial image"sv;
+       return std::nullopt;
+     }
+ 
+     encode_session.session = std::move(session);
+     confirm_capture_output(*disp);
+ 
+     return encode_session;
+   }
+ 
+   /**
+    * @brief Run synchronized capture and encoding.
+    *
+    * @param synced_session_ctxs Active synchronized session contexts.
+    * @param encode_session_ctx_queue Pending synchronized session context queue.
+    * @param display_names Cached display names.
+    * @param display_p Active display index.
+    * @return Encoder loop result.
+    */
+   encode_e encode_run_sync(
+     std::vector<std::unique_ptr<sync_session_ctx_t>> &synced_session_ctxs,
+     encode_session_ctx_queue_t &encode_session_ctx_queue,
+     std::vector<std::string> &display_names,
+     int &display_p
+   ) {
+     const auto &encoder = *chosen_encoder;
+ 
+     std::shared_ptr<platf::display_t> disp;
+ 
+     auto switch_display_event = mail::man->event<int>(mail::switch_display);
+ 
+     if (synced_session_ctxs.empty()) {
+       auto ctx = encode_session_ctx_queue.pop();
+       if (!ctx) {
+         return encode_e::ok;
+       }
+ 
+       synced_session_ctxs.emplace_back(std::make_unique<sync_session_ctx_t>(std::move(*ctx)));
+     }
+ 
+@@ -3182,229 +3247,239 @@
+         return true;
+       };
+ 
+       auto pull_free_image_callback = [&img](std::shared_ptr<platf::img_t> &img_out) -> bool {
+         img_out = img;
+         img_out->frame_timestamp.reset();
+         return true;
+       };
+ 
+       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+       switch (status) {
+         case platf::capture_e::reinit:
+         case platf::capture_e::error:
+         case platf::capture_e::ok:
+         case platf::capture_e::timeout:
+         case platf::capture_e::interrupted:
+           return ec != platf::capture_e::ok ? ec : status;
+       }
+     }
+ 
+     return encode_e::ok;
+   }
+ 
+   /**
+    * @brief Run synchronous capture and encode work on the capture thread.
+    */
+   void captureThreadSync() {
+     auto ref = capture_thread_sync.ref();
+ 
+     std::vector<std::unique_ptr<sync_session_ctx_t>> synced_session_ctxs;
+ 
+     auto &ctx = ref->encode_session_ctx_queue;
+     auto lg = util::fail_guard([&]() {
+       ctx.stop();
+ 
+       for (auto &ctx : synced_session_ctxs) {
+         ctx->shutdown_event->raise(true);
+         ctx->join_event->raise(true);
+       }
+ 
+       for (auto &ctx : ctx.unsafe()) {
+         ctx.shutdown_event->raise(true);
+         ctx.join_event->raise(true);
+       }
+     });
+ 
+     // Encoding and capture takes place on this thread
+     platf::set_thread_name("video::capture_sync");
+     platf::adjust_thread_priority(platf::thread_priority_e::high);
+ 
+     std::vector<std::string> display_names;
+     int display_p = -1;
+     while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p) == encode_e::reinit) {}
+   }
+ 
+   /**
+    * @brief Capture and encode video using the asynchronous capture thread.
+    *
+    * @param mail Session mail bus.
+    * @param config Video configuration.
+    * @param channel_data Opaque channel data passed to packets.
+    */
+   void capture_async(
+     safe::mail_t mail,
+     config_t &config,
+     void *channel_data
+   ) {
+     auto shutdown_event = mail->event<bool>(mail::shutdown);
+ 
+     auto images = std::make_shared<img_event_t::element_type>();
+     auto lg = util::fail_guard([&]() {
+       images->stop();
+       shutdown_event->raise(true);
+     });
+ 
+     auto ref = capture_thread_async.ref();
+     if (!ref) {
+       return;
+     }
+ 
+-    ref->capture_ctx_queue->raise(capture_ctx_t {images, config});
++    auto startup = std::make_shared<media_startup::gate_t<platf::display_t>>();
++    auto stop_startup = util::fail_guard([&] { startup->stop(); });
++    ref->capture_ctx_queue->raise(capture_ctx_t {images, config, startup});
+ 
+     if (!ref->capture_ctx_queue->running()) {
+       return;
+     }
++
++    auto prepared = media_startup::prepare_encoder<platf::display_t, encode_session_t>(*startup,
++      [&](platf::display_t &display) { return prepare_startup_session(display, *ref->encoder_p, config); },
++      [&] { return !shutdown_event->peek() && images->running() && ref->capture_ctx_queue->running(); });
++    if (!prepared.bypass && !prepared.session) return;
+ 
+     int frame_nr = 1;
+     int requested_percent = config.initial_bitrate_percent;
+     auto clear_rate = util::fail_guard([] {
+       bitrate_percent.store(-1, std::memory_order_release);
+       encoder_kbps.store(0, std::memory_order_release);
+     });
+ 
+     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+ 
+     // Encoding takes place on this thread
+     platf::adjust_thread_priority(platf::thread_priority_e::high);
+ 
+     while (!shutdown_event->peek() && images->running()) {
+       // Wait for the main capture event when the display is being reinitialized
+       if (ref->reinit_event.peek()) {
+         std::this_thread::sleep_for(20ms);
+         continue;
+       }
+       // Wait for the display to be ready
+       std::shared_ptr<platf::display_t> display;
+       {
+         auto lg = ref->display_wp.lock();
+         if (ref->display_wp->expired()) {
+           continue;
+         }
+ 
+         display = ref->display_wp->lock();
+       }
+ 
+       auto &encoder = *chosen_encoder;
+ 
+-      auto encode_device = make_encode_device(*display, encoder, config);
+-      if (!encode_device) {
+-        return;
+-      }
++      // A prepared startup session must be consumed exactly once by this encode loop.
++      if (prepared.display && prepared.display != display) return;
++      prepared.display.reset();
++      auto encode_device = prepared.session ? nullptr : make_encode_device(*display, encoder, config);
++      if (!encode_device && !prepared.session) return;
+ 
+       // absolute mouse coordinates require that the dimensions of the screen are known
+       touch_port_event->raise(make_port(display.get(), config));
+       confirm_capture_output(*display);
+ 
+       // Update client with our current HDR display state
+       hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
+-      if (colorspace_is_hdr(encode_device->colorspace)) {
++      const auto prepared_colorspace = encode_device ? encode_device->colorspace : colorspace_from_client_config(config, display->is_hdr());
++      if (colorspace_is_hdr(prepared_colorspace)) {
+         if (display->get_hdr_metadata(hdr_info->metadata)) {
+           hdr_info->enabled = true;
+         } else {
+           BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
+         }
+       }
+       hdr_event->raise(std::move(hdr_info));
+ 
+       const auto result = encode_run(
+         frame_nr,
+         mail,
+         images,
+         config,
+         display,
+         std::move(encode_device),
+         ref->reinit_event,
+         *ref->encoder_p,
+         channel_data,
+-        requested_percent
++        requested_percent,
++        std::move(prepared.session)
+       );
+       if (result != encode_e::reinit) {
+         // Includes normal stream termination and fatal video failure. The
+         // scope guard stops this session's mailbox and signals shutdown.
+         return;
+       }
+     }
+   }
+ 
+   /**
+    * @brief Capture and encode video for a streaming session.
+    *
+    * @param mail Session mail bus.
+    * @param config Client-requested video configuration, normalized before capture begins.
+    * @param channel_data Opaque channel data passed to packets.
+    */
+   void capture(
+     safe::mail_t mail,
+     config_t config,
+     void *channel_data
+   ) {
+     config = resolve_dynamic_range(*chosen_encoder, config);
+ 
+     auto idr_events = mail->event<bool>(mail::idr);
+ 
+     idr_events->raise(true);
+     if (chosen_encoder->flags & PARALLEL_ENCODING) {
+       capture_async(std::move(mail), config, channel_data);
+     } else {
+       safe::signal_t join_event;
+       auto ref = capture_thread_sync.ref();
+       ref->encode_session_ctx_queue.raise(sync_session_ctx_t {
+         &join_event,
+         mail->event<bool>(mail::shutdown),
+         mail::man->queue<packet_t>(mail::video_packets),
+         std::move(idr_events),
+         mail->event<hdr_info_t>(mail::hdr),
+         mail->event<input::touch_port_t>(mail::touch_port),
+         config,
+         1,
+         channel_data,
+       });
+ 
+       // Wait for join signal
+       join_event.view();
+     }
+   }
+ 
+   /**
+    * @brief Enumerates supported validate flag options.
+    */
+   enum validate_flag_e {
+     VUI_PARAMS = 0x01,  ///< VUI parameters
+   };
+ 
+   /**
+    * @brief Validate config before it is used.
+    *
+    * @param disp Display connection or display handle.
+    * @param encoder Encoder configuration or encoder instance.
+    * @param config Configuration values to apply.
+    * @return 0 when the selected encoder/device accepts the configuration; nonzero otherwise.
+    */
+   int validate_config(std::shared_ptr<platf::display_t> disp, const encoder_t &encoder, const config_t &config) {
+     auto encode_device = make_encode_device(*disp, encoder, config);
+     if (!encode_device) {
+       return -1;
+     }
+ 
+     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
+     if (!session) {
+       return -1;
+     }
+ 
+     {
+       // Image buffers are large, so we use a separate scope to free it immediately after convert()
+       auto img = disp->alloc_img();
+       if (!img || disp->dummy_img(img.get()) || session->convert(*img)) {
+         return -1;
+       }
+--- a/src/platform/linux/x11grab.cpp
++++ b/src/platform/linux/x11grab.cpp
+@@ -1081,6 +1081,21 @@
+ 
+ namespace platf {
+ 
++  #ifdef SUNSHINE_BUILD_CUDA
++  /** @brief One SHM construction with the already selected output and original stream config. */
++  std::shared_ptr<display_t> dri3_attr_t::make_startup_fallback(const video::config_t &config) {
++    if (!startup_released || width <= 0 || height <= 0) return {};
++    auto replacement = std::make_shared<shm_attr_t>(mem_type);
++    if (replacement->init(capture_output, config) != 0) return {};
++    if (replacement->output_handle != output_handle || replacement->xwindow != xwindow || replacement->xattr.depth != xattr.depth) return {};
++    if (replacement->startup_identity() != startup_identity()) return {};
++    BOOST_LOG(info) << "FARLOOM_DRI3 startup_fallback=shm output=" << capture_output
++                    << " width=" << width << " height=" << height << " fps=" << config.framerate
++                    << " bitrate_kbps=" << config.bitrate;
++    return replacement;
++  }
++  #endif
++
+   /**
+    * @brief Create an X11 display capture backend.
+    *
+@@ -1103,20 +1118,27 @@
+ 
+ #ifdef SUNSHINE_BUILD_CUDA
+     const char *dri3_option = std::getenv("FARLOOM_LAB_X11_DRI3");
++    if (hwdevice_type == mem_type_e::cuda && cuda::x11_dri3_quarantined()) {
++      BOOST_LOG(error) << "FARLOOM_DRI3 quarantine: refusing CUDA capture restart";
++      return nullptr;
++    }
+     const bool automatic_profile = farloom_dri3_policy::eligible(config.videoFormat, config.width, config.height,
+       config.framerate, config.framerateX100, config.dynamicRange, config.chromaSamplingType);
+     if (hwdevice_type == mem_type_e::cuda && farloom_dri3_policy::enabled(dri3_option, automatic_profile)) {
+       auto dri3 = std::make_shared<dri3_attr_t>(hwdevice_type);
+-      const int status = dri3->init(display_name, config);
++      dri3->startup_policy = dri3_option ? media_startup::mode_e::explicit_ : media_startup::mode_e::automatic;
++      BOOST_LOG(info) << "FARLOOM_DRI3 policy=" << (dri3_option ? "explicit" : "automatic");
++      const int status = dri3->init_status = dri3->init(display_name, config);
+       if (status == 0) {
+-        BOOST_LOG(info) << "FARLOOM_DRI3 policy=" << (dri3_option ? "explicit" : "automatic");
+         return dri3;
+       }
+       if (status == 2) {
+         BOOST_LOG(info) << "FARLOOM_DRI3 ineligible: native SDR NV12 required";
+       } else {
+-        BOOST_LOG(warning) << "FARLOOM_DRI3 fallback: capability unavailable";
+-      }
++        BOOST_LOG(warning) << "FARLOOM_DRI3 initialization failed; awaiting capture-owner cleanup decision";
++      }
++      // Keep the failed candidate owned. Neither nullptr nor destructor invocation is a receipt.
++      return dri3;
+     }
+ #endif
+ 
+--- a/src/platform/linux/x11_dri3.h
++++ b/src/platform/linux/x11_dri3.h
+@@ -96,258 +96,340 @@
+         if (api().reply(c, sequence, &result, &error)) {
+           failed = error || !result;
+           std::free(error);
+           while (auto *event = api().event(c)) {
+             failed |= event->response_type == 0;
+             std::free(event);
+           }
+           if (failed) { std::free(result); return nullptr; }
+           return result;
+         }
+         if (xcb::connection_has_error(c) || std::chrono::steady_clock::now() >= deadline) {
+           failed = true;
+           break;
+         }
+         pollfd fd {api().socket(c), POLLIN, 0};
+         if (::poll(&fd, 1, 2) < 0 && errno != EINTR) { failed = true; }
+       }
+       BOOST_LOG(error) << "FARLOOM_DRI3 X request failed or completion timed out";
+       return nullptr;
+     }
+ 
+     /** @brief Confirm earlier requests and their errors on this connection. */
+     bool complete() {
+       auto *reply = wait(api().barrier(connection.get()).sequence);
+       const bool ok = reply;
+       std::free(reply);
+       return ok;
+     }
+ 
+     /** @brief Release server resources without blocking after a failed fence. */
+     ~owner_t() {
+       if (connection && !failed) {
+         if (fence) api().destroy_fence(connection.get(), fence);
+         if (gc) api().free_gc(connection.get(), gc);
+         api().flush(connection.get());
+       }
+       BOOST_LOG(info) << "FARLOOM_DRI3 release allocated=" << allocated << " released=" << released
+                       << " frames=" << frames << " failed=" << int(failed);
+       BOOST_LOG(info) << "FARLOOM_DRI3 writer_fence samples=" << writer_samples << " pending_polls=" << writer_waits
+                       << " total_us=" << writer_wait_us << " max_us=" << writer_max_us;
+       BOOST_LOG(info) << "FARLOOM_DRI3 server_read_fence samples=" << server_read_samples
+                       << " total_us=" << server_read_us << " max_us=" << server_read_max_us;
+     }
+   };
+ 
+   /** @brief One pool image owns its X pixmap, GBM allocation and exported DMA-BUF FD. */
+   struct image_t: egl::img_descriptor_t {
+     std::shared_ptr<owner_t> owner;  ///< Resources may survive the display instance.
+     gbm_bo *bo = nullptr;  ///< Full-frame GPU storage.
+     uint32_t pixmap = 0;  ///< X11 view of that exact storage.
+     bool counted = false;  ///< Allocation was successfully imported.
+ 
+     /** @brief Initialize all inherited fields before any failure or dummy frame. */
+     image_t() {
+       sd = {};
+       std::fill(std::begin(sd.fds), std::end(sd.fds), -1);
+       sequence = serial = 0;
+       x = y = src_w = src_h = 0;
+       data = nullptr;
+     }
+ 
+     /** @brief Release all partial allocations in reverse ownership order. */
+     ~image_t() override {
+       if (!owner) return;
+       std::lock_guard lock {owner->mutex};
+       if (pixmap && !owner->failed) {
+         api().free_pixmap(owner->connection.get(), pixmap);
+         api().flush(owner->connection.get());
+       }
+       reset();
+       if (bo) api().destroy_bo(bo);
+       owner->released += counted;
+     }
+   };
+ }
+ 
+ /** @brief Native SDR X11 GPU capture, explicitly selected only for the experiment. */
+ struct dri3_attr_t final: x11_attr_t {
+   std::shared_ptr<dri3::owner_t> owner;  ///< Shared capture/allocation lifetime.
+   std::shared_ptr<dri3::image_t> first;  ///< Capability probe reused by the image pool.
++  std::shared_ptr<dri3::image_t> partial;  ///< Failed allocation retained until checked startup cleanup.
+   bool automatic_profile = false;  ///< Propagate the exact native negotiated profile to conversion.
++  media_startup::mode_e startup_policy = media_startup::mode_e::explicit_;  ///< Frozen environment policy.
++  media_startup::receipt_t device_cleanup;  ///< Encoder thread consumes the actual factory result.
++  int init_status = -1;  ///< Failure does not discard the resource owner or imply clean teardown.
++  bool startup_released = false;  ///< Checked cleanup has released this candidate's resources.
++  std::thread::id startup_thread = std::this_thread::get_id();  ///< Sole capture owner.
++
++  media_startup::mode_e startup_mode() const override { return startup_policy; }
++  bool startup_capture_ready() const override { return init_status == 0; }
++  void quarantine_startup() override { cuda::quarantine_x11_dri3_startup(); }
++  media_startup::receipt_t take_startup_device_cleanup() override { return std::move(device_cleanup); }
++  std::shared_ptr<display_t> make_startup_fallback(const video::config_t &config) override;
++
++  /** @brief Release only an unpublished capture with no images owned by another thread. */
++  media_startup::cleanup_e release_startup() override {
++    using media_startup::cleanup_e;
++    if (startup_released || startup_thread != std::this_thread::get_id()) return cleanup_e::unknown;
++    if (owner) {
++      std::lock_guard lock {owner->mutex};
++      if (owner->failed || owner->frames || owner->triggered ||
++          owner.use_count() != 1 + int(bool(first)) + int(bool(partial)) ||
++          (first && first.use_count() != 1) || (partial && partial.use_count() != 1)) return cleanup_e::unknown;
++      auto *c = owner->connection.get();
++      if (c) {
++        // Release requests must reach the server before local BOs/FDs can disappear.
++        if (first && first->pixmap) dri3::api().free_pixmap(c, first->pixmap);
++        if (partial && partial->pixmap) dri3::api().free_pixmap(c, partial->pixmap);
++        if (owner->fence) dri3::api().destroy_fence(c, owner->fence);
++        if (owner->gc) dri3::api().free_gc(c, owner->gc);
++        if (!owner->complete()) return cleanup_e::unknown;
++      }
++      owner->fence = owner->gc = 0;
++      for (const auto &img : {first, partial}) {
++        if (!img) continue;
++        img->pixmap = 0;
++        for (auto &fd : img->sd.fds) {
++          if (fd >= 0 && ::close(std::exchange(fd, -1)) != 0) return cleanup_e::unknown;
++        }
++        if (img->bo) dri3::api().destroy_bo(std::exchange(img->bo, nullptr));
++      }
++    }
++    // image_t takes owner->mutex, so its destructor must run outside the locked block.
++    first.reset();
++    partial.reset();
++    if (owner) {
++      owner->connection.reset();
++      owner->device.reset();
++      if (owner->file.el >= 0 && ::close(std::exchange(owner->file.el, -1)) != 0) return cleanup_e::unknown;
++      owner.reset();
++    }
++    if (xdisplay && x11::CloseDisplay(xdisplay.release()) != 0) return cleanup_e::unknown;
++    startup_released = true;
++    return cleanup_e::complete;
++  }
++
++  /** @brief Failed initializers outside a capture transaction also retain uncertain resources. */
++  ~dri3_attr_t() override {
++    if (!startup_released && init_status != 0 && release_startup() != media_startup::cleanup_e::complete) {
++      cuda::quarantine_x11_dri3_startup();
++      media_startup::quarantine(std::move(first));
++      media_startup::quarantine(std::move(partial));
++      media_startup::quarantine(std::move(owner));
++      xdisplay.release();
++    }
++  }
+ 
+   /** @brief Preserve ordinary output selection and geometry validation. */
+   explicit dri3_attr_t(mem_type_e type): x11_attr_t(type) {}
++
++  /** @brief A failed initial candidate must also fail closed outside the startup transaction. */
++  capture_e capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, bool *cursor) override {
++    if (init_status != 0 || startup_released) return capture_e::error;
++    return x11_attr_t::capture(push, pull, cursor);
++  }
+ 
+   /** @brief Allocate an imported pixmap; caller serializes the capture connection. */
+   std::shared_ptr<dri3::image_t> allocate() {
+     auto img = std::make_shared<dri3::image_t>();
++    partial = img;
+     img->owner = owner;
+     img->width = width; img->height = height;
+     img->pixel_pitch = 4; img->row_pitch = width * 4;
+     auto &api = dri3::api();
+     img->bo = api.create_bo(reinterpret_cast<gbm_device *>(owner->device.get()), width, height,
+                            GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING);
+     if (!img->bo || api.planes(img->bo) != 1) return nullptr;
+     img->sd.width = width; img->sd.height = height;
+     img->sd.fourcc = GBM_FORMAT_XRGB8888;
+     img->sd.modifier = api.modifier(img->bo);
+     img->sd.pitches[0] = api.stride(img->bo);
+     img->sd.fds[0] = api.bo_fd(img->bo);
+     if (img->sd.fds[0] < 0) return nullptr;
+     std::lock_guard lock {owner->mutex};
+     auto *c = owner->connection.get();
+     img->pixmap = xcb::generate_id(c);
+     int32_t send_fd = ::dup(img->sd.fds[0]);
+     if (send_fd < 0) return nullptr;
+     // XCB owns send_fd after sending this request. The descriptor retains its own FD.
+     api.import(c, img->pixmap, xwindow, 1, width, height, img->sd.pitches[0], 0, 0, 0,
+                0, 0, 0, 0, 24, 32, img->sd.modifier, &send_fd);
+     if (!owner->complete()) return nullptr;
+     img->counted = true;
+     ++owner->allocated;
++    partial.reset();
+     return img;
+   }
+ 
+   /** @brief Require native 8-bit NV12 geometry, DRI3 1.2, Sync 3.1 and the CUDA render node. */
+   int init(const std::string &name, const video::config_t &config) {
+     if (x11_attr_t::init(name, config)) return -1;
+     if (width != config.width || height != config.height || config.dynamicRange || config.chromaSamplingType) return 2;
+     automatic_profile = farloom_dri3_policy::eligible(config.videoFormat, width, height, config.framerate,
+       config.framerateX100, config.dynamicRange, config.chromaSamplingType);
+     if (xattr.depth != 24 || width <= 0 || height <= 0 || width > 65535 || height > 65535 || !dri3::api().ready) return -1;
+     owner = std::make_shared<dri3::owner_t>();
+     owner->file = cuda::open_x11_render_node();
+     if (owner->file.el < 0 || gbm::init()) return -1;
+     owner->device.reset(gbm::create_device(owner->file.el));
+     if (!owner->device) return -1;
+     owner->connection.reset(xcb::connect(nullptr, nullptr), [](auto *c) { xcb::disconnect(c); });
+     auto *c = owner->connection.get();
+     if (!c || xcb::connection_has_error(c)) return -1;
+     auto &api = dri3::api();
+     util::c_ptr<xDRI3QueryVersionReply> dri {static_cast<xDRI3QueryVersionReply *>(owner->wait(api.version(c, 1, 2).sequence))};
+     if (!dri || dri->majorVersion < 1 || (dri->majorVersion == 1 && dri->minorVersion < 2)) return -1;
+     util::c_ptr<xSyncInitializeReply> sync {static_cast<xSyncInitializeReply *>(owner->wait(api.sync_version(c, 3, 1).sequence))};
+     if (!sync || sync->majorVersion < 3 || (sync->majorVersion == 3 && sync->minorVersion < 1)) return -1;
+     owner->gc = xcb::generate_id(c);
+     const uint32_t values[] = {XCB_SUBWINDOW_MODE_INCLUDE_INFERIORS, 0};
+     api.create_gc(c, owner->gc, xwindow, XCB_GC_SUBWINDOW_MODE | XCB_GC_GRAPHICS_EXPOSURES, values);
+     owner->fence = xcb::generate_id(c);
+     api.create_fence(c, xwindow, owner->fence, 0);
+     if (!owner->complete()) return -1;
+     first = allocate();
+     if (!first) return -1;
+     BOOST_LOG(info) << "FARLOOM_DRI3 active width=" << width << " height=" << height
+                     << " offset_x=" << offset_x << " offset_y=" << offset_y;
+     return 0;
+   }
+ 
+   /** @brief Allocate lazily in snapshot so failures terminate capture instead of spinning the pool. */
+   std::shared_ptr<img_t> alloc_img() override {
+     if (first) return std::exchange(first, nullptr);
+     return std::make_shared<dri3::image_t>();
+   }
+ 
+   /** @brief Capture selected pixels and cursor only after server rendering has completed. */
+   capture_e snapshot(const pull_free_image_cb_t &pull, std::shared_ptr<img_t> &out,
+                      std::chrono::milliseconds, bool cursor) override {
++    if (init_status != 0 || startup_released || !owner) return capture_e::error;
+     if (auto status = layout_status(); status != capture_e::ok) return status;
+     if (!pull(out)) return capture_e::interrupted;
+     auto img = std::dynamic_pointer_cast<dri3::image_t>(out);
+     if (!img || owner->failed) return capture_e::error;
+     if (!img->bo) {
+       // Only the capture thread allocates. Failed allocation cleanup may lock the owner.
+       auto allocated = allocate();
+       if (!allocated) return capture_e::error;
+       std::swap(img->owner, allocated->owner);
+       std::swap(img->bo, allocated->bo);
+       std::swap(img->pixmap, allocated->pixmap);
+       std::swap(img->counted, allocated->counted);
+       std::swap(img->sd, allocated->sd);
+       img->width = width; img->height = height; img->pixel_pitch = 4; img->row_pitch = width * 4;
+     }
+     std::lock_guard lock {owner->mutex};
+     auto &api = dri3::api();
+     auto *c = owner->connection.get();
+     if (owner->triggered) api.reset_fence(c, owner->fence);
+     img->frame_timestamp = std::chrono::steady_clock::now();
+     api.copy(c, xwindow, img->pixmap, owner->gc, offset_x, offset_y, 0, 0, width, height);
+     api.trigger_fence(c, owner->fence);
+     api.await_fence(c, 1, &owner->fence);
+     if (!owner->complete()) return capture_e::error;
+     // Xwayland's Sync trigger can flush GPU commands without completing them.
+     // After that submission barrier, honor the DMA-BUF writer fence before the
+     // independent EGL/CUDA consumer imports or samples the shared allocation.
+     const auto writer_begin = std::chrono::steady_clock::now();
+     const auto ready_deadline = writer_begin + 1000ms;
+     bool writer_complete = false;
+     while (std::chrono::steady_clock::now() < ready_deadline) {
+       pollfd buffer {img->sd.fds[0], POLLIN, 0};
+       const auto status = ::poll(&buffer, 1, 2);
+       if (status < 0 && errno == EINTR) continue;
+       if (status < 0 || (buffer.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+       if (status > 0 && (buffer.revents & POLLIN)) { writer_complete = true; break; }
+       ++owner->writer_waits;
+     }
+     if (!writer_complete) {
+       owner->failed = true;
+       BOOST_LOG(error) << "FARLOOM_DRI3 X request failed: DMA-BUF writer fence error or timeout";
+       return capture_e::error;
+     }
+     // Confirm that the producer can read its completed copy, even on a driver
+     // whose imported DMA-BUF does not expose that write in its reservation fence.
+     // The one-pixel reply is discarded; the complete frame remains in GPU memory.
+     const auto server_read_begin = std::chrono::steady_clock::now();
+     auto *reply = static_cast<xcb_get_image_reply_t *>(owner->wait(
+       api.read_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, img->pixmap, 0, 0, 1, 1, ~0U).sequence));
+     const bool server_read_complete = reply && reply->depth == 24 && reply->length == 1;
+     std::free(reply);
+     if (!server_read_complete) {
+       owner->failed = true;
+       BOOST_LOG(error) << "FARLOOM_DRI3 X request failed: producer read completion";
+       return capture_e::error;
+     }
+     const auto captured = std::chrono::steady_clock::now();
+     const auto writer_us = static_cast<uint64_t>(farloom_host_stages::us(server_read_begin - writer_begin));
+     ++owner->writer_samples;
+     owner->writer_wait_us += writer_us;
+     owner->writer_max_us = std::max(owner->writer_max_us, writer_us);
+     const auto server_read_us = static_cast<uint64_t>(farloom_host_stages::us(captured - server_read_begin));
+     ++owner->server_read_samples;
+     owner->server_read_us += server_read_us;
+     owner->server_read_max_us = std::max(owner->server_read_max_us, server_read_us);
+     if (!owner->frames) owner->start = *img->frame_timestamp;
+     owner->copy_fence.add(captured - *img->frame_timestamp);
+     // Emit without resetting shared resource state.
+     if (captured - owner->start >= 1s) {
+       std::ostringstream line;
+       line << "FARLOOM_DRI3_TIMING stage=capture end_monotonic_ns="
+            << std::chrono::duration_cast<std::chrono::nanoseconds>(captured.time_since_epoch()).count()
+            << " window_us=" << farloom_host_stages::us(captured - owner->start);
+       owner->copy_fence.append(line, "copy_fence");
+       BOOST_LOG(info) << line.str();
+       owner->copy_fence = {}; owner->start = captured;
+     }
+     owner->triggered = true;
+     img->sequence = ++owner->frames;
+     img->data = nullptr;
+     if (cursor) {
+       xcursor_t overlay {x11::fix::GetCursorImage(xdisplay.get())};
+       if (!overlay) return capture_e::error;
+       img->buffer.resize(size_t(overlay->width) * overlay->height * 4);
+       std::transform(overlay->pixels, overlay->pixels + img->buffer.size() / 4,
+                      reinterpret_cast<uint32_t *>(img->buffer.data()), [](unsigned long p) { return uint32_t(p); });
+       img->serial = overlay->cursor_serial;
+       img->data = img->buffer.data();
+       img->width = img->src_w = overlay->width;
+       img->height = img->src_h = overlay->height;
+       img->x = overlay->x - overlay->xhot - offset_x;
+       img->y = overlay->y - overlay->yhot - offset_y;
+     }
+     return capture_e::ok;
+   }
+ 
+   /** @brief Convert in GL and complete the CUDA copy before NVENC or pool reuse. */
+   std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e format) override {
+-    return format == pix_fmt_e::nv12 ? cuda::make_avcodec_gl_encode_device(width, height, 0, 0, true, automatic_profile) : nullptr;
++    device_cleanup = {};
++    if (init_status != 0 || format != pix_fmt_e::nv12) {
++      device_cleanup = media_startup::receipt_t {media_startup::cleanup_e::complete};
++      return nullptr;  // No encoder resource was created; capture cleanup is a separate proof.
++    }
++    auto cleanup = media_startup::cleanup_e::unknown;
++    auto result = cuda::make_avcodec_gl_encode_device(width, height, 0, 0, true, automatic_profile, &cleanup);
++    device_cleanup = media_startup::receipt_t {cleanup};
++    return result;
+   }
+ };
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -924,212 +924,237 @@
+     if (render_only) {
+       try {
+         for (const auto &entry : fs::directory_iterator {"/sys/class/drm"}) {
+           const auto name = entry.path().filename().string();
+           if (!std::string_view {name}.starts_with("renderD")) continue;
+           if (fs::canonical(entry.path() / "device").filename() == pci_bus_id.data()) {
+             return ::open((fs::path {"/dev/dri"} / name).c_str(), O_RDWR | O_CLOEXEC);
+           }
+         }
+       } catch (const fs::filesystem_error &error) {
+         BOOST_LOG(warning) << "CUDA render-node lookup failed: " << error.what();
+       }
+       return -1;
+     }
+ 
+     // Look for the name of the primary node in sysfs
+     try {
+       char sysfs_path[PATH_MAX];
+       std::snprintf(sysfs_path, sizeof(sysfs_path), "/sys/bus/pci/devices/%s/drm", pci_bus_id.data());
+       fs::path sysfs_dir {sysfs_path};
+       for (auto &entry : fs::directory_iterator {sysfs_dir}) {
+         auto file = entry.path().filename();
+         auto filestring = file.generic_string();
+         if (!std::string_view {filestring}.starts_with(render_only ? "renderD"sv : "card"sv)) {
+           continue;
+         }
+ 
+         BOOST_LOG(debug) << "Found DRM primary node: "sv << filestring;
+ 
+         fs::path dri_path {"/dev/dri"sv};
+         auto device_path = dri_path / file;
+         if (render_only) {
+           return ::open(device_path.c_str(), O_RDWR | O_CLOEXEC);
+         }
+ #ifdef SUNSHINE_BUILD_DRM
+         return platf::kms::privileged_open_drm_card_fd(device_path.c_str());
+ #else
+         return ::open(device_path.c_str(), O_RDWR | O_CLOEXEC);
+ #endif
+       }
+     } catch (const std::filesystem::filesystem_error &err) {
+       BOOST_LOG(error) << "Failed to read sysfs: "sv << err.what();
+     }
+ 
+     BOOST_LOG(error) << "Unable to find DRM device with PCI bus ID: "sv << pci_bus_id.data();
+     return -1;
+   }
+ 
+   /**
+    * @brief CUDA frame resources registered for interop conversion.
+    */
+   int open_x11_render_node() {
+     if (dri3_quarantined || init()) {
+       return -1;
+     }
+     auto file = open_drm_fd_for_cuda_device(0, true);
+     return std::exchange(file.el, -1);
+   }
+ 
+   struct cu_resources {
+     registered_resource_t y_res;  ///< Y res.
+     registered_resource_t u_res;  ///< U res.
+     registered_resource_t v_res;  ///< V res.
+     registered_resource_t uv_res;  ///< Uv res.
+   };
+ 
+   /**
+    * @brief OpenGL/CUDA interop resources used for GPU-side frame conversion.
+    */
+   class gl_cuda_vram_t: public platf::avcodec_encode_device_t {
+   public:
+     /**
+      * @brief Initialize the GL->CUDA encoding device.
+      * @param in_width Width of captured frames.
+      * @param in_height Height of captured frames.
+      * @param offset_x Offset of content in captured frame.
+      * @param offset_y Offset of content in captured frame.
+      * @return 0 on success or -1 on failure.
+      */
+     int init(int in_width, int in_height, int offset_x, int offset_y, bool x11_dri3, bool x11_auto_profile) {
++      startup_thread = std::this_thread::get_id();
+       // This must be non-zero to tell the video core that it's a hardware encoding device.
+       data = (void *) 0x1;
+ 
+       // TODO: Support more than one CUDA device
+       strict_x11 = x11_dri3;
+       automatic_profile = strict_x11 && x11_auto_profile;
+       const auto *cache = std::getenv("FARLOOM_LAB_DRI3_IMPORT_CACHE");
+       cache_imports = strict_x11 && farloom_dri3_policy::enabled(cache, automatic_profile);
+       if (strict_x11) BOOST_LOG(info) << "FARLOOM_DRI3 import_cache=" << int(cache_imports);
+       file = std::move(open_drm_fd_for_cuda_device(0, x11_dri3));
+       if (file.el < 0) {
+         char string[1024];
+         BOOST_LOG(error) << "Couldn't open DRM FD for CUDA device: "sv << strerror_r(errno, string, sizeof(string));
+         return -1;
+       }
+ 
+       gbm.reset(gbm::create_device(file.el));
+       if (!gbm) {
+         BOOST_LOG(error) << "Couldn't create GBM device: ["sv << util::hex(eglGetError()).to_string_view() << ']';
+         return -1;
+       }
+ 
+-      display = egl::make_display(gbm.get());
+-      if (!display) {
++      auto made_display = egl::make_display(gbm.get(), strict_x11 ? std::addressof(display) : nullptr);
++      if (!made_display) {
+         return -1;
+       }
+-
+-      auto ctx_opt = egl::make_ctx(display.get());
++      display = std::move(made_display);
++
++      auto ctx_opt = egl::make_ctx(display.get(), strict_x11 ? std::addressof(ctx) : nullptr);
+       if (!ctx_opt) {
+         return -1;
+       }
+ 
+       ctx = std::move(*ctx_opt);
+ 
+       width = in_width;
+       height = in_height;
+ 
+       sequence = 0;
+ 
+       this->offset_x = offset_x;
+       this->offset_y = offset_y;
+ 
+       return 0;
++    }
++
++    /** @brief Check every unpublished GL/EGL release on the creating encoder thread. */
++    media_startup::cleanup_e release_startup() override {
++      using media_startup::cleanup_e;
++      // FFmpeg frame/context and CUDA runtime deleters do not expose a release result.
++      // That boundary is deliberately not converted into a success receipt.
++      if (!strict_x11 || startup_thread != std::this_thread::get_id() || frame_binding_started ||
++          held_input || completion.unknown || completed) return cleanup_e::unknown;
++      auto &[egl_display, egl_context] = ctx.el;
++      if (egl_context) {
++        if (!eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) ||
++            !eglDestroyContext(egl_display, egl_context)) return cleanup_e::unknown;
++        egl_context = EGL_NO_CONTEXT;
++      }
++      if (display) {
++        if (!eglTerminate(display.get())) return cleanup_e::unknown;
++        display.release();
++      }
++      gbm.reset();  // GBM destroy has synchronous void semantics; no capture or GL use remains.
++      if (file.el >= 0 && ::close(std::exchange(file.el, -1)) != 0) return cleanup_e::unknown;
++      return cleanup_e::complete;
+     }
+ 
+     /**
+      * @brief Initialize color conversion into target CUDA frame.
+      * @param frame Destination CUDA frame to write into.
+      * @param hw_frames_ctx_buf FFmpeg hardware frame context.
+      * @return 0 on success or -1 on failure.
+      */
+     int set_frame(AVFrame *frame, AVBufferRef *hw_frames_ctx_buf) override {
++      frame_binding_started = true;
+       this->hwframe.reset(frame);
+       this->frame = frame;
+ 
+       auto hw_frames_ctx = (AVHWFramesContext *) hw_frames_ctx_buf->data;
+ 
+       if (hw_frames_ctx->sw_format != AV_PIX_FMT_NV12 && hw_frames_ctx->sw_format != AV_PIX_FMT_YUV444P && hw_frames_ctx->sw_format != AV_PIX_FMT_P010LE && hw_frames_ctx->sw_format != AV_PIX_FMT_YUV444P16LE) {
+         BOOST_LOG(error) << "cuda::gl_cuda_vram_t doesn't support any format other than AV_PIX_FMT_NV12, AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV444P and AV_PIX_FMT_YUV444P16LE"sv;
+         return -1;
+       }
+ 
+       if (!frame->buf[0]) {
+         if (av_hwframe_get_buffer(hw_frames_ctx_buf, frame, 0)) {
+           BOOST_LOG(error) << "Couldn't get hwframe for NVENC_GL"sv;
+           return -1;
+         }
+       }
+ 
+       sw_format = hw_frames_ctx->sw_format;
+       is_yuv444 = (sw_format == AV_PIX_FMT_YUV444P || sw_format == AV_PIX_FMT_YUV444P16LE);
+ 
+       auto sws_opt = egl::sws_t::make(width, height, frame->width, frame->height, sw_format, is_yuv444);
+       if (!sws_opt) {
+         return -1;
+       }
+ 
+       this->sws = std::move(*sws_opt);
+ 
+       if (strict_x11) {
+         if (sw_format != AV_PIX_FMT_NV12 || width != frame->width || height != frame->height) return -1;
+         auto kernel = cuda::sws_t::make(width, height, width, height, width * 4);
+         if (!kernel) return -1;
+         rgba_kernel = std::move(*kernel);
+         stream = make_stream(CU_STREAM_NON_BLOCKING);
+         if (!stream) return -1;
+         CU_CHECK(cdf->cuGraphicsGLRegisterImage(&rgba_resource, sws.tex[0], GL_TEXTURE_2D,
+                                                CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register DRI3 RGB texture");
+         BOOST_LOG(info) << "FARLOOM_DRI3 conversion=rgba_cuda_kernel";
+         return 0;
+       }
+ 
+       if (is_yuv444) {
+         auto yuv444_opt = egl::create_yuv444_target(frame->width, frame->height, sw_format);
+         if (!yuv444_opt) {
+           return -1;
+         }
+         this->yuv444 = std::move(*yuv444_opt);
+       } else {
+         auto nv12_opt = egl::create_nv12_target(frame->width, frame->height, sw_format);
+         if (!nv12_opt) {
+           return -1;
+         }
+         this->nv12 = std::move(*nv12_opt);
+       }
+ 
+       auto cuda_ctx = (AVCUDADeviceContext *) hw_frames_ctx->device_ctx->hwctx;
+ 
+       stream = make_stream();
+       if (!stream) {
+         return -1;
+       }
+ 
+       // FFmpeg/NVENC may already have cached its stream at avcodec_open2().
+       // The X11 path explicitly completes the conversion before returning.
+       if (!strict_x11) {
+         cuda_ctx->stream = stream.get();
+       }
+ 
+       if (is_yuv444) {
+         CU_CHECK(cdf->cuGraphicsGLRegisterImage(&cu_res.y_res, yuv444->tex[0], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register Y texture");
+         CU_CHECK(cdf->cuGraphicsGLRegisterImage(&cu_res.u_res, yuv444->tex[1], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register U texture");
+         CU_CHECK(cdf->cuGraphicsGLRegisterImage(&cu_res.v_res, yuv444->tex[2], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register V texture");
+       } else {
+         CU_CHECK(cdf->cuGraphicsGLRegisterImage(&cu_res.y_res, nv12->tex[0], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register Y plane texture");
+         CU_CHECK(cdf->cuGraphicsGLRegisterImage(&cu_res.uv_res, nv12->tex[1], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register UV plane texture");
+       }
+       return 0;
+     }
+ 
+     /**
+      * @brief Convert the captured image into the target CUDA frame.
+@@ -1313,263 +1338,294 @@
+         CU_CHECK(cdf->cuGraphicsUnmapResources(resources.size(), resources.data(), stream.get()), "Couldn't unmap GL textures from CUDA");
+         unmap_on_error.disable();
+ 
+       } else {
+         // Perform the color conversion and scaling in GL
+         if (sws.convert_nv12(nv12->buf) < 0) {
+           return -1;
+         }
+ 
+         // Map the GL textures to read for CUDA
+         std::array<CUgraphicsResource, 2> resources = {{cu_res.y_res.get(), cu_res.uv_res.get()}};
+         CU_CHECK(cdf->cuGraphicsMapResources(resources.size(), resources.data(), stream.get()), "Couldn't map GL textures in CUDA");
+         mapped = clock::now();
+         auto unmap_on_error = util::fail_guard([&] {
+           cdf->cuGraphicsUnmapResources(resources.size(), resources.data(), stream.get());
+           cdf->cuStreamSynchronize(stream.get());
+         });
+ 
+         // Copy from the GL textures to the target CUDA frame
+         for (int i = 0; i < 2; i++) {
+           CUDA_MEMCPY2D cpy = {};
+           cpy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+           CU_CHECK(cdf->cuGraphicsSubResourceGetMappedArray(&cpy.srcArray, resources[i], 0, 0), "Couldn't get mapped plane array");
+ 
+           cpy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+           cpy.dstDevice = (CUdeviceptr) frame->data[i];
+           cpy.dstPitch = frame->linesize[i];
+           cpy.WidthInBytes = (frame->width * fmt_desc->comp[i].step) >> (i ? fmt_desc->log2_chroma_w : 0);
+           cpy.Height = frame->height >> (i ? fmt_desc->log2_chroma_h : 0);
+ 
+           CU_CHECK(cdf->cuMemcpy2DAsync(&cpy, stream.get()), "Couldn't copy texture to CUDA frame");
+         }
+         // Unmap the textures to allow modification from GL again
+         CU_CHECK(cdf->cuGraphicsUnmapResources(resources.size(), resources.data(), stream.get()), "Couldn't unmap GL textures from CUDA");
+         unmap_on_error.disable();
+       }
+ 
+       error_drain.disable();
+       if (strict_x11) {
+         ++completed;
+         const auto done = clock::now();
+         if (completed == 1) timing.start = begin;
+         timing.import.add(imported - begin);
+         timing.cursor.add(loaded - imported);
+         timing.convert_map.add(mapped - loaded);
+         timing.kernel_wait.add(done - mapped);
+         timing.total.add(done - begin);
+         farloom_host_stages::emit("dri3_kernel", timing, done);
+       }
+       return 0;
+     }
+ 
+     /**
+      * @brief Configures shader parameters for the specified colorspace.
+      */
+     void apply_colorspace() override {
+       sws.apply_colorspace(colorspace, is_yuv444);
+       if (strict_x11) rgba_kernel.apply_colorspace(colorspace);
+     }
+ 
+     /** @brief Report completion before registered textures and stream are released. */
+     ~gl_cuda_vram_t() override {
+       if (strict_x11) {
+         BOOST_LOG(info) << "FARLOOM_DRI3 converter_release completed=" << completed << " imports=" << import_count;
+       }
+     }
+ 
+     /** @brief Per-window CPU wall times, including GL/CUDA synchronization (not kernel-only time). */
+     struct timing_t {
+       farloom_host_stages::time_point start {};
+       farloom_host_stages::timing import, cursor, convert_map, kernel_wait, total;
+       void append(std::ostream &out) const {
+         import.append(out, "import"); cursor.append(out, "cursor");
+         convert_map.append(out, "convert_map"); kernel_wait.append(out, "kernel_wait"); total.append(out, "total");
+       }
+     } timing;
+ 
+     dri3_completion_t<CudaFunctions, CUstream, CUgraphicsResource, CUtexObject> completion;
+     std::shared_ptr<platf::img_t> held_input;  ///< Retained if failed GPU work cannot be proven complete.
+     bool strict_x11 = false;  ///< Explicit X11 experiment, with completion before encoder handoff.
++    std::thread::id startup_thread;  ///< Checked cleanup is restricted to its creating thread.
++    bool frame_binding_started = false;  ///< No startup receipt once FFmpeg/CUDA frame ownership was entered.
+     bool automatic_profile = false;  ///< Exact native HEVC 4K120 SDR profile selected by capture.
+     bool cache_imports = false;  ///< Reuse only after producer read completion; explicit override retained.
+     uint64_t completed = 0;  ///< Completed conversions, including pre-stream encoder probes.
+     file_t file;  ///< File descriptor for the imported DMA-BUF.
+     gbm::gbm_t gbm;  ///< GBM device used for buffer allocation..
+     egl::display_t display;  ///< EGL display used to import captured frames.
+     egl::ctx_t ctx;  ///< EGL context used to import captured frames.
+ 
+     // This must be destroyed before display_t
+     stream_t stream;  ///< CUDA stream used for asynchronous conversion work.
+     frame_t hwframe;  ///< FFmpeg hardware frame backed by CUDA resources.
+ 
+     egl::sws_t sws;  ///< Software scaler used for CUDA frame conversion fallback paths.
+     egl::nv12_t nv12;  ///< EGL/OpenGL resources used for NV12 output frames.
+     egl::yuv444_t yuv444;  ///< EGL/OpenGL resources used for YUV444 output frames.
+     AVPixelFormat sw_format;  ///< FFmpeg software pixel format produced by conversion.
+ 
+     int height;  ///< Frame or display height in pixels.
+     int width;  ///< Frame or display width in pixels.
+ 
+     std::uint64_t sequence;  ///< Capture sequence number associated with the frame.
+     egl::rgb_t rgb;  ///< Imported RGB source image used before CUDA conversion.
+     uint64_t import_count = 0;  ///< Actual EGL imports across this converter lifetime.
+     /** @brief Import lifetime follows a live capture pool image without retaining that image. */
+     struct imported_t {
+       std::weak_ptr<platf::img_t> image;  ///< Detects release or replacement of a pool allocation.
+       egl::rgb_t rgb;  ///< EGL sibling released on pruning or converter destruction.
+     };
+     std::vector<imported_t> imports;  ///< Bounded by live pool images plus entries awaiting pruning.
+ 
+     cuda::sws_t rgba_kernel;  ///< Existing NV12 kernel with explicit RGBA channel input.
+     registered_resource_t rgba_resource;  ///< Owned GL RGB storage mapped read-only for the kernel.
+     cu_resources cu_res;  ///< CUDA graphics resources registered for the current frame.
+ 
+     int offset_x;  ///< Horizontal offset in physical pixels.
+     int offset_y;  ///< Vertical offset in physical pixels.
+ 
+     bool is_yuv444;  ///< Whether the CUDA converter outputs YUV 4:4:4.
+   };
+ 
+   /** @brief Restrict the worker to explicitly selected native 4K DRI3 frames. */
+   bool x11_dri3_concurrent_encode(const platf::avcodec_encode_device_t *device) {
+     const auto *converter = dynamic_cast<const gl_cuda_vram_t *>(device);
+     const auto *enabled = std::getenv("FARLOOM_LAB_DRI3_CONCURRENT_ENCODE");
+     return converter && farloom_dri3_policy::enabled(enabled, converter->automatic_profile && converter->cache_imports) &&
+            converter->strict_x11 &&
+            !converter->completion.failed && converter->width == 3840 && converter->height == 2160 &&
+            converter->sw_format == AV_PIX_FMT_NV12;
+   }
+ 
+   /** @brief Report uncertain conversion completion before any CUDA input is released. */
+   bool x11_dri3_unsafe_to_release(const platf::avcodec_encode_device_t *device) {
+     const auto *gl = dynamic_cast<const gl_cuda_vram_t *>(device);
+     return gl && gl->strict_x11 && gl->completion.unknown;
+   }
+ 
+   /**
+    * @brief Create AVCodec encode device.
+    *
+    * @param width Frame or display width in pixels.
+    * @param height Frame or display height in pixels.
+    * @param vram Whether the image should use GPU memory instead of system memory.
+    * @return Constructed AVCodec encode device object.
+    */
+   std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(int width, int height, bool vram, bool pin_x11) {
+     if (init()) {
+       return nullptr;
+     }
+ 
+     std::unique_ptr<cuda_t> cuda;
+ 
+     if (vram) {
+       cuda = std::make_unique<cuda_vram_t>();
+     } else {
+       cuda = std::make_unique<cuda_ram_t>(pin_x11);
+     }
+ 
+     if (cuda->init(width, height)) {
+       return nullptr;
+     }
+ 
+     return cuda;
+   }
+ 
+   /**
+    * @brief Create a GL->CUDA encoding device for consuming captured dmabufs.
+    * @param width Width of captured frames.
+    * @param height Height of captured frames.
+    * @param offset_x Offset of content in captured frame.
+    * @param offset_y Offset of content in captured frame.
+    * @return FFmpeg encoding device context.
+    */
+-  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y, bool x11_dri3, bool x11_auto_profile) {
++  void quarantine_x11_dri3_startup() {
++    dri3_quarantined = true;
++    BOOST_LOG(error) << "FARLOOM_DRI3 startup_cleanup=unknown quarantine=1";
++  }
++
++  bool x11_dri3_quarantined() {
++    return dri3_quarantined.load();
++  }
++
++  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y, bool x11_dri3, bool x11_auto_profile,
++                                                                          media_startup::cleanup_e *cleanup) {
++    if (cleanup) *cleanup = media_startup::cleanup_e::unknown;
+     if (init()) {
++      // No candidate-owned graphics resource has been created.
++      if (cleanup) *cleanup = media_startup::cleanup_e::complete;
+       return nullptr;
+     }
+ 
+     auto cuda = std::make_unique<gl_cuda_vram_t>();
++    auto retain_on_exception = util::fail_guard([&] {
++      if (x11_dri3 && cuda) {
++        quarantine_x11_dri3_startup();
++        cuda.release();
++      }
++    });
+ 
+     if (cuda->init(width, height, offset_x, offset_y, x11_dri3, x11_auto_profile)) {
++      if (x11_dri3) {
++        const auto released = cuda->release_startup();
++        if (cleanup) *cleanup = released;
++        if (released != media_startup::cleanup_e::complete) {
++          quarantine_x11_dri3_startup();
++          cuda.release();
++        }
++      }
++      retain_on_exception.disable();
+       return nullptr;
+     }
+ 
++    retain_on_exception.disable();
+     return cuda;
+   }
+ 
+   namespace nvfbc {
+     static PNVFBCCREATEINSTANCE createInstance {};
+     static NVFBC_API_FUNCTION_LIST func {.dwVersion = NVFBC_VERSION};
+ 
+     static constexpr inline NVFBC_BOOL nv_bool(bool b) {
+       return b ? NVFBC_TRUE : NVFBC_FALSE;
+     }
+ 
+     static void *handle {nullptr};
+ 
+     /**
+      * @brief Load NvFBC and create the CUDA capture helper.
+      *
+      * @return 0 on success; nonzero or negative platform status on failure.
+      */
+     int init() {
+       static bool funcs_loaded = false;
+ 
+       if (funcs_loaded) {
+         return 0;
+       }
+ 
+       if (!handle) {
+         handle = dyn::handle({"libnvidia-fbc.so.1", "libnvidia-fbc.so"});
+         if (!handle) {
+           return -1;
+         }
+       }
+ 
+       std::vector<std::tuple<dyn::apiproc *, const char *>> funcs {
+         {(dyn::apiproc *) &createInstance, "NvFBCCreateInstance"},
+       };
+ 
+       if (dyn::load(handle, funcs)) {
+         dlclose(handle);
+         handle = nullptr;
+ 
+         return -1;
+       }
+ 
+       auto status = cuda::nvfbc::createInstance(&cuda::nvfbc::func);
+       if (status) {
+         BOOST_LOG(error) << "Unable to create NvFBC instance"sv;
+ 
+         dlclose(handle);
+         handle = nullptr;
+         return -1;
+       }
+ 
+       funcs_loaded = true;
+       return 0;
+     }
+ 
+     /**
+      * @brief NvFBC CUDA context selected for a capture session.
+      */
+     class ctx_t {
+     public:
+       /**
+        * @brief Create an NvFBC session context for a native capture handle.
+        *
+        * @param handle Native library or object handle used by the operation.
+        */
+       ctx_t(NVFBC_SESSION_HANDLE handle) {
+         NVFBC_BIND_CONTEXT_PARAMS params {NVFBC_BIND_CONTEXT_PARAMS_VER};
+ 
+         if (func.nvFBCBindContext(handle, &params)) {
+           BOOST_LOG(error) << "Couldn't bind NvFBC context to current thread: " << func.nvFBCGetLastErrorStr(handle);
+         }
+ 
+         this->handle = handle;
+       }
+ 
+       ~ctx_t() {
+         NVFBC_RELEASE_CONTEXT_PARAMS params {NVFBC_RELEASE_CONTEXT_PARAMS_VER};
+         if (func.nvFBCReleaseContext(handle, &params)) {
+           BOOST_LOG(error) << "Couldn't release NvFBC context from current thread: " << func.nvFBCGetLastErrorStr(handle);
+--- a/src/platform/linux/cuda.h
++++ b/src/platform/linux/cuda.h
+@@ -21,6 +21,7 @@
+   #include "dri3_policy.h"
+ 
+ struct AVBufferRef;
++namespace media_startup { enum class cleanup_e; }
+ 
+ namespace platf {
+   struct avcodec_encode_device_t;
+@@ -80,7 +81,13 @@
+    * @param offset_y Offset of content in captured frame.
+    * @return FFmpeg encoding device context.
+    */
+-  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y, bool x11_dri3 = false, bool x11_auto_profile = false);
++  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y, bool x11_dri3 = false, bool x11_auto_profile = false,
++                                                                          media_startup::cleanup_e *cleanup = nullptr);
++
++  /** @brief Prevent subsequent DRI3 reuse after an unobservable initialization teardown. */
++  void quarantine_x11_dri3_startup();
++  /** @brief A retained unknown CUDA owner cannot be bypassed by a later SHM startup. */
++  bool x11_dri3_quarantined();
+ 
+   /** @brief Open the unprivileged render node matching CUDA device zero. Caller owns the FD. */
+   int open_x11_render_node();
+--- a/src/platform/linux/graphics.cpp
++++ b/src/platform/linux/graphics.cpp
+@@ -490,7 +490,7 @@
+     return eglGetError() != EGL_SUCCESS;
+   }
+ 
+-  display_t make_display(std::variant<gbm::gbm_t::pointer, wl_display *, _XDisplay *> native_display) {
++  display_t make_display(std::variant<gbm::gbm_t::pointer, wl_display *, _XDisplay *> native_display, display_t *failed_owner) {
+     int egl_platform;
+     void *native_display_p;
+ 
+@@ -527,6 +527,10 @@
+       return nullptr;
+     }
+     display_t display {raw_display};
++    // A strict startup caller checks eglTerminate itself, including partial initialization.
++    auto preserve_failure = util::fail_guard([&] {
++      if (failed_owner) *failed_owner = std::move(display);
++    });
+ 
+     int major;
+     int minor;
+@@ -562,13 +566,14 @@
+       }
+     }
+ 
++    preserve_failure.disable();
+     return display;
+   }
+ 
+   /**
+    * @brief Create an EGL/OpenGL context for capture or conversion.
+    */
+-  std::optional<ctx_t> make_ctx(display_t::pointer display) {
++  std::optional<ctx_t> make_ctx(display_t::pointer display, ctx_t *failed_owner) {
+     bool nice_warning = false;
+ 
+     constexpr int conf_attr[] {
+@@ -609,6 +614,10 @@
+     }
+ 
+     ctx_t ctx {display, raw_ctx};
++    // A failed make-current or GL load must not silently destroy an unobserved context.
++    auto preserve_failure = util::fail_guard([&] {
++      if (failed_owner) *failed_owner = std::move(ctx);
++    });
+ 
+     EGLint actual_priority = EGL_CONTEXT_PRIORITY_MEDIUM_IMG;
+     std::string actual_priority_str = "MEDIUM";
+@@ -658,6 +667,7 @@
+ 
+     gl::ctx.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+ 
++    preserve_failure.disable();
+     return ctx;
+   }
+ 
+--- a/src/platform/linux/graphics.h
++++ b/src/platform/linux/graphics.h
+@@ -509,14 +509,15 @@
+    * @param native_display Native display.
+    * @return Constructed display object.
+    */
+-  display_t make_display(std::variant<gbm::gbm_t::pointer, wl_display *, _XDisplay *> native_display);
++  display_t make_display(std::variant<gbm::gbm_t::pointer, wl_display *, _XDisplay *> native_display,
++                         display_t *failed_owner = nullptr);
+   /**
+    * @brief Create an EGL/OpenGL context for capture or conversion.
+    *
+    * @param display Display object or identifier associated with the operation.
+    * @return EGL context wrapper, or std::nullopt when context creation fails.
+    */
+-  std::optional<ctx_t> make_ctx(display_t::pointer display);
++  std::optional<ctx_t> make_ctx(display_t::pointer display, ctx_t *failed_owner = nullptr);
+ 
+   /**
+    * @brief Allows the EGL privileged worker thread to be constructed early.

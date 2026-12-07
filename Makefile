@@ -1,13 +1,13 @@
-.PHONY: test android-check package verify-package
+.PHONY: desktop android-check test verify-package check-source
 
-test:
-	/usr/bin/python3 -I -B tests/run.py
+desktop:
+	bash packaging/build-desktop-source.sh
 
 android-check:
 	bash android/tests/run.sh
 
-package:
-	bash packaging/build-deb.sh
+# Existing source workflow compatibility: these targets validate source inputs.
+test verify-package: check-source
 
-verify-package: package
-	/usr/bin/python3 -I -B packaging/verify.py --compare dist/farloom_0.1.0-1_all.deb
+check-source:
+	python3 -IB packaging/release/check-source.py

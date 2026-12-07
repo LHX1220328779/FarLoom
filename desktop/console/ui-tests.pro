@@ -1,9 +1,0 @@
-QT = core gui widgets network dbus testlib
-CONFIG += c++17 console release testcase
-CONFIG -= app_bundle
-TARGET = console-ui-tests
-SOURCES = ui-tests.cpp model.cpp advancedsettings.cpp controller.cpp process.cpp discovery.cpp hostapi.cpp avahi.cpp hostmanager.cpp hostpanel.cpp
-HEADERS = model.h advancedsettings.h controller.h process.h discovery.h hostapi.h avahi.h hostmanager.h hostpanel.h
-QMAKE_CXXFLAGS += -Wall -Wextra -Werror -fstack-protector-strong
-QMAKE_LFLAGS += -Wl,-z,relro,-z,now
-LIBS += -lcrypto

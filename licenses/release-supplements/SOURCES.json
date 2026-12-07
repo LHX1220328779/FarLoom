@@ -1,0 +1,25 @@
+{
+  "dlopen2-0.8.2": {
+    "license": "MIT",
+    "text": "dlopen2/LICENSE",
+    "repository": "https://github.com/OpenByteDev/dlopen2",
+    "commit": "cc80e4a0a90d499b677fdf7743699b4b3a43a989",
+    "sha256": "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2"
+  },
+  "dlopen2_derive-0.4.3": {
+    "license": "MIT",
+    "text": "dlopen2/LICENSE",
+    "repository": "https://github.com/OpenByteDev/dlopen2",
+    "commit": "cc80e4a0a90d499b677fdf7743699b4b3a43a989",
+    "sha256": "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2"
+  },
+  "selectors-0.41.0": {
+    "license": "MPL-2.0",
+    "text": "selectors/LICENSE",
+    "repository": "https://github.com/servo/stylo",
+    "commit": "34d25f741765a0bdb894f8271852e633299352d8",
+    "source_notice": "selectors/lib.rs names Mozilla Public License v2.0 and links to mozilla.org/MPL/2.0",
+    "license_source": "https://www.mozilla.org/media/MPL/2.0/index.txt",
+    "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
+  }
+}

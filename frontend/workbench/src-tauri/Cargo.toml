@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
+[workspace]
+members = ["core"]
+resolver = "2"
+
 [lib]
 name = "farloom_shell"
 crate-type = ["lib", "cdylib", "staticlib"]
@@ -18,8 +22,7 @@ serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
-gdkx11 = "0.19"
-x11 = { version = "2", features = ["xlib"] }
+farloom-core = { path = "core" }
 
 [profile.dev]
 debug = 0

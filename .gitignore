@@ -20,3 +20,5 @@ android/source/build/
 *.pfx
 adbkey*
 .env*
+
+!packaging/release/desktop-update.pub.pem

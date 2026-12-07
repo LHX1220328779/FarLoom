@@ -1,0 +1,1410 @@
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -97,6 +97,7 @@
+   using cdf_t = util::safe_ptr<CudaFunctions, cff>;
+ 
+   static cdf_t cdf;
++  static std::atomic_bool dri3_quarantined {false};
+ 
+   inline static int check(CUresult result, const std::string_view &sv) {
+     if (result != CUDA_SUCCESS) {
+@@ -903,7 +904,7 @@
+    * @param index CUDA device index to open.
+    * @return File descriptor or -1 on failure.
+    */
+-  file_t open_drm_fd_for_cuda_device(int index) {
++  file_t open_drm_fd_for_cuda_device(int index, bool render_only = false) {
+     CUdevice device;
+     CU_CHECK(cdf->cuDeviceGet(&device, index), "Couldn't get CUDA device");
+ 
+@@ -917,6 +918,23 @@
+     std::transform(pci_bus_id.begin(), pci_bus_id.end(), pci_bus_id.begin(), [](char c) {
+       return std::tolower(c);
+     });
++
++    // Render nodes can be exposed without the redundant /sys/bus/pci symlinks.
++    // Match the canonical DRM device's PCI identity before opening it.
++    if (render_only) {
++      try {
++        for (const auto &entry : fs::directory_iterator {"/sys/class/drm"}) {
++          const auto name = entry.path().filename().string();
++          if (!std::string_view {name}.starts_with("renderD")) continue;
++          if (fs::canonical(entry.path() / "device").filename() == pci_bus_id.data()) {
++            return ::open((fs::path {"/dev/dri"} / name).c_str(), O_RDWR | O_CLOEXEC);
++          }
++        }
++      } catch (const fs::filesystem_error &error) {
++        BOOST_LOG(warning) << "CUDA render-node lookup failed: " << error.what();
++      }
++      return -1;
++    }
+ 
+     // Look for the name of the primary node in sysfs
+     try {
+@@ -926,7 +944,7 @@
+       for (auto &entry : fs::directory_iterator {sysfs_dir}) {
+         auto file = entry.path().filename();
+         auto filestring = file.generic_string();
+-        if (std::string_view {filestring}.substr(0, 4) != "card"sv) {
++        if (!std::string_view {filestring}.starts_with(render_only ? "renderD"sv : "card"sv)) {
+           continue;
+         }
+ 
+@@ -934,6 +952,9 @@
+ 
+         fs::path dri_path {"/dev/dri"sv};
+         auto device_path = dri_path / file;
++        if (render_only) {
++          return ::open(device_path.c_str(), O_RDWR | O_CLOEXEC);
++        }
+ #ifdef SUNSHINE_BUILD_DRM
+         return platf::kms::privileged_open_drm_card_fd(device_path.c_str());
+ #else
+@@ -951,6 +972,14 @@
+   /**
+    * @brief CUDA frame resources registered for interop conversion.
+    */
++  int open_x11_render_node() {
++    if (dri3_quarantined || init()) {
++      return -1;
++    }
++    auto file = open_drm_fd_for_cuda_device(0, true);
++    return std::exchange(file.el, -1);
++  }
++
+   struct cu_resources {
+     registered_resource_t y_res;  ///< Y res.
+     registered_resource_t u_res;  ///< U res.
+@@ -971,12 +1000,17 @@
+      * @param offset_y Offset of content in captured frame.
+      * @return 0 on success or -1 on failure.
+      */
+-    int init(int in_width, int in_height, int offset_x, int offset_y) {
++    int init(int in_width, int in_height, int offset_x, int offset_y, bool x11_dri3, bool x11_auto_profile) {
+       // This must be non-zero to tell the video core that it's a hardware encoding device.
+       data = (void *) 0x1;
+ 
+       // TODO: Support more than one CUDA device
+-      file = std::move(open_drm_fd_for_cuda_device(0));
++      strict_x11 = x11_dri3;
++      automatic_profile = strict_x11 && x11_auto_profile;
++      const auto *cache = std::getenv("FARLOOM_LAB_DRI3_IMPORT_CACHE");
++      cache_imports = strict_x11 && farloom_dri3_policy::enabled(cache, automatic_profile);
++      if (strict_x11) BOOST_LOG(info) << "FARLOOM_DRI3 import_cache=" << int(cache_imports);
++      file = std::move(open_drm_fd_for_cuda_device(0, x11_dri3));
+       if (file.el < 0) {
+         char string[1024];
+         BOOST_LOG(error) << "Couldn't open DRM FD for CUDA device: "sv << strerror_r(errno, string, sizeof(string));
+@@ -1046,6 +1079,19 @@
+ 
+       this->sws = std::move(*sws_opt);
+ 
++      if (strict_x11) {
++        if (sw_format != AV_PIX_FMT_NV12 || width != frame->width || height != frame->height) return -1;
++        auto kernel = cuda::sws_t::make(width, height, width, height, width * 4);
++        if (!kernel) return -1;
++        rgba_kernel = std::move(*kernel);
++        stream = make_stream(CU_STREAM_NON_BLOCKING);
++        if (!stream) return -1;
++        CU_CHECK(cdf->cuGraphicsGLRegisterImage(&rgba_resource, sws.tex[0], GL_TEXTURE_2D,
++                                               CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register DRI3 RGB texture");
++        BOOST_LOG(info) << "FARLOOM_DRI3 conversion=rgba_cuda_kernel";
++        return 0;
++      }
++
+       if (is_yuv444) {
+         auto yuv444_opt = egl::create_yuv444_target(frame->width, frame->height, sw_format);
+         if (!yuv444_opt) {
+@@ -1067,7 +1113,11 @@
+         return -1;
+       }
+ 
+-      cuda_ctx->stream = stream.get();
++      // FFmpeg/NVENC may already have cached its stream at avcodec_open2().
++      // The X11 path explicitly completes the conversion before returning.
++      if (!strict_x11) {
++        cuda_ctx->stream = stream.get();
++      }
+ 
+       if (is_yuv444) {
+         CU_CHECK(cdf->cuGraphicsGLRegisterImage(&cu_res.y_res, yuv444->tex[0], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register Y texture");
+@@ -1086,9 +1136,45 @@
+      * @return 0 on success or -1 on failure.
+      */
+     int convert(platf::img_t &img) override {
++      using clock = farloom_host_stages::clock;
++      const auto begin = clock::now();
++      if (strict_x11 && completion.failed) return -1;
+       auto &descriptor = (egl::img_descriptor_t &) img;
+-
+-      if (descriptor.sequence == 0) {
++      GLuint source_texture = 0;
++      if (strict_x11 && cache_imports && descriptor.sequence) {
++        std::erase_if(imports, [](const auto &entry) { return entry.image.expired(); });
++        auto entry = std::find_if(imports.begin(), imports.end(), [&](const auto &entry) {
++          return entry.image.lock().get() == &img;
++        });
++        if (entry == imports.end()) {
++          auto imported = egl::import_source(display.get(), descriptor.sd);
++          if (!imported) return -1;
++          imports.push_back({img.weak_from_this(), std::move(*imported)});
++          entry = std::prev(imports.end());
++          ++import_count;
++        }
++        source_texture = entry->rgb->tex[0];
++        // Capture has completed the producer pixel read before this import.
++        // Rebind the sibling after each external write; retain only weak pool
++        // references so the cache cannot keep capture buffers alive.
++        gl::ctx.BindTexture(GL_TEXTURE_2D, source_texture);
++        gl::egl_image_target_texture_2d()(GL_TEXTURE_2D, entry->rgb->xrgb8);
++        gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
++        if (gl::ctx.GetError() != GL_NO_ERROR) {
++          BOOST_LOG(error) << "FARLOOM_DRI3 image_rebind_failed";
++          return -1;
++        }
++      } else if (strict_x11 && descriptor.sequence) {
++        // Re-import after every producer completion. A persistent EGL sibling
++        // can retain earlier buffer contents after the external X copy;
++        // re-binding that sibling alone did not eliminate observed old frames.
++        rgb = egl::rgb_t {};
++        auto imported = egl::import_source(display.get(), descriptor.sd);
++        if (!imported) return -1;
++        rgb = std::move(*imported);
++        ++import_count;
++        source_texture = rgb->tex[0];
++      } else if (descriptor.sequence == 0) {
+         // For dummy images, use a blank RGB texture instead of importing a DMA-BUF
+         rgb = egl::create_blank(img);
+       } else if (descriptor.sequence > sequence) {
+@@ -1105,17 +1191,108 @@
+         rgb = std::move(*rgb_opt);
+       }
+ 
++      // Retain the source image before any GL work; a failed CUDA drain may
++      // leave GL/CUDA references alive beyond capture and encoder teardown.
++      if (strict_x11) {
++        held_input = img.shared_from_this();
++        completion.driver = cdf.get();
++        completion.stream = stream.get();
++        completion.resource = rgba_resource.get();
++      }
++      auto error_drain = util::fail_guard([&] {
++        if (!strict_x11) return;
++        completion.drain();
++        // Mapping itself can fail after GL has queued a source read. CUDA
++        // context completion alone does not prove that those GL reads ended.
++        gl::ctx.Finish();
++        completion.unknown |= gl::ctx.GetError() != GL_NO_ERROR;
++        if (completion.unknown) dri3_quarantined = true;
++        else held_input.reset();
++        BOOST_LOG(error) << "FARLOOM_DRI3 conversion_failed retained=" << int(completion.unknown);
++      });
+       auto fmt_desc = av_pix_fmt_desc_get(sw_format);
+ 
+-      sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0], is_yuv444);
+-
+-      if (is_yuv444) {
++      if (!source_texture) source_texture = rgb->tex[0];
++      const auto imported = clock::now();
++      sws.load_vram(descriptor, offset_x, offset_y, source_texture, is_yuv444);
++      const auto loaded = clock::now();
++      auto mapped = loaded;
++
++      if (strict_x11) {
++        // Cursor composition already writes tex[0]. Without a cursor, copy to that
++        // owned texture before mapping: an imported EGL image is not a CUDA-owned GL allocation.
++        if (sws.loaded_texture != static_cast<int>(sws.tex[0])) {
++          auto source = gl::frame_buf_t::make(1);
++          source.bind(&source_texture, &source_texture + 1);
++          source.copy(0, sws.tex[0], 0, 0, width, height);
++        }
++        auto &resource = completion.resource;
++        auto &texture = completion.texture;
++        CU_CHECK(cdf->cuGraphicsMapResources(1, &resource, stream.get()), "Couldn't map DRI3 RGB texture");
++        completion.mapped = true;
++        CUarray array;
++        CU_CHECK(cdf->cuGraphicsSubResourceGetMappedArray(&array, resource, 0, 0), "Couldn't get DRI3 RGB array");
++        CUDA_RESOURCE_DESC res {};
++        res.resType = CU_RESOURCE_TYPE_ARRAY;
++        res.res.array.hArray = array;
++        CUDA_TEXTURE_DESC desc {};
++        desc.addressMode[0] = desc.addressMode[1] = CU_TR_ADDRESS_MODE_CLAMP;
++        desc.filterMode = CU_TR_FILTER_MODE_POINT;
++        CU_CHECK(cdf->cuTexObjectCreate(&texture, &res, &desc, nullptr), "Couldn't create DRI3 RGB sampler");
++        mapped = clock::now();
++        if (rgba_kernel.convert_nv12_rgba(frame->data[0], frame->data[1], frame->linesize[0],
++                                         frame->linesize[1], texture, stream.get())) return -1;
++        if (!completion.finish()) return -1;
++        // Explicit diagnosis only: record the synthetic marker immediately before
++        // handing this NV12 frame to NVENC. This readback is not a performance arm.
++        static const bool trace_content = [] {
++          const auto *value = std::getenv("FARLOOM_LAB_DRI3_CONTENT_TRACE");
++          return value && std::string_view(value) == "1";
++        }();
++        if (trace_content && descriptor.sequence && width == 3840 && height == 2160) {
++          constexpr int trace_width = 352, trace_height = 16;
++          std::array<uint8_t, trace_width * trace_height> luma {};
++          CUDA_MEMCPY2D read {};
++          read.srcMemoryType = CU_MEMORYTYPE_DEVICE;
++          read.srcDevice = reinterpret_cast<CUdeviceptr>(frame->data[0]);
++          read.srcPitch = frame->linesize[0];
++          read.srcXInBytes = 40; read.srcY = 40;
++          read.dstMemoryType = CU_MEMORYTYPE_HOST;
++          read.dstHost = luma.data(); read.dstPitch = trace_width;
++          read.WidthInBytes = trace_width; read.Height = trace_height;
++          CU_CHECK(cdf->cuMemcpy2D(&read), "Couldn't read DRI3 diagnostic marker");
++          std::ostringstream marker;
++          marker << "FARLOOM_DRI3_CONTENT capture_sequence=" << descriptor.sequence
++                 << " end_monotonic_ns="
++                 << std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now().time_since_epoch()).count()
++                 << " luma=";
++          for (int row = 0; row < 2; ++row) {
++            for (int col = 0; col < 30; ++col) {
++              unsigned sum = 0;
++              for (int y = 0; y < 4; ++y)
++                for (int x = 0; x < 4; ++x)
++                  sum += luma[(row * 12 + y) * trace_width + col * 12 + x];
++              if (row || col) marker << ',';
++              marker << sum / 16;
++            }
++          }
++          BOOST_LOG(info) << marker.str();
++        }
++        held_input.reset();
++      } else if (is_yuv444) {
+         // Perform the color conversion and scaling in GL
+-        sws.convert_yuv444(yuv444->buf);
++        if (sws.convert_yuv444(yuv444->buf) < 0) {
++          return -1;
++        }
+ 
+         // Map the GL textures to read for CUDA
+         std::array<CUgraphicsResource, 3> resources = {{cu_res.y_res.get(), cu_res.u_res.get(), cu_res.v_res.get()}};
+         CU_CHECK(cdf->cuGraphicsMapResources(resources.size(), resources.data(), stream.get()), "Couldn't map GL textures in CUDA");
++        mapped = clock::now();
++        auto unmap_on_error = util::fail_guard([&] {
++          cdf->cuGraphicsUnmapResources(resources.size(), resources.data(), stream.get());
++          cdf->cuStreamSynchronize(stream.get());
++        });
+ 
+         // Copy from the GL textures to the target CUDA frame
+         for (int i = 0; i < 3; i++) {
+@@ -1129,18 +1306,26 @@
+           cpy.WidthInBytes = (frame->width * fmt_desc->comp[i].step);
+           cpy.Height = frame->height;
+ 
+-          CU_CHECK_IGNORE(cdf->cuMemcpy2DAsync(&cpy, stream.get()), "Couldn't copy texture to CUDA frame");
++          CU_CHECK(cdf->cuMemcpy2DAsync(&cpy, stream.get()), "Couldn't copy texture to CUDA frame");
+         }
+         // Unmap the textures to allow modification from GL again
+         CU_CHECK(cdf->cuGraphicsUnmapResources(resources.size(), resources.data(), stream.get()), "Couldn't unmap GL textures from CUDA");
++        unmap_on_error.disable();
+ 
+       } else {
+         // Perform the color conversion and scaling in GL
+-        sws.convert_nv12(nv12->buf);
++        if (sws.convert_nv12(nv12->buf) < 0) {
++          return -1;
++        }
+ 
+         // Map the GL textures to read for CUDA
+         std::array<CUgraphicsResource, 2> resources = {{cu_res.y_res.get(), cu_res.uv_res.get()}};
+         CU_CHECK(cdf->cuGraphicsMapResources(resources.size(), resources.data(), stream.get()), "Couldn't map GL textures in CUDA");
++        mapped = clock::now();
++        auto unmap_on_error = util::fail_guard([&] {
++          cdf->cuGraphicsUnmapResources(resources.size(), resources.data(), stream.get());
++          cdf->cuStreamSynchronize(stream.get());
++        });
+ 
+         // Copy from the GL textures to the target CUDA frame
+         for (int i = 0; i < 2; i++) {
+@@ -1154,12 +1339,25 @@
+           cpy.WidthInBytes = (frame->width * fmt_desc->comp[i].step) >> (i ? fmt_desc->log2_chroma_w : 0);
+           cpy.Height = frame->height >> (i ? fmt_desc->log2_chroma_h : 0);
+ 
+-          CU_CHECK_IGNORE(cdf->cuMemcpy2DAsync(&cpy, stream.get()), "Couldn't copy texture to CUDA frame");
++          CU_CHECK(cdf->cuMemcpy2DAsync(&cpy, stream.get()), "Couldn't copy texture to CUDA frame");
+         }
+         // Unmap the textures to allow modification from GL again
+         CU_CHECK(cdf->cuGraphicsUnmapResources(resources.size(), resources.data(), stream.get()), "Couldn't unmap GL textures from CUDA");
+-      }
+-
++        unmap_on_error.disable();
++      }
++
++      error_drain.disable();
++      if (strict_x11) {
++        ++completed;
++        const auto done = clock::now();
++        if (completed == 1) timing.start = begin;
++        timing.import.add(imported - begin);
++        timing.cursor.add(loaded - imported);
++        timing.convert_map.add(mapped - loaded);
++        timing.kernel_wait.add(done - mapped);
++        timing.total.add(done - begin);
++        farloom_host_stages::emit("dri3_kernel", timing, done);
++      }
+       return 0;
+     }
+ 
+@@ -1168,8 +1366,32 @@
+      */
+     void apply_colorspace() override {
+       sws.apply_colorspace(colorspace, is_yuv444);
+-    }
+-
++      if (strict_x11) rgba_kernel.apply_colorspace(colorspace);
++    }
++
++    /** @brief Report completion before registered textures and stream are released. */
++    ~gl_cuda_vram_t() override {
++      if (strict_x11) {
++        BOOST_LOG(info) << "FARLOOM_DRI3 converter_release completed=" << completed << " imports=" << import_count;
++      }
++    }
++
++    /** @brief Per-window CPU wall times, including GL/CUDA synchronization (not kernel-only time). */
++    struct timing_t {
++      farloom_host_stages::time_point start {};
++      farloom_host_stages::timing import, cursor, convert_map, kernel_wait, total;
++      void append(std::ostream &out) const {
++        import.append(out, "import"); cursor.append(out, "cursor");
++        convert_map.append(out, "convert_map"); kernel_wait.append(out, "kernel_wait"); total.append(out, "total");
++      }
++    } timing;
++
++    dri3_completion_t<CudaFunctions, CUstream, CUgraphicsResource, CUtexObject> completion;
++    std::shared_ptr<platf::img_t> held_input;  ///< Retained if failed GPU work cannot be proven complete.
++    bool strict_x11 = false;  ///< Explicit X11 experiment, with completion before encoder handoff.
++    bool automatic_profile = false;  ///< Exact native HEVC 4K120 SDR profile selected by capture.
++    bool cache_imports = false;  ///< Reuse only after producer read completion; explicit override retained.
++    uint64_t completed = 0;  ///< Completed conversions, including pre-stream encoder probes.
+     file_t file;  ///< File descriptor for the imported DMA-BUF.
+     gbm::gbm_t gbm;  ///< GBM device used for buffer allocation..
+     egl::display_t display;  ///< EGL display used to import captured frames.
+@@ -1189,7 +1410,16 @@
+ 
+     std::uint64_t sequence;  ///< Capture sequence number associated with the frame.
+     egl::rgb_t rgb;  ///< Imported RGB source image used before CUDA conversion.
+-
++    uint64_t import_count = 0;  ///< Actual EGL imports across this converter lifetime.
++    /** @brief Import lifetime follows a live capture pool image without retaining that image. */
++    struct imported_t {
++      std::weak_ptr<platf::img_t> image;  ///< Detects release or replacement of a pool allocation.
++      egl::rgb_t rgb;  ///< EGL sibling released on pruning or converter destruction.
++    };
++    std::vector<imported_t> imports;  ///< Bounded by live pool images plus entries awaiting pruning.
++
++    cuda::sws_t rgba_kernel;  ///< Existing NV12 kernel with explicit RGBA channel input.
++    registered_resource_t rgba_resource;  ///< Owned GL RGB storage mapped read-only for the kernel.
+     cu_resources cu_res;  ///< CUDA graphics resources registered for the current frame.
+ 
+     int offset_x;  ///< Horizontal offset in physical pixels.
+@@ -1197,6 +1427,22 @@
+ 
+     bool is_yuv444;  ///< Whether the CUDA converter outputs YUV 4:4:4.
+   };
++
++  /** @brief Restrict the worker to explicitly selected native 4K DRI3 frames. */
++  bool x11_dri3_concurrent_encode(const platf::avcodec_encode_device_t *device) {
++    const auto *converter = dynamic_cast<const gl_cuda_vram_t *>(device);
++    const auto *enabled = std::getenv("FARLOOM_LAB_DRI3_CONCURRENT_ENCODE");
++    return converter && farloom_dri3_policy::enabled(enabled, converter->automatic_profile && converter->cache_imports) &&
++           converter->strict_x11 &&
++           !converter->completion.failed && converter->width == 3840 && converter->height == 2160 &&
++           converter->sw_format == AV_PIX_FMT_NV12;
++  }
++
++  /** @brief Report uncertain conversion completion before any CUDA input is released. */
++  bool x11_dri3_unsafe_to_release(const platf::avcodec_encode_device_t *device) {
++    const auto *gl = dynamic_cast<const gl_cuda_vram_t *>(device);
++    return gl && gl->strict_x11 && gl->completion.unknown;
++  }
+ 
+   /**
+    * @brief Create AVCodec encode device.
+@@ -1234,14 +1479,14 @@
+    * @param offset_y Offset of content in captured frame.
+    * @return FFmpeg encoding device context.
+    */
+-  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y) {
++  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y, bool x11_dri3, bool x11_auto_profile) {
+     if (init()) {
+       return nullptr;
+     }
+ 
+     auto cuda = std::make_unique<gl_cuda_vram_t>();
+ 
+-    if (cuda->init(width, height, offset_x, offset_y)) {
++    if (cuda->init(width, height, offset_x, offset_y, x11_dri3, x11_auto_profile)) {
+       return nullptr;
+     }
+ 
+--- a/src/platform/linux/cuda.cu
++++ b/src/platform/linux/cuda.cu
+@@ -170,6 +170,14 @@
+     return (dot(pixel, make_float3(vec_v)) + vec_v.w) * color_matrix->range_uv.x + color_matrix->range_uv.y;
+   }
+ 
++  /** @brief Sample identical RGB values from BGR host uploads or RGBA GL storage. */
++  template<bool rgba>
++  inline __device__ float3 nv12_rgb(float4 pixel) {
++    if constexpr (rgba) return make_float3(pixel.x, pixel.y, pixel.z);
++    return bgra_to_rgb(pixel);
++  }
++
++  template<bool rgba = false>
+   __global__ void RGBA_to_NV12(
+     cudaTextureObject_t srcImage,
+     std::uint8_t *dstY,
+@@ -200,10 +208,10 @@
+     uint8_t *dstY1 = dstY + idX + (idY + 1) * dstPitchY;
+     dstUV = dstUV + idX + (idY / 2 * dstPitchUV);
+ 
+-    float3 rgb_lt = bgra_to_rgb(tex2D<float4>(srcImage, x, y));
+-    float3 rgb_rt = bgra_to_rgb(tex2D<float4>(srcImage, x + scale, y));
+-    float3 rgb_lb = bgra_to_rgb(tex2D<float4>(srcImage, x, y + scale));
+-    float3 rgb_rb = bgra_to_rgb(tex2D<float4>(srcImage, x + scale, y + scale));
++    float3 rgb_lt = nv12_rgb<rgba>(tex2D<float4>(srcImage, x, y));
++    float3 rgb_rt = nv12_rgb<rgba>(tex2D<float4>(srcImage, x + scale, y));
++    float3 rgb_lb = nv12_rgb<rgba>(tex2D<float4>(srcImage, x, y + scale));
++    float3 rgb_rb = nv12_rgb<rgba>(tex2D<float4>(srcImage, x + scale, y + scale));
+ 
+     float2 uv_lt = calcUV(rgb_lt, color_matrix) * 255.0f;
+     float2 uv_rt = calcUV(rgb_rt, color_matrix) * 255.0f;
+@@ -376,9 +384,18 @@
+     dim3 block(threadsPerBlock);
+     dim3 grid(div_align(threadsX, threadsPerBlock), threadsY);
+ 
+-    RGBA_to_NV12<<<grid, block, 0, stream>>>(texture, Y, UV, pitchY, pitchUV, scale, viewport, (cuda_color_t *) color_matrix.get());
++    RGBA_to_NV12<false><<<grid, block, 0, stream>>>(texture, Y, UV, pitchY, pitchUV, scale, viewport, (cuda_color_t *) color_matrix.get());
+ 
+     return CU_CHECK_IGNORE(cudaGetLastError(), "RGBA_to_NV12 failed");
++  }
++
++  int sws_t::convert_nv12_rgba(std::uint8_t *Y, std::uint8_t *UV, std::uint32_t pitchY, std::uint32_t pitchUV,
++                             cudaTextureObject_t texture, stream_t::pointer stream) {
++    dim3 block(threadsPerBlock);
++    dim3 grid(div_align(viewport.width / 2, threadsPerBlock), viewport.height / 2);
++    RGBA_to_NV12<true><<<grid, block, 0, stream>>>(texture, Y, UV, pitchY, pitchUV, scale, viewport,
++                                               (cuda_color_t *) color_matrix.get());
++    return CU_CHECK_IGNORE(cudaGetLastError(), "RGBA GL to NV12 failed");
+   }
+ 
+   int sws_t::convert_yuv444(std::uint8_t *Y, std::uint8_t *U, std::uint8_t *V, std::uint32_t pitch, cudaTextureObject_t texture, stream_t::pointer stream) {
+--- a/src/platform/linux/cuda.h
++++ b/src/platform/linux/cuda.h
+@@ -17,6 +17,8 @@
+ 
+   // local includes
+   #include "src/video_colorspace.h"
++  #include "dri3_completion.h"
++  #include "dri3_policy.h"
+ 
+ struct AVBufferRef;
+ 
+@@ -78,7 +79,16 @@
+    * @param offset_y Offset of content in captured frame.
+    * @return FFmpeg encoding device context.
+    */
+-  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y);
++  std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y, bool x11_dri3 = false, bool x11_auto_profile = false);
++
++  /** @brief Open the unprivileged render node matching CUDA device zero. Caller owns the FD. */
++  int open_x11_render_node();
++
++  /** @brief True only when the experimental converter could not drain failed GPU work. */
++  bool x11_dri3_unsafe_to_release(const platf::avcodec_encode_device_t *device);
++
++  /** @brief Allow double-buffered encoding only for the explicit native DRI3 NV12 experiment. */
++  bool x11_dri3_concurrent_encode(const platf::avcodec_encode_device_t *device);
+ 
+   int init();
+ }  // namespace cuda
+@@ -154,6 +164,8 @@
+     // Converts loaded image into a CUDevicePtr
+     int convert_nv12(std::uint8_t *Y, std::uint8_t *UV, std::uint32_t pitchY, std::uint32_t pitchUV, cudaTextureObject_t texture, stream_t::pointer stream);
+     int convert_nv12(std::uint8_t *Y, std::uint8_t *UV, std::uint32_t pitchY, std::uint32_t pitchUV, cudaTextureObject_t texture, stream_t::pointer stream, const viewport_t &viewport);
++    /** @brief Convert an RGBA GL texture using the same sampling and rounding as BGR uploads. */
++    int convert_nv12_rgba(std::uint8_t *Y, std::uint8_t *UV, std::uint32_t pitchY, std::uint32_t pitchUV, cudaTextureObject_t texture, stream_t::pointer stream);
+     int convert_yuv444(std::uint8_t *Y, std::uint8_t *U, std::uint8_t *V, std::uint32_t pitch, cudaTextureObject_t texture, stream_t::pointer stream);
+     int convert_yuv444(std::uint8_t *Y, std::uint8_t *U, std::uint8_t *V, std::uint32_t pitch, cudaTextureObject_t texture, stream_t::pointer stream, const viewport_t &viewport);
+ 
+--- a/src/platform/linux/x11grab.cpp
++++ b/src/platform/linux/x11grab.cpp
+@@ -4,6 +4,11 @@
+  */
+ // standard includes
+ #include <fstream>
++#include <gbm.h>
++#include <poll.h>
++#include <xcb/xcbext.h>
++#include <X11/Xmd.h>
++#include <X11/extensions/dri3proto.h>
+ #include <ranges>
+ #include <thread>
+ 
+@@ -15,6 +20,7 @@
+ #include <X11/X.h>
+ #include <X11/Xlib.h>
+ #include <X11/Xutil.h>
++#include <X11/extensions/syncproto.h>
+ #include <xcb/shm.h>
+ #include <xcb/xfixes.h>
+ 
+@@ -698,7 +704,7 @@
+      * @param cursor Cursor image or visibility state to composite.
+      * @return Capture status reported to the streaming pipeline.
+      */
+-    capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
++    virtual capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
+       if (auto status = layout_status(); status != capture_e::ok) {
+         return status;
+       }
+@@ -788,6 +794,10 @@
+   /**
+    * @brief X11 shared-memory image dimensions and identifiers.
+    */
++#ifdef SUNSHINE_BUILD_CUDA
++  #include "x11_dri3.h"
++#endif
++
+   struct shm_attr_t: public x11_attr_t {
+     x11::xdisplay_t shm_xdisplay;  ///< X11 display held separately to prevent races with x11_attr_t::xdisplay.
+     std::shared_ptr<xcb_connection_t> xcb;  ///< Also retained by captured frame buffers.
+@@ -1063,6 +1073,9 @@
+ 
+ bool farloom_host_stages::capture_selected(const platf::display_t &display) {
+   const auto *shm = dynamic_cast<const platf::shm_attr_t *>(&display);
++#ifdef SUNSHINE_BUILD_CUDA
++  if (dynamic_cast<const platf::dri3_attr_t *>(&display)) return true;
++#endif
+   return shm && shm->stage_capture;
+ }
+ 
+@@ -1087,6 +1100,25 @@
+ 
+       return nullptr;
+     }
++
++#ifdef SUNSHINE_BUILD_CUDA
++    const char *dri3_option = std::getenv("FARLOOM_LAB_X11_DRI3");
++    const bool automatic_profile = farloom_dri3_policy::eligible(config.videoFormat, config.width, config.height,
++      config.framerate, config.framerateX100, config.dynamicRange, config.chromaSamplingType);
++    if (hwdevice_type == mem_type_e::cuda && farloom_dri3_policy::enabled(dri3_option, automatic_profile)) {
++      auto dri3 = std::make_shared<dri3_attr_t>(hwdevice_type);
++      const int status = dri3->init(display_name, config);
++      if (status == 0) {
++        BOOST_LOG(info) << "FARLOOM_DRI3 policy=" << (dri3_option ? "explicit" : "automatic");
++        return dri3;
++      }
++      if (status == 2) {
++        BOOST_LOG(info) << "FARLOOM_DRI3 ineligible: native SDR NV12 required";
++      } else {
++        BOOST_LOG(warning) << "FARLOOM_DRI3 fallback: capability unavailable";
++      }
++    }
++#endif
+ 
+     // Attempt to use shared memory X11 to avoid copying the frame
+     auto shm_disp = std::make_shared<shm_attr_t>(hwdevice_type);
+--- /dev/null
++++ b/src/platform/linux/x11_dri3.h
+@@ -0,0 +1,353 @@
++/**
++ * @file src/platform/linux/x11_dri3.h
++ * @brief Opt-in X11 capture into imported GBM buffers. Included inside namespace platf.
++ */
++namespace dri3 {
++  /** @brief ABI-compatible XCB extension cookie (all reply cookies contain one sequence). */
++  struct cookie_t { unsigned sequence; };
++
++  /** @brief Optional APIs; no mandatory DRI3, Sync or GBM loader dependency. */
++  struct api_t {
++    decltype(&xcb_flush) flush {};
++    decltype(&xcb_get_file_descriptor) socket {};
++    decltype(&xcb_poll_for_reply) reply {};
++    decltype(&xcb_poll_for_event) event {};
++    decltype(&xcb_get_input_focus) barrier {};
++    decltype(&xcb_create_gc) create_gc {};
++    decltype(&xcb_free_gc) free_gc {};
++    decltype(&xcb_free_pixmap) free_pixmap {};
++    decltype(&xcb_copy_area) copy {};
++    decltype(&xcb_get_image) read_image {};
++    decltype(&gbm_bo_create) create_bo {};
++    decltype(&gbm_bo_destroy) destroy_bo {};
++    decltype(&gbm_bo_get_fd) bo_fd {};
++    decltype(&gbm_bo_get_stride) stride {};
++    decltype(&gbm_bo_get_modifier) modifier {};
++    decltype(&gbm_bo_get_plane_count) planes {};
++    cookie_t (*version)(xcb_connection_t *, uint32_t, uint32_t) {};
++    cookie_t (*sync_version)(xcb_connection_t *, uint8_t, uint8_t) {};
++    xcb_void_cookie_t (*import)(xcb_connection_t *, xcb_pixmap_t, xcb_window_t, uint8_t,
++      uint16_t, uint16_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
++      uint32_t, uint32_t, uint8_t, uint8_t, uint64_t, const int32_t *) {};
++    xcb_void_cookie_t (*create_fence)(xcb_connection_t *, xcb_drawable_t, uint32_t, uint8_t) {};
++    xcb_void_cookie_t (*reset_fence)(xcb_connection_t *, uint32_t) {};
++    xcb_void_cookie_t (*trigger_fence)(xcb_connection_t *, uint32_t) {};
++    xcb_void_cookie_t (*await_fence)(xcb_connection_t *, uint32_t, const uint32_t *) {};
++    xcb_void_cookie_t (*destroy_fence)(xcb_connection_t *, uint32_t) {};
++    bool ready = false;  ///< All optional entry points loaded.
++
++    /** @brief Resolve one optional library without affecting the ordinary X11 path. */
++    bool load(const char *library, std::vector<std::tuple<dyn::apiproc *, const char *>> functions) {
++      auto handle = dyn::handle({library});
++      return handle && !dyn::load(handle, functions);
++    }
++
++    /** @brief Load stable runtime ABIs; extension version replies are verified before use. */
++    api_t() {
++#define DRI3_FN(member, symbol) {(dyn::apiproc *) &member, symbol}
++      ready = load("libxcb.so.1", {
++        DRI3_FN(flush, "xcb_flush"), DRI3_FN(socket, "xcb_get_file_descriptor"),
++        DRI3_FN(reply, "xcb_poll_for_reply"), DRI3_FN(event, "xcb_poll_for_event"),
++        DRI3_FN(barrier, "xcb_get_input_focus"), DRI3_FN(create_gc, "xcb_create_gc"),
++        DRI3_FN(free_gc, "xcb_free_gc"), DRI3_FN(free_pixmap, "xcb_free_pixmap"), DRI3_FN(copy, "xcb_copy_area"),
++        DRI3_FN(read_image, "xcb_get_image")
++      }) && load("libxcb-dri3.so.0", {
++        DRI3_FN(version, "xcb_dri3_query_version"), DRI3_FN(import, "xcb_dri3_pixmap_from_buffers")
++      }) && load("libxcb-sync.so.1", {
++        DRI3_FN(sync_version, "xcb_sync_initialize"), DRI3_FN(create_fence, "xcb_sync_create_fence"),
++        DRI3_FN(reset_fence, "xcb_sync_reset_fence"), DRI3_FN(trigger_fence, "xcb_sync_trigger_fence"),
++        DRI3_FN(await_fence, "xcb_sync_await_fence"), DRI3_FN(destroy_fence, "xcb_sync_destroy_fence")
++      }) && load("libgbm.so.1", {
++        DRI3_FN(create_bo, "gbm_bo_create"), DRI3_FN(destroy_bo, "gbm_bo_destroy"),
++        DRI3_FN(bo_fd, "gbm_bo_get_fd"), DRI3_FN(stride, "gbm_bo_get_stride"),
++        DRI3_FN(modifier, "gbm_bo_get_modifier"), DRI3_FN(planes, "gbm_bo_get_plane_count")
++      });
++#undef DRI3_FN
++    }
++  };
++
++  /** @brief Process-lifetime API handles retained by every capture buffer. */
++  inline api_t &api() { static api_t instance; return instance; }
++
++  /** @brief Shared resources outlive capture teardown while the encoder retains an image. */
++  struct owner_t {
++    file_t file;  ///< Render-node FD, never a modesetting card.
++    gbm::gbm_t device;  ///< Allocation device retained until every image is released.
++    std::shared_ptr<xcb_connection_t> connection;  ///< Private capture connection.
++    std::mutex mutex;  ///< Serializes allocation, frame requests and release.
++    bool failed = false;  ///< A failed connection is never reused or waited on again.
++    uint64_t allocated = 0, released = 0, frames = 0;  ///< Lifetime counters.
++    uint64_t writer_samples = 0, writer_waits = 0, writer_wait_us = 0, writer_max_us = 0;  ///< DMA-BUF wait counters.
++    uint64_t server_read_samples = 0, server_read_us = 0, server_read_max_us = 0;  ///< Producer read completion counters.
++    uint32_t gc = 0, fence = 0;  ///< Shared graphics context and rendering fence.
++    farloom_host_stages::time_point start {};
++    farloom_host_stages::timing copy_fence;  ///< Full X copy, DMA-BUF wait and producer read wall time.
++    void append(std::ostream &out) const { copy_fence.append(out, "copy_fence"); }
++    bool triggered = false;  ///< Reset is valid only after the first successful trigger.
++
++    /** @brief Wait at most one second for an X reply; reject protocol and connection errors. */
++    void *wait(unsigned sequence) {
++      auto *c = connection.get();
++      const auto deadline = std::chrono::steady_clock::now() + 1000ms;
++      api().flush(c);
++      while (!failed) {
++        void *result = nullptr;
++        xcb_generic_error_t *error = nullptr;
++        if (api().reply(c, sequence, &result, &error)) {
++          failed = error || !result;
++          std::free(error);
++          while (auto *event = api().event(c)) {
++            failed |= event->response_type == 0;
++            std::free(event);
++          }
++          if (failed) { std::free(result); return nullptr; }
++          return result;
++        }
++        if (xcb::connection_has_error(c) || std::chrono::steady_clock::now() >= deadline) {
++          failed = true;
++          break;
++        }
++        pollfd fd {api().socket(c), POLLIN, 0};
++        if (::poll(&fd, 1, 2) < 0 && errno != EINTR) { failed = true; }
++      }
++      BOOST_LOG(error) << "FARLOOM_DRI3 X request failed or completion timed out";
++      return nullptr;
++    }
++
++    /** @brief Confirm earlier requests and their errors on this connection. */
++    bool complete() {
++      auto *reply = wait(api().barrier(connection.get()).sequence);
++      const bool ok = reply;
++      std::free(reply);
++      return ok;
++    }
++
++    /** @brief Release server resources without blocking after a failed fence. */
++    ~owner_t() {
++      if (connection && !failed) {
++        if (fence) api().destroy_fence(connection.get(), fence);
++        if (gc) api().free_gc(connection.get(), gc);
++        api().flush(connection.get());
++      }
++      BOOST_LOG(info) << "FARLOOM_DRI3 release allocated=" << allocated << " released=" << released
++                      << " frames=" << frames << " failed=" << int(failed);
++      BOOST_LOG(info) << "FARLOOM_DRI3 writer_fence samples=" << writer_samples << " pending_polls=" << writer_waits
++                      << " total_us=" << writer_wait_us << " max_us=" << writer_max_us;
++      BOOST_LOG(info) << "FARLOOM_DRI3 server_read_fence samples=" << server_read_samples
++                      << " total_us=" << server_read_us << " max_us=" << server_read_max_us;
++    }
++  };
++
++  /** @brief One pool image owns its X pixmap, GBM allocation and exported DMA-BUF FD. */
++  struct image_t: egl::img_descriptor_t {
++    std::shared_ptr<owner_t> owner;  ///< Resources may survive the display instance.
++    gbm_bo *bo = nullptr;  ///< Full-frame GPU storage.
++    uint32_t pixmap = 0;  ///< X11 view of that exact storage.
++    bool counted = false;  ///< Allocation was successfully imported.
++
++    /** @brief Initialize all inherited fields before any failure or dummy frame. */
++    image_t() {
++      sd = {};
++      std::fill(std::begin(sd.fds), std::end(sd.fds), -1);
++      sequence = serial = 0;
++      x = y = src_w = src_h = 0;
++      data = nullptr;
++    }
++
++    /** @brief Release all partial allocations in reverse ownership order. */
++    ~image_t() override {
++      if (!owner) return;
++      std::lock_guard lock {owner->mutex};
++      if (pixmap && !owner->failed) {
++        api().free_pixmap(owner->connection.get(), pixmap);
++        api().flush(owner->connection.get());
++      }
++      reset();
++      if (bo) api().destroy_bo(bo);
++      owner->released += counted;
++    }
++  };
++}
++
++/** @brief Native SDR X11 GPU capture, explicitly selected only for the experiment. */
++struct dri3_attr_t final: x11_attr_t {
++  std::shared_ptr<dri3::owner_t> owner;  ///< Shared capture/allocation lifetime.
++  std::shared_ptr<dri3::image_t> first;  ///< Capability probe reused by the image pool.
++  bool automatic_profile = false;  ///< Propagate the exact native negotiated profile to conversion.
++
++  /** @brief Preserve ordinary output selection and geometry validation. */
++  explicit dri3_attr_t(mem_type_e type): x11_attr_t(type) {}
++
++  /** @brief Allocate an imported pixmap; caller serializes the capture connection. */
++  std::shared_ptr<dri3::image_t> allocate() {
++    auto img = std::make_shared<dri3::image_t>();
++    img->owner = owner;
++    img->width = width; img->height = height;
++    img->pixel_pitch = 4; img->row_pitch = width * 4;
++    auto &api = dri3::api();
++    img->bo = api.create_bo(reinterpret_cast<gbm_device *>(owner->device.get()), width, height,
++                           GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING);
++    if (!img->bo || api.planes(img->bo) != 1) return nullptr;
++    img->sd.width = width; img->sd.height = height;
++    img->sd.fourcc = GBM_FORMAT_XRGB8888;
++    img->sd.modifier = api.modifier(img->bo);
++    img->sd.pitches[0] = api.stride(img->bo);
++    img->sd.fds[0] = api.bo_fd(img->bo);
++    if (img->sd.fds[0] < 0) return nullptr;
++    std::lock_guard lock {owner->mutex};
++    auto *c = owner->connection.get();
++    img->pixmap = xcb::generate_id(c);
++    int32_t send_fd = ::dup(img->sd.fds[0]);
++    if (send_fd < 0) return nullptr;
++    // XCB owns send_fd after sending this request. The descriptor retains its own FD.
++    api.import(c, img->pixmap, xwindow, 1, width, height, img->sd.pitches[0], 0, 0, 0,
++               0, 0, 0, 0, 24, 32, img->sd.modifier, &send_fd);
++    if (!owner->complete()) return nullptr;
++    img->counted = true;
++    ++owner->allocated;
++    return img;
++  }
++
++  /** @brief Require native 8-bit NV12 geometry, DRI3 1.2, Sync 3.1 and the CUDA render node. */
++  int init(const std::string &name, const video::config_t &config) {
++    if (x11_attr_t::init(name, config)) return -1;
++    if (width != config.width || height != config.height || config.dynamicRange || config.chromaSamplingType) return 2;
++    automatic_profile = farloom_dri3_policy::eligible(config.videoFormat, width, height, config.framerate,
++      config.framerateX100, config.dynamicRange, config.chromaSamplingType);
++    if (xattr.depth != 24 || width <= 0 || height <= 0 || width > 65535 || height > 65535 || !dri3::api().ready) return -1;
++    owner = std::make_shared<dri3::owner_t>();
++    owner->file = cuda::open_x11_render_node();
++    if (owner->file.el < 0 || gbm::init()) return -1;
++    owner->device.reset(gbm::create_device(owner->file.el));
++    if (!owner->device) return -1;
++    owner->connection.reset(xcb::connect(nullptr, nullptr), [](auto *c) { xcb::disconnect(c); });
++    auto *c = owner->connection.get();
++    if (!c || xcb::connection_has_error(c)) return -1;
++    auto &api = dri3::api();
++    util::c_ptr<xDRI3QueryVersionReply> dri {static_cast<xDRI3QueryVersionReply *>(owner->wait(api.version(c, 1, 2).sequence))};
++    if (!dri || dri->majorVersion < 1 || (dri->majorVersion == 1 && dri->minorVersion < 2)) return -1;
++    util::c_ptr<xSyncInitializeReply> sync {static_cast<xSyncInitializeReply *>(owner->wait(api.sync_version(c, 3, 1).sequence))};
++    if (!sync || sync->majorVersion < 3 || (sync->majorVersion == 3 && sync->minorVersion < 1)) return -1;
++    owner->gc = xcb::generate_id(c);
++    const uint32_t values[] = {XCB_SUBWINDOW_MODE_INCLUDE_INFERIORS, 0};
++    api.create_gc(c, owner->gc, xwindow, XCB_GC_SUBWINDOW_MODE | XCB_GC_GRAPHICS_EXPOSURES, values);
++    owner->fence = xcb::generate_id(c);
++    api.create_fence(c, xwindow, owner->fence, 0);
++    if (!owner->complete()) return -1;
++    first = allocate();
++    if (!first) return -1;
++    BOOST_LOG(info) << "FARLOOM_DRI3 active width=" << width << " height=" << height
++                    << " offset_x=" << offset_x << " offset_y=" << offset_y;
++    return 0;
++  }
++
++  /** @brief Allocate lazily in snapshot so failures terminate capture instead of spinning the pool. */
++  std::shared_ptr<img_t> alloc_img() override {
++    if (first) return std::exchange(first, nullptr);
++    return std::make_shared<dri3::image_t>();
++  }
++
++  /** @brief Capture selected pixels and cursor only after server rendering has completed. */
++  capture_e snapshot(const pull_free_image_cb_t &pull, std::shared_ptr<img_t> &out,
++                     std::chrono::milliseconds, bool cursor) override {
++    if (auto status = layout_status(); status != capture_e::ok) return status;
++    if (!pull(out)) return capture_e::interrupted;
++    auto img = std::dynamic_pointer_cast<dri3::image_t>(out);
++    if (!img || owner->failed) return capture_e::error;
++    if (!img->bo) {
++      // Only the capture thread allocates. Failed allocation cleanup may lock the owner.
++      auto allocated = allocate();
++      if (!allocated) return capture_e::error;
++      std::swap(img->owner, allocated->owner);
++      std::swap(img->bo, allocated->bo);
++      std::swap(img->pixmap, allocated->pixmap);
++      std::swap(img->counted, allocated->counted);
++      std::swap(img->sd, allocated->sd);
++      img->width = width; img->height = height; img->pixel_pitch = 4; img->row_pitch = width * 4;
++    }
++    std::lock_guard lock {owner->mutex};
++    auto &api = dri3::api();
++    auto *c = owner->connection.get();
++    if (owner->triggered) api.reset_fence(c, owner->fence);
++    img->frame_timestamp = std::chrono::steady_clock::now();
++    api.copy(c, xwindow, img->pixmap, owner->gc, offset_x, offset_y, 0, 0, width, height);
++    api.trigger_fence(c, owner->fence);
++    api.await_fence(c, 1, &owner->fence);
++    if (!owner->complete()) return capture_e::error;
++    // Xwayland's Sync trigger can flush GPU commands without completing them.
++    // After that submission barrier, honor the DMA-BUF writer fence before the
++    // independent EGL/CUDA consumer imports or samples the shared allocation.
++    const auto writer_begin = std::chrono::steady_clock::now();
++    const auto ready_deadline = writer_begin + 1000ms;
++    bool writer_complete = false;
++    while (std::chrono::steady_clock::now() < ready_deadline) {
++      pollfd buffer {img->sd.fds[0], POLLIN, 0};
++      const auto status = ::poll(&buffer, 1, 2);
++      if (status < 0 && errno == EINTR) continue;
++      if (status < 0 || (buffer.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
++      if (status > 0 && (buffer.revents & POLLIN)) { writer_complete = true; break; }
++      ++owner->writer_waits;
++    }
++    if (!writer_complete) {
++      owner->failed = true;
++      BOOST_LOG(error) << "FARLOOM_DRI3 X request failed: DMA-BUF writer fence error or timeout";
++      return capture_e::error;
++    }
++    // Confirm that the producer can read its completed copy, even on a driver
++    // whose imported DMA-BUF does not expose that write in its reservation fence.
++    // The one-pixel reply is discarded; the complete frame remains in GPU memory.
++    const auto server_read_begin = std::chrono::steady_clock::now();
++    auto *reply = static_cast<xcb_get_image_reply_t *>(owner->wait(
++      api.read_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, img->pixmap, 0, 0, 1, 1, ~0U).sequence));
++    const bool server_read_complete = reply && reply->depth == 24 && reply->length == 1;
++    std::free(reply);
++    if (!server_read_complete) {
++      owner->failed = true;
++      BOOST_LOG(error) << "FARLOOM_DRI3 X request failed: producer read completion";
++      return capture_e::error;
++    }
++    const auto captured = std::chrono::steady_clock::now();
++    const auto writer_us = static_cast<uint64_t>(farloom_host_stages::us(server_read_begin - writer_begin));
++    ++owner->writer_samples;
++    owner->writer_wait_us += writer_us;
++    owner->writer_max_us = std::max(owner->writer_max_us, writer_us);
++    const auto server_read_us = static_cast<uint64_t>(farloom_host_stages::us(captured - server_read_begin));
++    ++owner->server_read_samples;
++    owner->server_read_us += server_read_us;
++    owner->server_read_max_us = std::max(owner->server_read_max_us, server_read_us);
++    if (!owner->frames) owner->start = *img->frame_timestamp;
++    owner->copy_fence.add(captured - *img->frame_timestamp);
++    // Emit without resetting shared resource state.
++    if (captured - owner->start >= 1s) {
++      std::ostringstream line;
++      line << "FARLOOM_DRI3_TIMING stage=capture end_monotonic_ns="
++           << std::chrono::duration_cast<std::chrono::nanoseconds>(captured.time_since_epoch()).count()
++           << " window_us=" << farloom_host_stages::us(captured - owner->start);
++      owner->copy_fence.append(line, "copy_fence");
++      BOOST_LOG(info) << line.str();
++      owner->copy_fence = {}; owner->start = captured;
++    }
++    owner->triggered = true;
++    img->sequence = ++owner->frames;
++    img->data = nullptr;
++    if (cursor) {
++      xcursor_t overlay {x11::fix::GetCursorImage(xdisplay.get())};
++      if (!overlay) return capture_e::error;
++      img->buffer.resize(size_t(overlay->width) * overlay->height * 4);
++      std::transform(overlay->pixels, overlay->pixels + img->buffer.size() / 4,
++                     reinterpret_cast<uint32_t *>(img->buffer.data()), [](unsigned long p) { return uint32_t(p); });
++      img->serial = overlay->cursor_serial;
++      img->data = img->buffer.data();
++      img->width = img->src_w = overlay->width;
++      img->height = img->src_h = overlay->height;
++      img->x = overlay->x - overlay->xhot - offset_x;
++      img->y = overlay->y - overlay->yhot - offset_y;
++    }
++    return capture_e::ok;
++  }
++
++  /** @brief Convert in GL and complete the CUDA copy before NVENC or pool reuse. */
++  std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e format) override {
++    return format == pix_fmt_e::nv12 ? cuda::make_avcodec_gl_encode_device(width, height, 0, 0, true, automatic_profile) : nullptr;
++  }
++};
+--- /dev/null
++++ b/src/platform/linux/dri3_completion.h
+@@ -0,0 +1,50 @@
++/** @file dri3_completion.h
++ *  @brief Completion ownership for the opt-in DRI3 converter; independent of API loading.
++ */
++#pragma once
++
++namespace cuda {
++  /** @brief Failed conversions never resume, and uncertain work retains all owning resources. */
++  template<class Driver, class Stream, class Resource, class Texture>
++  struct dri3_completion_t {
++    Driver *driver = nullptr;
++    Stream stream {};
++    Resource resource {};
++    Texture texture {};
++    bool mapped = false;
++    bool failed = false;
++    bool unknown = false;
++
++    /** @brief Complete the normal handoff before the encoder or capture pool can reuse storage. */
++    bool finish() {
++      if (failed || unknown || !mapped) return false;
++      if (driver->cuGraphicsUnmapResources(1, &resource, stream) != 0) return false;
++      mapped = false;
++      if (driver->cuStreamSynchronize(stream) != 0) return false;
++      if (texture && driver->cuTexObjectDestroy(texture) != 0) return false;
++      texture = {};
++      return true;
++    }
++
++    /** @brief On any submission/completion error, drain the context before destroying the sampler. */
++    void drain() {
++      failed = true;
++      if (mapped && driver->cuGraphicsUnmapResources(1, &resource, stream) == 0) mapped = false;
++      const bool synchronized = driver->cuCtxSynchronize() == 0;
++      unknown = mapped || !synchronized;
++      if (!unknown && texture) {
++        if (driver->cuTexObjectDestroy(texture) == 0) texture = {};
++        else unknown = true;
++      }
++    }
++  };
++
++  /** @brief Retain both objects until process exit when a failed GPU drain cannot prove completion. */
++  template<class Device, class Codec>
++  bool retain_dri3_on_uncertain_completion(bool unknown, Device &device, Codec &codec) {
++    if (!unknown) return false;
++    device.release();
++    codec.release();
++    return true;
++  }
++}
+--- /dev/null
++++ b/src/platform/linux/dri3_encode_worker.h
+@@ -0,0 +1,86 @@
++/** @file dri3_encode_worker.h
++ *  @brief One in-flight encode operation; the producer may prepare a different frame concurrently.
++ */
++#pragma once
++
++#include <condition_variable>
++#include <mutex>
++#include <optional>
++#include <thread>
++#include <utility>
++
++namespace cuda {
++  /** @brief Bound work to one accepted job and drain it before releasing caller-owned frames. */
++  template<class Job, class Encode>
++  class dri3_encode_worker_t {
++  public:
++    /** @brief Start one worker; callback exclusively owns encoder access until wait() returns. */
++    explicit dri3_encode_worker_t(Encode encode): encode(std::move(encode)), worker([this] { run(); }) {}
++    dri3_encode_worker_t(const dri3_encode_worker_t &) = delete;
++    dri3_encode_worker_t &operator=(const dri3_encode_worker_t &) = delete;
++
++    /** @brief Join every accepted operation before caller-owned resources may be released. */
++    ~dri3_encode_worker_t() { stop(); }
++
++    /** @brief Wait for the previous operation before accepting a new immutable job. */
++    bool submit(Job next) {
++      std::unique_lock lock(mutex);
++      changed.wait(lock, [this] { return !busy || failed || stopping; });
++      if (failed || stopping) return false;
++      pending.emplace(std::move(next));
++      busy = true;
++      changed.notify_all();
++      return true;
++    }
++
++    /** @brief Give the calling thread exclusive encoder access after completion. */
++    bool wait() {
++      std::unique_lock lock(mutex);
++      changed.wait(lock, [this] { return !busy; });
++      return !failed;
++    }
++
++    /** @brief Observe failure without racing the encode thread. */
++    bool healthy() {
++      std::lock_guard lock(mutex);
++      return !failed;
++    }
++
++    /** @brief Stop accepting work and drain the last accepted job; repeated calls are harmless. */
++    void stop() {
++      {
++        std::lock_guard lock(mutex);
++        stopping = true;
++        changed.notify_all();
++      }
++      if (worker.joinable()) worker.join();
++    }
++
++  private:
++    /** @brief Execute in submission order; errors and exceptions are terminal. */
++    void run() {
++      while (true) {
++        std::unique_lock lock(mutex);
++        changed.wait(lock, [this] { return pending.has_value() || stopping; });
++        if (!pending) return;
++        auto job = std::move(*pending);
++        pending.reset();
++        lock.unlock();
++        bool success = false;
++        try { success = encode(job); } catch (...) { success = false; }
++        lock.lock();
++        failed = !success;
++        busy = false;
++        changed.notify_all();
++        if (failed) return;
++      }
++    }
++
++    Encode encode;  ///< Executed only by the worker thread.
++    std::mutex mutex;  ///< Protects handoff and terminal state.
++    std::condition_variable changed;  ///< Completion or work notification.
++    std::optional<Job> pending;  ///< At most one accepted job, including the operation being executed.
++    bool busy = false, failed = false, stopping = false;  ///< Serialized lifecycle flags.
++    std::thread worker;  ///< Declared last so all state exists before run() starts.
++  };
++}
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -8,6 +8,7 @@
+ #include <atomic>
+ #include <bitset>
+ #include <list>
++#include <functional>
+ #include <thread>
+ #include <utility>
+ 
+@@ -42,6 +43,7 @@
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+   #include "platform/linux/cuda.h"
+   #include "platform/linux/host_stages.h"
++  #include "platform/linux/dri3_encode_worker.h"
+ #endif
+ 
+ #ifdef _WIN32
+@@ -492,6 +494,15 @@
+     avcodec_encode_session_t(avcodec_encode_session_t &&other) noexcept = default;
+ 
+     ~avcodec_encode_session_t() {
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++      // Preserve the CUDA context, mapped GL resources, sampler, output frame
++      // and source image together if failed work could not be drained.
++      if (cuda::retain_dri3_on_uncertain_completion(cuda::x11_dri3_unsafe_to_release(device.get()), device, avcodec_ctx)) {
++        concurrent_frame.release();
++        BOOST_LOG(error) << "FARLOOM_DRI3 quarantine retained_device_and_codec=1";
++        return;
++      }
++#endif
+       // Flush any remaining frames in the encoder if the encoder started up (frame num > 0)
+       if (avcodec_ctx->frame_num > 0 && avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
+         packet_raw_avcodec pkt;
+@@ -500,6 +511,7 @@
+ 
+       // Order matters here because the context relies on the hwdevice still being valid
+       avcodec_ctx.reset();
++      concurrent_frame.reset();
+       device.reset();
+     }
+ 
+@@ -513,6 +525,7 @@
+     avcodec_encode_session_t &operator=(avcodec_encode_session_t &&other) {
+       device = std::move(other.device);
+       avcodec_ctx = std::move(other.avcodec_ctx);
++      concurrent_frame = std::move(other.concurrent_frame);
+       replacements = std::move(other.replacements);
+       sps = std::move(other.sps);
+       vps = std::move(other.vps);
+@@ -569,6 +582,7 @@
+     }
+ 
+     avcodec_ctx_t avcodec_ctx;  ///< FFmpeg codec context owned by the encode session.
++    avcodec_frame_t concurrent_frame;  ///< Extra input released only after NVENC unregisters its cached resource.
+     std::unique_ptr<platf::avcodec_encode_device_t> device;  ///< Platform device used by the FFmpeg hardware encoder.
+ 
+     std::vector<packet_raw_t::replace_t> replacements;  ///< NAL-unit byte ranges that must be replaced before packet send.
+@@ -1879,23 +1893,25 @@
+   }
+ 
+   /**
+-   * @brief Drain encoded packets from an FFmpeg encoder session.
++   * @brief Submit a completed frame and drain encoded packets from an FFmpeg encoder session.
+    *
+    * @param frame_nr Monotonic frame index assigned by the video pipeline.
+    * @param session Active FFmpeg encoder session.
+    * @param packets Output queue that receives encoded packets.
+    * @param channel_data Platform or protocol state attached to each packet.
+    * @param frame_timestamp Capture timestamp associated with the encoded frame.
++   * @param prepared_frame Optional immutable frame owned by the bounded encode handoff.
+    * @return 0 when packets are queued; nonzero when encoding or packetization fails.
+    */
+-  int encode_avcodec(int64_t frame_nr, avcodec_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+-    auto &frame = session.device->frame;
++  int encode_avcodec(int64_t frame_nr, avcodec_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, AVFrame *prepared_frame = nullptr) {
++    auto *frame = prepared_frame ? prepared_frame : session.device->frame;
+     frame->pts = frame_nr;
+ 
+     auto &ctx = session.avcodec_ctx;
+ 
+     auto &sps = session.sps;
+     auto &vps = session.vps;
++    bool prepared_frame_completed = false;
+ 
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+     using stage_clock = farloom_host_stages::clock;
+@@ -1937,6 +1953,12 @@
+       }
+ #endif
+       if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
++        // The bounded two-surface handoff may reuse this input after return.
++        // Require its output packet, rather than assuming zero encoder delay.
++        if (prepared_frame && !prepared_frame_completed) {
++          BOOST_LOG(error) << "FARLOOM_DRI3 encode_pipeline_frame_pending number=" << frame_nr;
++          return -1;
++        }
+         return 0;
+       } else if (ret < 0) {
+         return ret;
+@@ -1986,6 +2008,7 @@
+       }
+ 
+       if (av_packet && av_packet->pts == frame_nr) {
++        prepared_frame_completed = true;
+         packet->frame_timestamp = frame_timestamp;
+       }
+ 
+@@ -2537,6 +2560,7 @@
+     // the capture, decoder or transport session. Other backends stay fixed.
+     auto avcodec = dynamic_cast<avcodec_encode_session_t *>(session.get());
+     const bool live_rate = avcodec && encoder.name == "nvenc";
++    bool concurrent_encode = false;
+     auto rate_event = mail->event<int>(bitrate_mail);
+     const int64_t initial_rate = live_rate ? avcodec->avcodec_ctx->bit_rate : 0;
+     const int initial_buffer = live_rate ? avcodec->avcodec_ctx->rc_buffer_size : 0;
+@@ -2623,12 +2647,84 @@
+       return drained && healthy;
+     };
+     auto stop_overlap = util::fail_guard([&] { close_overlap(); });
++
++    /** @brief A frame stays immutable until its only encode operation completes. */
++    struct encode_job_t {
++      AVFrame *frame;  ///< One of two independently allocated NV12 surfaces.
++      int number;  ///< Stream frame number, in submission order.
++      int percent;  ///< Target acknowledged only after this operation succeeds.
++      std::optional<std::chrono::steady_clock::time_point> timestamp;  ///< Source capture time.
++    };
++    using encode_worker_t = cuda::dri3_encode_worker_t<encode_job_t, std::function<bool(const encode_job_t &)>>;
++    std::unique_ptr<encode_worker_t> encode_worker;
++    AVFrame *second_frame = nullptr;
++    AVFrame *primary_frame = avcodec ? avcodec->device->frame : nullptr;
++    AVFrame *last_submitted_frame = primary_frame;
++    int64_t encode_started_ns = 0, encode_finished_ns = 0;
++    uint64_t parallel_conversions = 0, encode_completed = 0;
++    if (live_rate && config.videoFormat == 1 && config.framerate == 120 &&
++        config.width == 3840 && config.height == 2160 &&
++        cuda::x11_dri3_concurrent_encode(avcodec->device.get())) {
++      avcodec->concurrent_frame.reset(av_frame_alloc());
++      second_frame = avcodec->concurrent_frame.get();
++      if (!second_frame || !avcodec->avcodec_ctx->hw_frames_ctx ||
++          av_hwframe_get_buffer(avcodec->avcodec_ctx->hw_frames_ctx, second_frame, 0) < 0 ||
++          av_frame_copy_props(second_frame, primary_frame) < 0 ||
++          second_frame->data[0] == primary_frame->data[0]) return fail_stream();
++      try {
++        encode_worker = std::make_unique<encode_worker_t>([&](const encode_job_t &job) {
++          farloom_host_stages::active_encoder = stage_windows ? &*stage_windows : nullptr;
++          auto reset = util::fail_guard([] { farloom_host_stages::active_encoder = nullptr; });
++          encode_started_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++            stage_clock::now().time_since_epoch()).count();
++          const auto status = encode_avcodec(job.number, *avcodec, packets, channel_data, job.timestamp, job.frame);
++          encode_finished_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++            stage_clock::now().time_since_epoch()).count();
++          if (status) { shutdown_event->raise(true); return false; }
++          ++encode_completed;
++          encoder_kbps.store(static_cast<int>(avcodec->avcodec_ctx->bit_rate / 1000), std::memory_order_release);
++          bitrate_percent.store(job.percent, std::memory_order_release);
++          return true;
++        });
++      } catch (const std::exception &failure) {
++        BOOST_LOG(error) << "FARLOOM_DRI3 encode_pipeline_start_failed: " << failure.what();
++        return fail_stream();
++      }
++      concurrent_encode = true;
++      BOOST_LOG(info) << "FARLOOM_DRI3 encode_pipeline=1 surfaces=2";
++    }
++    auto stop_encode_worker = util::fail_guard([&] {
++      if (!encode_worker) return;
++      encode_worker->stop();
++      const bool healthy = encode_worker->healthy();
++      encode_worker.reset();
++      avcodec->device->frame = primary_frame;
++      const bool retained = cuda::x11_dri3_unsafe_to_release(avcodec->device.get());
++      BOOST_LOG(info) << "FARLOOM_DRI3 encode_pipeline_release completed=" << encode_completed
++                      << " parallel_conversions=" << parallel_conversions
++                      << " healthy=" << int(healthy) << " retained=" << int(retained);
++    });
++    const auto prepare_encode_frame = [&](bool fresh, bool idr) {
++      if (!encode_worker) return true;
++      if (!fresh && !encode_worker->wait()) return false;
++      avcodec->device->frame = fresh ? (last_submitted_frame == primary_frame ? second_frame : primary_frame)
++                                    : last_submitted_frame;
++      session->request_normal_frame();
++      if (idr) session->request_idr_frame();
++      return true;
++    };
+ #endif
+ 
+     while (true) {
+       bool requested_idr_frame = false;
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++      if (encode_worker && !encode_worker->healthy()) return fail_stream();
++#endif
+       if (auto percent = rate_event->try_pop(); live_rate && percent &&
+           *percent >= 1 && *percent <= 100 && *percent != requested_percent) {
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++        if (encode_worker && !encode_worker->wait()) return fail_stream();
++#endif
+         requested_percent = *percent;
+         apply_rate();
+         requested_idr_frame = true;
+@@ -2636,7 +2732,8 @@
+ 
+       while (invalidate_ref_frames_events->peek()) {
+         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
+-          session->invalidate_ref_frames(frames->first, frames->second);
++          if (concurrent_encode) requested_idr_frame = true;
++          else session->invalidate_ref_frames(frames->first, frames->second);
+         }
+       }
+ 
+@@ -2645,7 +2742,7 @@
+         idr_events->pop();
+       }
+ 
+-      if (requested_idr_frame) {
++      if (requested_idr_frame && !concurrent_encode) {
+         session->request_idr_frame();
+       }
+ 
+@@ -2653,7 +2750,7 @@
+ 
+       // Encode at a minimum FPS to avoid image quality issues with static content
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+-      bool wait_for_staged = false, staged = false;
++      bool wait_for_staged = false, staged = false, prepared_for_encode = false;
+       if (overlap && overlap->failed()) {
+         return fail_stream();
+       }
+@@ -2690,11 +2787,26 @@
+             stage_windows->convert.capture_age.add(stage_clock::now() - *frame_timestamp);
+           }
+ #endif
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++          if (!prepare_encode_frame(true, requested_idr_frame || frame_nr == 1)) return fail_stream();
++          prepared_for_encode = true;
++          const auto conversion_begin_ns = encode_worker ? std::chrono::duration_cast<std::chrono::nanoseconds>(
++            stage_clock::now().time_since_epoch()).count() : 0;
++#endif
+           if (session->convert(*img)) {
+             BOOST_LOG(error) << "Could not convert image"sv;
+             return fail_stream();
+           }
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++          if (encode_worker) {
++            const auto conversion_end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++              stage_clock::now().time_since_epoch()).count();
++            // Submission would wait here too. Joining first gives a coherent
++            // interval and proves that the other surface is no longer in use.
++            if (!encode_worker->wait()) return fail_stream();
++            if (encode_started_ns && encode_started_ns < conversion_end_ns &&
++                encode_finished_ns > conversion_begin_ns) ++parallel_conversions;
++          }
+           if (stage_windows) {
+             farloom_host_stages::emit("convert", stage_windows->convert, stage_clock::now());
+           }
+@@ -2728,6 +2840,12 @@
+ 
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+       const auto encode_begin = overlap ? stage_clock::now() : stage_clock::time_point {};
++      if (encode_worker) {
++        if (!prepared_for_encode && !prepare_encode_frame(false, requested_idr_frame || frame_nr == 1)) return fail_stream();
++        auto *submitted = avcodec->device->frame;
++        if (!encode_worker->submit({submitted, frame_nr++, requested_percent, frame_timestamp})) return fail_stream();
++        last_submitted_frame = submitted;
++      } else
+ #endif
+       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
+         BOOST_LOG(error) << "Could not encode video packet"sv;
+@@ -2747,12 +2865,12 @@
+       }
+ #endif
+ 
+-      if (live_rate) {
++      if (live_rate && !concurrent_encode) {
+         encoder_kbps.store(static_cast<int>(avcodec->avcodec_ctx->bit_rate / 1000), std::memory_order_release);
+         bitrate_percent.store(requested_percent, std::memory_order_release);
+       }
+ 
+-      session->request_normal_frame();
++      if (!concurrent_encode) session->request_normal_frame();
+ 
+       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
+       // This is useful for KVM switch scenarios where mouse may disappear during streaming
+--- /dev/null
++++ b/src/platform/linux/dri3_policy.h
+@@ -0,0 +1,15 @@
++#pragma once
++
++namespace farloom_dri3_policy {
++  // Unset selects the bounded default; only the exact value 1 forces the lab arm.
++  constexpr bool enabled(const char *option, bool automatic) {
++    return option ? option[0] == '1' && option[1] == '\0' : automatic;
++  }
++
++  // videoFormat: HEVC=1; dynamicRange/chromaSamplingType: SDR 4:2:0=0.
++  constexpr bool eligible(int codec, int width, int height, int fps, int fps_x100,
++                          int dynamic_range, int chroma_sampling) {
++    return codec == 1 && width == 3840 && height == 2160 && fps == 120 &&
++           (fps_x100 == 0 || fps_x100 == 12000) && dynamic_range == 0 && chroma_sampling == 0;
++  }
++}

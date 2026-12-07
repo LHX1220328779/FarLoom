@@ -1,21 +1,30 @@
-# 电脑端安装与更新
+# FarLoom dev411 — 非 Qt 开发试用
 
-当前完整开发包面向 Ubuntu 22.04 amd64，包含共享工作台、原生主控、原生被控和私有依赖。无需另装旧版远岚、Sunshine 或 Moonlight。安装使用系统软件包管理器，用户配置、身份和配对仍保存在原用户目录，不随升级覆盖。
+本次首次仓库分发面向 Ubuntu 22.04 amd64，保留普通 `farloom` 和桌面入口，包含 React/Tauri 壳、Rust core/Host/controller、原生 SDL viewer、Sunshine 与所需资产及私有媒体库。它是个人开发试用，不是完整功能、性能或正式发行验收通过声明。
 
-从 dev380 起，远岚启动后自动检查更新，保持打开时每小时复查。发现新版本后，工作台显示「查看更新」。在「设置 → 软件更新」也可手动检查。发现的候选会保留至用户处理，已下载或正在安装时保留当前操作。
+安装包版本 `0.1.0-4~dev411`，大小 **39,824,812 字节**，SHA256 **`10c1ef0051f6bdb5b791806f94e1a4ae4e5fafdbd2360ba249ec0e880c291ce3`**。这是原冻结包，没有把后来的文件传输或新 Rust 更新器挂入此版本；dev411 本身不能据此宣称已经支持本次新签名更新流程，后续统一包另发新版本。
 
-在软件更新页依次选择「下载更新」和「安装更新」。下载可取消，完整安装包保存在用户下载目录的 `FarLoom/` 中。安装前结束远控并停止本机被控服务，由系统 PackageKit 和 polkit 请求授权。完成后关闭并重新打开远岚。用户配置、身份和配对留在原用户目录。
+构建、三个产品 ELF 与 26 个私有库的加载解析、入口脚本语法、桌面文件与包结构已检查；没有 Qt 运行库、旧 service/viewer/console 或隐式旧程序回退。真实配对、画面、键鼠、声音、故障恢复与实体异网仍按分项实测记录，未以安装包替代实测。当前 viewer 是 H264/HEVC SDR 4:2:0 软件解码；硬解、HDR、AV1、4:4:4、完整中文 IME、剪贴板、文件传输、显示切换和完整高档性能不在本次完成声明内。
 
-dev342 等已有完整包可从内置更新源手动检查并直接升级到 dev380。更新源上线时需要同时提供匹配的 `.deb` 和 `desktop-update.json`。两台电脑分别在软件内确认更新。
+## 从仓库拉取并校验
 
-更新使用包内指定的 HTTPS 清单，核对包名、通道、架构和 Debian 版本；下载大小及 SHA-256 必须匹配，随后检查 `.deb` 内的包名、版本、架构。未发布、网络错误、取消和安装拒绝分别显示，不将取不到更新说成“已是最新”。开发包没有正式发行签名。
+先从本 tag 的源码检出执行 `packaging/fetch-release.sh desktop-dev411 /一个尚不存在的私密目录`。脚本通过 HTTPS 获取签名校验清单，以源码中固定 Ed25519 公钥验签，然后下载 deb 和安装工具并逐文件校验。源代码归档、完整许可证补充归档也在同一 Release；无需将开发机的整个 build 目录复制到主控。
 
-公开更新源预留为 GitHub FarLoom Releases 中的 `desktop-update.json`；截至本次开发尚未发布。生成安装包和清单不等于已经上传。发布时将包及清单放在其指定 HTTPS 地址，后续使用相同软件包名和更高 Debian 版本。私有 QA 源可在组包时指定清单地址及独立 CA，不修改系统证书库。
+在每台设备自己的桌面用户会话下正常退出 FarLoom，保留该端现有原版本包和身份，再执行：
 
-```bash
-bash desktop/workbench/build.sh
-python3 host/native/build.py --cuda-toolkit build/cuda-toolchain-12.8/toolkit --assets-dir /usr/share/farloom/sunshine --output build/host-deb-345 --report build/host-deb-345/provenance.json
-python3 packaging/build-workbench-deb.py --version '0.1.0-4~dev345' --host-build build/host-deb-345 --output build/desktop-deb-345 --download-base 'https://github.com/LHX1220328779/FarLoom/releases/download/desktop-dev345' --notes '优化设备 ID 与临时、永久授权码协助；修复新被控设备的身份持久化；连接前可独立设置分辨率、帧率和码率。'
+```sh
+cd /已校验的下载目录
+./deploy.sh prepare /该端已保留的原版本.deb /该端新建的私密备份目录
+./deploy.sh install /该端新建的私密备份目录
+farloom
 ```
 
-完整包复用固定摘要 RC7 的私有库及兼容控制台，替换工作台、专用查看器和当前全部补丁构建的主机。构建核对源文件、原生产物、运行组件摘要；新包不会修改冻结 RC7 文件。`build.json`、`SHA256SUMS` 和 `desktop-update.json` 与包一起生成。各项实机结果仍以专项报告为准，不将安装包视为任意 NAT 或固定 80 Mbps 已通过。
+`prepare` 检查原包版本和当前系统安装版本相符，并以 0700 目录保存包及用户配置/数据/状态；`install` 只通过系统 apt 请求授权，不自行启动产品。普通路径为 `/usr/bin/farloom` → `/opt/farloom/bin/farloom-workbench`，Sunshine assets 安装到 `/usr/share/farloom/sunshine`，不能把任意解包目录当作完整可运行 Host。独立配置须在备份与启动时使用同一真实绝对 `XDG_CONFIG_HOME`。两端不交换身份，不修改 ToDesk/RustDesk、Tailscale 或网络，不使用旧 cap-drop ALL 试用环境。
+
+回退先退出试用 FarLoom，然后执行 `./deploy.sh rollback /该端私密备份目录`；恢复该端原包和配置，并把试用数据留在备份下 `after-trial/`。这是用户主动回退，不是新程序隐式调用旧 Qt。原 dev342 回退包没有随本 Release 公开，使用该端已保留原包。
+
+## 来源、签名和许可
+
+本 tag 包含对应冻结候选的非 Qt 产品源码与纯 C Moonlight common-C/ENet/nanors；Sunshine 同源补丁、构建输入记录及许可证随来源归档提供。manifest 和 SHA256SUMS 使用新 Ed25519 发行链签名，公钥随源码固定，SPKI DER SHA256 为 `d8181b87131c082bd83e1c3e893dfc7da80fbf9913b23e93d45b1a1991b826a6`。签名证明资产来源与完整性，不代表软件已通过实体或正式验收。
+
+冻结 deb 的 dlopen2、dlopen2_derive、selectors 原来只有许可证声明、缺少独立全文；本 Release 的许可证补充归档保留对应上游 MIT/MPL-2.0 完整文本及来源，未声称原包内已经含有这些文本。下一候选会补入包内。冻结二进制含普通源码诊断路径，用于 panic/assert 定位，不是运行查找依赖，也不含用户身份或秘密。开发 Release 设为 prerelease，GitHub `latest` 不会返回它；后续 development 更新通道读取公开 Releases 列表。

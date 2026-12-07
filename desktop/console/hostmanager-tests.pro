@@ -1,9 +1,0 @@
-QT = core gui network dbus testlib
-CONFIG += c++17 console release testcase
-CONFIG -= app_bundle
-TARGET = hostmanager-tests
-SOURCES = hostmanager-tests.cpp hostmanager.cpp hostapi.cpp avahi.cpp model.cpp process.cpp
-HEADERS = hostmanager.h hostapi.h avahi.h model.h process.h
-LIBS += -lcrypto
-QMAKE_CXXFLAGS += -Wall -Wextra -Werror -fstack-protector-strong
-QMAKE_LFLAGS += -Wl,-z,relro,-z,now

@@ -1,9 +1,0 @@
-QT = core gui network dbus
-CONFIG += c++17 console release
-CONFIG -= app_bundle
-TARGET = host-integration
-SOURCES = host-integration.cpp hostmanager.cpp hostapi.cpp avahi.cpp model.cpp process.cpp controller.cpp
-HEADERS = hostmanager.h hostapi.h avahi.h model.h process.h controller.h
-LIBS += -lcrypto -lX11
-QMAKE_CXXFLAGS += -Wall -Wextra -Werror -fstack-protector-strong
-QMAKE_LFLAGS += -Wl,-z,relro,-z,now

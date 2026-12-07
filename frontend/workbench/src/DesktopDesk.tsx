@@ -27,6 +27,7 @@ export function DesktopDesk({state, reduced, locked, settings, addressForm, addr
   openUpdate:()=>void;
 }) {
   const a = state.account, h = state.localHost, s = state.session;
+  const canConnect = state.capabilities?.connect !== false;
   const [view,setView] = useState<View>('devices'), [sheet,setSheet] = useState<SheetKind>(null);
   const [deviceHome,setDeviceHome] = useState<DeviceHomeTarget|null>(null);
   const [query,setQuery] = useState(''), [network,setNetwork] = useState(''), [number,setNumber] = useState(''), [pass,setPass] = useState('');
@@ -179,7 +180,7 @@ export function DesktopDesk({state, reduced, locked, settings, addressForm, addr
           {nav('assist',Link2)}{nav('local',ShieldCheck)}
         </nav>
         <div className="desk-rail-foot"><nav className="desk-nav" aria-label="偏好">{nav('settings',Settings)}</nav>
-          <button className="desk-account" onClick={login} aria-label={signed?'微信账号':'微信登录'}><CircleUserRound size={23}/>
+          <button className="desk-account" disabled={state.capabilities?.account === false} onClick={login} aria-label={signed?'微信账号':'微信登录'}><CircleUserRound size={23}/>
             <span>{signed?'微信账号':'微信登录'}</span><ChevronRight size={14}/></button></div></aside>
       <main className="desk-main">
         <header className="desk-toolbar">
@@ -188,8 +189,9 @@ export function DesktopDesk({state, reduced, locked, settings, addressForm, addr
             <h1 tabIndex={-1} ref={heading}>{detailName ?? labels[view]}</h1>
           </div>
           {view==='devices' && !detailName && <div className="desk-tools"><IconButton icon={RefreshCw} label="刷新设备" disabled={active} onClick={()=>void send({action:'devices.refresh'})}/>
-            <button className="desk-command" disabled={active} onClick={()=>go('assist')}><Plus size={16}/>连接新设备</button></div>}
-          {view==='local' && h && badge(h.ready?'允许远控':h.active?'准备中':'已关闭',h.ready)}</header>
+            <button className="desk-command" disabled={active || !canConnect} onClick={()=>go('assist')}><Plus size={16}/>连接新设备</button></div>}
+          {view==='local' && h && badge(!h.available?'暂不可用':h.ready?'允许远控':h.active?'准备中':'已关闭',h.ready)}</header>
+        {state.capabilities?.note && <p className="desk-note" role="status">{state.capabilities.note}</p>}
         {active && <div className="desk-live"><MonitorCheck size={19}/><strong>{s?.rendered?'远控已连接':'正在连接'}</strong>
           <button type="button" className="desk-command" disabled={s?.stopping || (!s?.rendered && !a?.connecting && !pendingDevice)}
             onClick={showConnection}>{s?.rendered?'返回远控':'查看连接'}</button></div>}
@@ -221,13 +223,13 @@ export function DesktopDesk({state, reduced, locked, settings, addressForm, addr
                 <span className="desk-name"><strong>{d.name}</strong>{d.address&&<small>{d.address}</small>}</span>
                 {badge(d.status,d.tone==='ready')}
               </button>
-              <button className="desk-connect" aria-label={`连接 ${savedLabel(d)}`} disabled={active} onClick={()=>connect(d)}><ArrowUpRight size={15}/><span>连接</span></button>
+              <button className="desk-connect" aria-label={`连接 ${savedLabel(d)}`} disabled={active || !canConnect} onClick={()=>connect(d)}><ArrowUpRight size={15}/><span>连接</span></button>
               <IconButton icon={Ellipsis} label={`管理 ${savedLabel(d)}`} disabled={active} onClick={()=>openManage(d,null)}/></div>)}
             {!known.length && <p className="desk-empty-line">没有匹配的已配对设备</p>}</section>}
           {!signed && !state.devices.length && <section className="desk-empty"><span className="desk-empty-symbol"><Monitor size={34} strokeWidth={1.45}/></span>
             <h2>连接第一台电脑</h2><div className="desk-actions">
               {a?.configured && <button className="pill primary" onClick={login}><ScanLine size={16}/>微信扫码登录</button>}
-              <button className={`pill ${a?.configured?'secondary':'primary'}`} onClick={address}><Link2 size={16}/>通过地址连接</button>
+              <button className={`pill ${a?.configured?'secondary':'primary'}`} disabled={!canConnect} onClick={address}><Link2 size={16}/>通过地址连接</button>
             </div></section>}
         </>}
         {view==='devices' && detailName && <section className="desk-device-home" aria-label="设备主页">
@@ -237,19 +239,19 @@ export function DesktopDesk({state, reduced, locked, settings, addressForm, addr
           </div>
           <div className="desk-desktop-card">
             <button className="desk-desktop-launch" type="button"
-              disabled={locked || (!detailConnected && (active || detailUnavailable))}
+              disabled={!canConnect || locked || (!detailConnected && (active || detailUnavailable))}
               onClick={()=>{if (detailConnected) showConnection(); else if (savedHome) connect(savedHome); else if (accountHome) void start(accountHome.id);}}>
               <Monitor aria-hidden="true" size={72} strokeWidth={1.2}/>
               <span>{detailConnected?'返回远控':'进入桌面'}<ChevronRight size={17}/></span>
             </button>
             <div className="desk-home-actions">
-              {savedHome && <button type="button" disabled={active||locked} onClick={()=>apps(savedHome)}><Layers size={17}/>远端应用</button>}
+              {savedHome && <button type="button" disabled={!canConnect||active||locked} onClick={()=>apps(savedHome)}><Layers size={17}/>远端应用</button>}
               {accountHome && <button type="button" disabled={active||locked} onClick={()=>accountQuality(accountHome.id)}><SlidersHorizontal size={17}/>画质与显示</button>}
               <button type="button" disabled={active||locked} onClick={()=>openManage(savedHome??null,accountHome??null)}><Ellipsis size={17}/>更多</button>
             </div>
           </div>
         </section>}
-        {view==='assist' && <div className="desk-content">
+        {view==='assist' && !canConnect ? <p className="desk-note">连接功能暂不可用，可在我的设备中管理已保存记录。</p> : view==='assist' && <div className="desk-content">
           <div className="desk-segments" role="group" aria-label="连接方式">{(['code','address'] as const).map(m=>
             <button key={m} aria-pressed={assistMode===m} onClick={()=>{setAssistMode(m);setPass('');setLocalError('');}}>{m==='code'?'设备 ID':'设备地址'}</button>)}</div>
           {assistMode==='code'?<form className="desk-form" onSubmit={e=>{e.preventDefault();void start(number.replace(/\s/g,''),pass);}}>
@@ -315,7 +317,7 @@ export function DesktopDesk({state, reduced, locked, settings, addressForm, addr
       <div className="desk-actions"><button className="pill secondary" data-initial-focus onClick={dismiss}>取消</button><button className="pill danger" onClick={()=>{void send({action:'host.stop'});dismiss();}}>停止远控</button></div></Sheet>}
     {sheet==='manage'&&<Sheet title={record?.name||owned?.name||'设备'} compact={false} reduced={reduced} dismiss={dismiss}>
       {record?<><p className="desk-note">{record.address}</p><Row icon={SlidersHorizontal} title="画质与显示" onClick={()=>{dismiss();quality(record);}}/>
-        <Row icon={Layers} title="远端应用" onClick={()=>{dismiss();apps(record);}}/><Row icon={Settings} title="管理配对记录" onClick={()=>{dismiss();manage(record);}}/></>:
+        <Row icon={Layers} title="远端应用" disabled={!canConnect} onClick={()=>{dismiss();apps(record);}}/><Row icon={Settings} title="管理配对记录" onClick={()=>{dismiss();manage(record);}}/></>:
         liveOwned?<><div className="desk-setting"><Monitor/><div><strong>设备 ID {groupId(liveOwned.id)}</strong><small>{ownStatus(liveOwned)} · 最近登录 {localDate(liveOwned.last)}</small></div></div>
           <Row icon={SlidersHorizontal} title="画质与显示" disabled={active} onClick={()=>{dismiss();accountQuality(liveOwned.id);}}/>
           <Row icon={UserRoundMinus} title="从账号移除" onClick={()=>setConfirm(true)}/>{confirm&&<div className="desk-confirm"><p>移除「{liveOwned.name}」并撤销账号授权？</p>

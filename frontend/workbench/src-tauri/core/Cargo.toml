@@ -1,0 +1,12 @@
+[package]
+name = "farloom-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+libc = "0.2"
+serde = "1"
+serde_json = "1"
+farloom-host = { path = "../../../../host/rust" }
+farloom-controller = { path = "../../../../desktop/controller-rust" }

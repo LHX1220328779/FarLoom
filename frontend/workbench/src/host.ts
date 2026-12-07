@@ -1,5 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import type { HostFilesState } from './FileTransfer';
 
 export type Appearance = {
   theme: 'system' | 'light' | 'dark';
@@ -35,10 +36,13 @@ export type Account = { configured: boolean; id: string; signed: boolean; qr: st
   connecting: boolean; target: string; access: boolean; fresh: boolean; devices: AccountDevice[];
   profiles: Record<string,Quality>; assistanceQuality?: Quality; choices?:Record<Dimension,Choice[]>; permanent: boolean; code: string; error: string; completed:string; revision:number };
 export type LocalHost = { available: boolean; busy: boolean; active: boolean; ready: boolean; detail: string; error: boolean;
+  capabilities?: { files: boolean };
+  files?: HostFilesState;
   address: string; network: string; page: string; approving: boolean; confirmExit: boolean;
   requests: { id: string; display_name: string; ambiguous_name: boolean }[]; clients: AuthorizedDevice[] };
 
 export type Session = {
+  exitScope?: 'app' | 'viewer';
   busy: boolean; failed: boolean; rendered: boolean; stopping: boolean; confirmResume: boolean; exitRequested: boolean;
   retryable: boolean; deviceSaved: boolean; softwareDecoder: boolean; canChooseSoftware: boolean;
   softwareRetryAvailable: boolean; title: string; detail: string; pin: string; apps: string[];
@@ -47,6 +51,9 @@ export type Session = {
 };
 
 export type State = {
+  capabilities?: { deviceLibrary: boolean; connect: boolean; host: boolean; account: boolean;
+    files: boolean; appearance: boolean; update: boolean; note: string };
+  exitInWindow?: boolean;
   platform: 'desktop' | 'android';
   screen?: 'devices' | 'device' | 'add';
   localHost?: LocalHost;
@@ -102,7 +109,7 @@ export type Command =
   | { action: 'appearance.set'; prefs: Appearance }
   | { action: 'device.add'; name: string; address: string; existing: boolean };
 
-type Update = { id?: number; ok?: boolean; state: State };
+type Update = { id?: number; ok?: boolean; ready?: boolean; channel?: number; revision?: number; state: State };
 type Frame = Command & { id: number };
 type UiEvent = 'activate' | 'field.edit' | 'form.submit' | 'composition.start' | 'composition.end' |
   'tab.devices' | 'tab.settings' | 'input.open' | 'input.close' | 'appearance.open' | 'appearance.close' |
@@ -113,6 +120,7 @@ declare global {
     webkit?: { messageHandlers?: { workbench?: { postMessage(value: string): void } } };
     FarLoomWorkbench?: { postMessage(value: string): void; logEvent?(event: UiEvent): void };
     farloomReceive?: (update: Update) => void;
+    farloomConfirmationFallback?: (enabled: boolean) => void;
     farloomBack?: () => void;
   }
 }
@@ -127,8 +135,14 @@ export function attachPreview(handler: typeof sendPreview) { sendPreview = handl
 
 let nextId = 0;
 let current: State | null = null;
+let currentRevision = 0;
+let currentChannel: number | undefined;
+let desktopQueue: Promise<unknown> = Promise.resolve();
 const listeners = new Set<() => void>();
 const pending = new Map<number, (ok: boolean) => void>();
+const confirmationWindow = desktopShell && location.hash === '#exit-confirmation';
+let confirmationReady: ((ok: boolean) => void) | undefined;
+let confirmationFallback = false;
 export function subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn); }; }
 export const snapshot = () => current;
 
@@ -149,32 +163,68 @@ if (window.FarLoomWorkbench?.logEvent) {
   document.addEventListener('compositionend', () => trace('composition.end'), true);
 }
 
-function receive({ state, id, ok }: Update) {
-  current = state;
-  listeners.forEach(notify => notify());
+function receive({ state, id, ok, channel, revision }: Update) {
+  // A delayed response may settle its caller, but cannot replace newer state.
+  if (revision === undefined || revision >= currentRevision) {
+    if (revision !== undefined) currentRevision = revision;
+    if (channel !== undefined) currentChannel = channel;
+    current = confirmationFallback ? { ...state, exitInWindow: false } : state;
+    listeners.forEach(notify => notify());
+  }
   if (id !== undefined) pending.get(id)?.(ok !== false);
 }
-window.farloomReceive = receive;
-const stateEvents = desktopShell && location.hash !== '#remote'
-  ? listen<Update>('workbench-state', ({ payload }) => receive(payload)) : undefined;
-
+window.farloomReceive = confirmationWindow ? ({ state, ready }) => {
+  current = state;
+  listeners.forEach(notify => notify());
+  if (ready) confirmationReady?.(true);
+} : receive;
+window.farloomConfirmationFallback = enabled => {
+  confirmationFallback = enabled;
+  if (current) { current = { ...current, exitInWindow: !enabled }; listeners.forEach(notify => notify()); }
+};
+const stateEvents: Promise<unknown> = desktopShell
+  ? listen<Update>('workbench-state', ({ payload }) => receive(payload),
+    { target: { kind: 'WebviewWindow', label: 'main' } }) : Promise.resolve();
 export function send(command: Command): Promise<boolean> {
   const id = ++nextId;
   const frame = { ...command, id };
   const mobilePort = window.FarLoomWorkbench;
+  if (confirmationWindow) {
+    if (command.action !== 'ready') return invoke('workbench', { frame }).then(() => true, () => false);
+    confirmationReady?.(false);
+    return new Promise(resolve => {
+      const finish = (ok: boolean) => {
+        window.clearTimeout(timeout);
+        if (confirmationReady === finish) confirmationReady = undefined;
+        resolve(ok);
+      };
+      const timeout = window.setTimeout(() => finish(false), 3500);
+      confirmationReady = finish;
+      void invoke('workbench', { frame }).catch(() => finish(false));
+    });
+  }
   if (!native) {
     if (!sendPreview) return Promise.resolve(false);
     const update = sendPreview(frame);
     receive(update);
     return Promise.resolve(update.ok !== false);
   }
+  if (desktopShell) {
+    // Serialize native operations and wait for their actual completion. A local
+    // fsync may outlast the old pipe timeout; that must not report a failed save
+    // and then silently commit it. The native core still enforces every boundary.
+    const result = desktopQueue.then(() => stateEvents).then(() => invoke<Update>('workbench', {
+      frame: command.action === 'ready' ? frame : { ...frame, channel: currentChannel },
+    })).then(update => { receive(update); return update.ok !== false; }, () => false);
+    desktopQueue = result;
+    return result;
+  }
   return new Promise(resolve => {
     const finish = (ok: boolean) => { window.clearTimeout(timeout); pending.delete(id); resolve(ok); };
     const timeout = window.setTimeout(() => finish(false), 3500);
     pending.set(id, finish);
     try {
-      if (desktopShell) void stateEvents?.then(() => invoke('workbench', { frame })).catch(() => finish(false));
-      else if (mobilePort) mobilePort.postMessage(JSON.stringify(frame));
+      if (mobilePort) mobilePort.postMessage(JSON.stringify(frame));
       else finish(false);
     }
     catch { finish(false); }
