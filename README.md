@@ -19,3 +19,5 @@ bash packaging/fetch-release.sh desktop-dev411 "$HOME/FarLoom-dev411"
 Android 源码和 `make android-check` 保留；它的既有能力不自动移记到新的桌面候选。账号服务仍在 account/。
 
 版本说明见 docs/DESKTOP-UPDATES.md。许可见 LICENSE、NOTICE.md、desktop/viewer/NOTICE.md 和 licenses/release-supplements；Release 中还附确切包与上游库的许可归档。公开源码不包含用户配置、身份、私钥或 QA 现场日志。
+
+首次主控若缺原版发行包，可使用Release中先保存并核验的first-install.sh在主控本端生成同版本dpkg-repack恢复包，另行备份用户配置后再系统授权安装。恢复包仅留本机，不上传；未核验备份前不安装。GitHub下载资产名使用点号（如0.1.0-4.dev411），包内Debian版本仍是0.1.0-4~dev411。

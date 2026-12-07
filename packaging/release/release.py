@@ -78,7 +78,7 @@ def verify(directory, trusted_public=None):
     match = re.fullmatch(r"0\.1\.0-4~dev([0-9]+)", version)
     require(match, "Unsupported development version")
     tag = "desktop-dev" + match[1]
-    filename = f"farloom_{version}_amd64.deb"
+    filename = f"farloom_{version.replace('~', '.')}_amd64.deb"
     require(manifest["url"] == f"https://github.com/{REPO}/releases/download/{tag}/{filename}", "Release URL does not match version/tag")
     expected = {}
     for line in (directory / "SHA256SUMS").read_text().splitlines():
@@ -109,7 +109,7 @@ def prepare(args):
     require(match, "Unsupported release version")
     tag = "desktop-dev" + match[1]
     args.output.mkdir(parents=True)
-    filename = f"farloom_{args.version}_amd64.deb"
+    filename = f"farloom_{args.version.replace('~', '.')}_amd64.deb"
     shutil.copyfile(args.deb, args.output / filename)
     inputs = {"desktop-update.pub.pem": args.public_key, "RELEASE-NOTES.md": args.notes,
               "deploy.sh": args.deploy, "fetch-release.sh": args.fetch,
@@ -165,7 +165,11 @@ def publish(args):
         run(["gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--target", args.commit,
              "--draft", "--prerelease", "--title", f"FarLoom {args.version or record['version']} development trial",
              "--notes-file", args.assets / "RELEASE-NOTES.md"])
-    release = gh_json("api", f"repos/{REPO}/releases/tags/{tag}")
+    # GitHub's by-tag endpoint may return 404 for drafts even to their owner.
+    # The authenticated list includes drafts and provides their stable ID.
+    matches = [r for r in gh_json("api", f"repos/{REPO}/releases?per_page=100") if r["tag_name"] == tag]
+    require(len(matches) == 1, "Expected one existing draft/release")
+    release = gh_json("api", f"repos/{REPO}/releases/{matches[0]['id']}")
     require(release["prerelease"] is True, "Development release is not marked prerelease")
     remote_assets = {a["name"]: a for a in release["assets"]}
     require(set(remote_assets) <= record["assets"].keys(), "Existing release has unreviewed assets; nothing overwritten")
