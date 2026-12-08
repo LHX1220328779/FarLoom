@@ -1,17 +1,20 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowLeft, Check, Copy, KeyRound, Laptop, Monitor, Users } from 'lucide-react';
 import { IconButton, Row, Sheet } from './controls';
-import { send } from './host';
+import { send, snapshot } from './host';
 import type { AuthorizedDevice, Command, LocalHost } from './host';
 import { HostFileAccess } from './FileTransfer';
 
 export function HostSheet({ host, close, reduced }: { host: LocalHost; close: () => void; reduced: boolean }) {
+  const fieldId = useId();
   const [network, setNetwork] = useState('');
   const [request, setRequest] = useState('');
   const [pin, setPin] = useState('');
   const [alias, setAlias] = useState('');
   const [copied, setCopied] = useState(false);
   const [failure, setFailure] = useState('');
+  const inFlight = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
   const [selected, setSelected] = useState<AuthorizedDevice | null>(null);
   const [confirm, setConfirm] = useState<'stop' | 'revoke' | 'access' | null>(null);
   const [showAlias, setShowAlias] = useState(false);
@@ -30,10 +33,13 @@ export function HostSheet({ host, close, reduced }: { host: LocalHost; close: ()
     if (selected && host.page === 'clients' && !host.busy && !live) { setSelected(null); setConfirm(null); }
   }, [selected,live,host.page,host.busy]);
   async function act(command: Command) {
-    setFailure('');
-    const ok = await send(command);
-    if (!ok) setFailure('状态已变化，请重试。');
-    return ok;
+    if (inFlight.current) return false;
+    inFlight.current = true; setSubmitting(true); setFailure('');
+    try {
+      const ok = await send(command);
+      if (!ok) setFailure(snapshot()?.error || snapshot()?.localHost?.detail || '状态已变化，请重试。');
+      return ok;
+    } finally { inFlight.current = false; setSubmitting(false); }
   }
   function back() {
     if (host.confirmExit) { void act({ action: 'host.exit', value: false }); return; }
@@ -51,15 +57,15 @@ export function HostSheet({ host, close, reduced }: { host: LocalHost; close: ()
     : confirm === 'access' ? (selected?.enabled ? '暂停设备连接？' : '恢复设备连接？') : selected ? '设备授权'
     : host.page === 'pair' ? '配对设备' : host.page === 'clients' ? '已配对设备' : '本机被控';
   const child = !host.confirmExit && !!(confirm || selected || host.page);
-  return <Sheet title={title} compact={false} reduced={reduced} dismiss={dismiss} back={back} blockDismiss={host.approving}
-    leading={child && <IconButton icon={ArrowLeft} label="返回" disabled={host.approving} onClick={back} />}>
+  return <Sheet title={title} compact={false} reduced={reduced} dismiss={dismiss} back={back} blockDismiss={host.approving || submitting}
+    leading={child && <IconButton icon={ArrowLeft} label="返回" disabled={host.approving || submitting} onClick={back} />}>
     <div className="host-sheet-body">
       {host.confirmExit || confirm ? <>
         <p className="host-confirm-copy">{host.confirmExit || confirm === 'stop' ? '当前远程连接将断开。' :
           `${selected?.name ?? '此设备'}${confirm === 'revoke' ? '需要重新配对才能连接。' : selected?.enabled ? '将暂停连接，配对保留。' : '将可以再次连接。'}`}</p>
         {selected && <small className="host-id">{selected.uuid}</small>}
-        <div className="host-actions"><button className="pill secondary" onClick={back}>取消</button>
-          <button className={`pill ${host.confirmExit || confirm==='stop' || confirm==='revoke' ? 'danger' : 'primary'}`} disabled={host.busy && !host.confirmExit && confirm !== 'stop'} onClick={async () => {
+        <div className="host-actions"><button className="pill secondary" disabled={submitting} onClick={back}>取消</button>
+          <button className={`pill ${host.confirmExit || confirm==='stop' || confirm==='revoke' ? 'danger' : 'primary'}`} disabled={submitting || host.busy && !host.confirmExit && confirm !== 'stop'} onClick={async () => {
             if (host.confirmExit) { await act({ action: 'host.exit', value: true }); return; }
             const ok = confirm === 'stop' ? await act({ action: 'host.stop' }) : !selected ? false :
               confirm === 'revoke' ? await act({ action: 'host.revoke', target: selected.uuid }) :
@@ -68,18 +74,23 @@ export function HostSheet({ host, close, reduced }: { host: LocalHost; close: ()
           }}>{host.confirmExit ? '停止并退出' : confirm === 'stop' ? '停止服务' : confirm === 'revoke' ? '确认解除配对' : selected?.enabled ? '确认暂停' : '确认恢复'}</button></div>
       </> : host.page === 'pair' ? <>
         {!host.requests.length ? <div className="host-wait" role="status"><KeyRound size={24}/><strong>等待配对请求</strong><span>{host.address}</span></div> :
-          <form className="host-fields" onSubmit={async e => { e.preventDefault();
+          <form className="host-fields" onKeyDown={e => { if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)) e.preventDefault(); }} onSubmit={async e => { e.preventDefault();
             if (target && chosen && /^\d{4}$/.test(pin) && !host.approving && await act({ action:'host.approve', target: target.id, pin, alias })) setPin('');
           }}>
             {host.requests.length === 1 ? <div className="host-identity"><Monitor size={19}/><strong>{target?.display_name}</strong></div> :
               <div role="group" aria-label="请求设备">{host.requests.map(r => <Row key={r.id} title={r.display_name} value={r.id.slice(-8)}
-                disabled={r.ambiguous_name || host.approving} selected={r.id === request} onClick={() => setRequest(r.id)}/>)}</div>}
-            {target?.ambiguous_name && <p role="alert">存在同名请求，请在其他设备取消后重试。</p>}
-            <label>配对码<input ref={input} type="password" inputMode="numeric" autoComplete="off" maxLength={4} pattern="[0-9]{4}"
-              value={pin} disabled={!chosen || host.approving} onChange={e => setPin(e.target.value.replace(/\D/g,''))}/></label>
-            {showAlias ? <label>本机备注<input maxLength={32} value={alias} onChange={e => setAlias(e.target.value)}/></label> :
+                disabled={host.approving || host.busy || submitting} selected={r.id === request} onClick={() => setRequest(r.id)}/>)}</div>}
+            {target?.ambiguous_name && <p role="alert" className="error-note">存在同名请求，无法批准。可按请求标识选择并拒绝本次申请。</p>}
+            <label htmlFor={`${fieldId}-pin`}>PIN 配对码<input id={`${fieldId}-pin`} name="pairingPin" ref={input} type="password" inputMode="numeric" autoComplete="one-time-code" maxLength={4} pattern="[0-9]{4}"
+              aria-invalid={!!(failure||host.error)} aria-describedby={`${fieldId}-hint${failure||host.error?` ${fieldId}-status`:''}`}
+              value={pin} disabled={!chosen || host.busy || host.approving || submitting} onChange={e => setPin(e.target.value.replace(/\D/g,''))}/></label>
+            <p className="pairing-hint" id={`${fieldId}-hint`}>填写主控电脑本次显示的 4 位 PIN。这不是临时授权码或永久授权码；关闭此窗口不会批准请求。</p>
+            {showAlias ? <label>本机备注<input name="pairingAlias" maxLength={32} value={alias} disabled={host.approving||submitting} onChange={e => setAlias(e.target.value)}/></label> :
               <button type="button" className="text-action" onClick={() => setShowAlias(true)}>添加备注</button>}
-            <div className="host-actions"><button type="submit" className="pill primary" disabled={!chosen || !/^\d{4}$/.test(pin) || host.approving}>配对</button></div>
+            <div className="host-actions">
+              {host.capabilities?.rejectPairing && <button type="button" className="pill danger" disabled={!target || host.busy || host.approving || submitting}
+                onClick={() => { if (target) void act({action:'host.reject', target:target.id}); }}>拒绝此请求</button>}
+              <button type="submit" className="pill primary" disabled={!chosen || !/^\d{4}$/.test(pin) || host.busy || host.approving || submitting}>{submitting?'正在处理…':'配对'}</button></div>
           </form>}
       </> : host.page === 'clients' ? <>
         {selected && live ? <><div className="host-identity"><Laptop size={22}/><div><strong>{live.name}</strong><small>{live.uuid}</small></div></div>
@@ -99,8 +110,8 @@ export function HostSheet({ host, close, reduced }: { host: LocalHost; close: ()
             <button type="button" key={v} disabled={host.active} aria-pressed={network===v} onClick={() => setNetwork(v)}>{label}</button>)}</div>
             <div className="host-actions"><button className="pill primary" disabled={host.busy || host.active} onClick={() => void act({ action:'host.start', network })}>开启远控</button></div></>}
       </>}
-      {(failure || host.detail && (host.error || !host.page && host.ready && !host.detail.startsWith('本机已准备好'))) &&
-        <p className={failure || host.error ? 'error-note' : 'inline-note'} role={failure || host.error ? 'alert' : 'status'}>{failure || host.detail}</p>}
+      {(failure || host.detail && (host.error || !host.detail.startsWith('本机已准备好'))) &&
+        <p id={`${fieldId}-status`} className={failure || host.error ? 'error-note' : 'inline-note'} role={failure || host.error ? 'alert' : 'status'}>{failure || host.detail}</p>}
     </div>
   </Sheet>;
 }

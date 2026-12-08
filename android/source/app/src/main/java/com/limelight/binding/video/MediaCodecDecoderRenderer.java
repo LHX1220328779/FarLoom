@@ -736,6 +736,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     @Override
     public int setup(int format, int width, int height, int redrawRate) {
+        if (!FarLoomVideoContract.matchesRequestedSize(prefs.width, prefs.height, width, height)) {
+            outputListener.onVideoSizeChanged(width, height);
+            return -1;
+        }
         this.initialWidth = width;
         this.initialHeight = height;
         this.videoFormat = format;
@@ -751,6 +755,17 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return FarLoomVideoContract.visibleExtent(format.getInteger(key),
                 format.containsKey(start) ? format.getInteger(start) : -1,
                 format.containsKey(end) ? format.getInteger(end) : -1, fallback);
+    }
+
+    private boolean acceptOutputFormat() {
+        outputFormat = videoDecoder.getOutputFormat();
+        LimeLog.info("New output format: " + outputFormat);
+        int width = outputExtent(outputFormat, MediaFormat.KEY_WIDTH, "crop-left", "crop-right", initialWidth);
+        int height = outputExtent(outputFormat, MediaFormat.KEY_HEIGHT, "crop-top", "crop-bottom", initialHeight);
+        boolean accepted = FarLoomVideoContract.matchesRequestedSize(prefs.width, prefs.height, width, height);
+        if (!accepted) stopping = true;
+        outputListener.onVideoSizeChanged(width, height);
+        return accepted;
     }
 
     // All threads that interact with the MediaCodec instance must call this function regularly!
@@ -1111,6 +1126,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     outputFlags = info.flags;
                                 }
 
+                                // The draining dequeue also consumes format-change events.
+                                // Check it before submitting the held frame for presentation.
+                                if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !acceptOutputFormat()) {
+                                    videoDecoder.releaseOutputBuffer(lastIndex, false);
+                                    return;
+                                }
+
                                 if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                                         prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
                                     // In max smoothness or cap FPS mode, we want to never drop frames
@@ -1170,12 +1192,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 case MediaCodec.INFO_TRY_AGAIN_LATER:
                                     break;
                                 case MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
-                                    LimeLog.info("Output format changed");
-                                    outputFormat = videoDecoder.getOutputFormat();
-                                    LimeLog.info("New output format: " + outputFormat);
-                                    outputListener.onVideoSizeChanged(
-                                            outputExtent(outputFormat, MediaFormat.KEY_WIDTH, "crop-left", "crop-right", initialWidth),
-                                            outputExtent(outputFormat, MediaFormat.KEY_HEIGHT, "crop-top", "crop-bottom", initialHeight));
+                                    if (!acceptOutputFormat()) return;
                                     break;
                                 default:
                                     break;

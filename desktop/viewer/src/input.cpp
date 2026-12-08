@@ -2,6 +2,7 @@
 // Physical scancode-to-Windows-VK mapping follows Moonlight Qt v6.2.0
 // app/streaming/input/keyboard.cpp (GPL-3.0); no Qt code/types are linked.
 #include "input.hpp"
+#include "text.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -78,7 +79,7 @@ Viewport fitViewport(int ww, int wh, int vw, int vh) {
 }
 void Input::setConnected(bool v) { if (!v) releaseAll(); connected_=v; }
 void Input::setReady(bool v) { if (!v) releaseAll(); ready_=v; }
-void Input::setFocused(bool v) { if (!v) releaseAll(); focused_=v; }
+void Input::setFocused(bool v) { if (!v) {releaseAll(); composing_=false;} focused_=v; }
 void Input::setInhibited(bool v) { if (v) releaseAll(); inhibited_=v; }
 bool Input::releaseAll() {
     bool ok = true;
@@ -118,6 +119,14 @@ bool Input::key(const SDL_KeyboardEvent& e) {
         return !connected_ || sink_.key(k.code, KEY_ACTION_UP, k.extended, k.flags) == 0;
     }
     if (!enabled() || blocked || e.repeat || held.code || (e.keysym.mod & KMOD_GUI)) return true;
+    if(textMode_) {
+        const bool printable=(e.keysym.sym>=32 && e.keysym.sym<127) ||
+            (sc>=SDL_SCANCODE_KP_1 && sc<=SDL_SCANCODE_KP_PERIOD);
+        const bool shortcut=(e.keysym.mod&(KMOD_CTRL|KMOD_ALT)) && !(e.keysym.mod&(KMOD_MODE|KMOD_RALT));
+        // SDL owns preedit, candidate selection, dead keys and committed text.
+        // Never send both the physical printable key and its TEXTINPUT commit.
+        if(composing_ || (printable && !shortcut) || sc==SDL_SCANCODE_RALT) return true;
+    }
     auto k=mapKey(e.keysym.scancode);
     if (!k.code) return true;
     // Derive modifiers only from keys this generation actually sent. A local
@@ -128,6 +137,13 @@ bool Input::key(const SDL_KeyboardEvent& e) {
     if (held_[SDL_SCANCODE_LALT].code || held_[SDL_SCANCODE_RALT].code) mods |= MODIFIER_ALT;
     held=k; // Retain even on a send error, so teardown still attempts key-up.
     return sink_.key(k.code, KEY_ACTION_DOWN, mods, k.flags) == 0;
+}
+void Input::setTextMode(bool value) {releaseAll(); textMode_=value; composing_=false;}
+bool Input::text(std::string_view value) {
+    if(!enabled() || !farloom_text::valid(value,4096,false)) return false;
+    if(!releaseAll()) return false;
+    // This is a single atomic Unicode protocol packet, never partial chunks.
+    return sink_.text(value)==0;
 }
 bool Input::position(int x, int y, Viewport v, bool clamp) {
     if (v.w<=0 || v.h<=0) return true;

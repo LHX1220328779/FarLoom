@@ -61,18 +61,11 @@ public final class FarLoomWorkbenchVideo {
     private void refreshChoices(int fps) {
         Display display = activity.getWindowManager().getDefaultDisplay();
         JSONArray resolutions = new JSONArray(), rates = new JSONArray(), bitrates = new JSONArray();
-        boolean knownMode = false, knownRate = false, knownBitrate = false;
+        boolean knownRate = false, knownBitrate = false;
         for (FarLoomVideoMode mode : FarLoomVideoMode.values()) {
-            boolean selected = mode.width == original.width && mode.height == original.height;
-            knownMode |= selected;
             boolean available = resolutionAvailable(display, mode.width, mode.height, fps);
             resolutions.put(json("value", mode.width + "x" + mode.height, "label", mode.title,
                     "note", mode.width + " × " + mode.height + (available ? "" : " · " + activity.getString(R.string.flp_resolution_unavailable)), "disabled", !available));
-        }
-        if (!knownMode) {
-            JSONObject saved = legacy(original.width + "x" + original.height, original.width + " × " + original.height);
-            put(saved, "disabled", !resolutionAvailable(display, original.width, original.height, fps));
-            resolutions.put(saved);
         }
         for (int rate : FarLoomVideoMode.rates()) {
             knownRate |= rate == original.fps;
@@ -93,7 +86,7 @@ public final class FarLoomWorkbenchVideo {
 
     private boolean resolutionAvailable(Display display, int width, int height, int fps) {
         boolean savedResolution = width == original.width && height == original.height;
-        if (!savedResolution && FarLoomVideoMode.match(width, height) == null) return false;
+        if (FarLoomVideoMode.match(width, height) == null) return false;
         return options.resolutionChoice(display, width, height, fps, original.videoFormat, original.enableHdr,
                 savedResolution && fps == original.fps)
                 != FarLoomResolutionChoice.UNAVAILABLE;
@@ -129,6 +122,7 @@ public final class FarLoomWorkbenchVideo {
         if (!currentEdit()) return false;
         if (draft == null) return fail("画质选项不完整。请重新打开画质设置。");
         int width = integer(draft, "width"), height = integer(draft, "height"), fps = integer(draft, "fps"), bitrate = integer(draft, "bitrateKbps");
+        if (FarLoomVideoMode.match(width, height) == null) return fail(activity.getString(R.string.fls_resolution_selection_required));
         Display display = activity.getWindowManager().getDefaultDisplay();
         if (!rateAvailable(display, fps)) return fail("此帧率当前不可用。请选择可用帧率后重试。");
         if (!resolutionAvailable(display, width, height, fps)) {

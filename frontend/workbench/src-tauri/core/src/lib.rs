@@ -1,4 +1,7 @@
 //! Workbench's Rust service and owned native host. No Qt fallback is permitted.
+pub mod account;
+pub mod account_provider;
+mod account_store;
 mod files;
 mod files_channel;
 mod json;
@@ -7,6 +10,8 @@ mod model;
 mod session;
 mod store;
 mod viewer;
+#[cfg(test)]
+mod update_account_tests;
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -15,6 +20,7 @@ use store::{Snapshot, Store};
 
 pub const SCOPE_NOTE: &str = "此开发候选支持设备库与画质设置；连接和本机访问暂不可用。";
 pub struct Workbench {
+    account: account::Account,
     store: Store,
     snapshot: Option<Snapshot>,
     devices: Vec<model::Device>,
@@ -44,6 +50,7 @@ impl Workbench {
     /// Only the native adapter selects a directory. IPC never accepts paths.
     pub fn new(config_directory: PathBuf, dark: bool, reduced: bool) -> Self {
         Self {
+            account: account::Account::disabled(),
             store: Store::new(config_directory),
             snapshot: None,
             devices: vec![],
@@ -97,6 +104,18 @@ impl Workbench {
         core.runtime_available = runtime_available;
         Ok(core)
     }
+    /// Native-only provider selection. No URL or credential is accepted from IPC.
+    pub fn enable_account(&mut self, config: &std::path::Path, identity_directory: PathBuf) -> Result<(), String> {
+        let provider = account_provider::HttpsProvider::from_file(config)?;
+        let scope = provider.scope();
+        self.account = account::Account::configured(Box::new(provider), self.host.as_ref().map(|h|Box::new(h.account_bridge()) as Box<dyn account::LeaseHost>), Some(account::store(identity_directory, scope)));
+        Ok(())
+    }
+    pub fn with_account_provider(&mut self, provider: Box<dyn account_provider::Provider>, host: Option<Box<dyn account::LeaseHost>>) {
+        self.account = account::Account::configured(provider, host, None);
+    }
+    pub fn account_configuration_error(&mut self, error: String) { self.error = error; }
+    pub fn account_copy(&self, field: &str) -> Result<String,String> { self.account.copy_value(field) }
     pub fn enable_updates(&mut self, cache: PathBuf) -> Result<(), String> {
         self.updater = Some(farloom_updater::Updater::new(
             self.runtime.clone().ok_or("运行目录缺失")?,
@@ -126,6 +145,8 @@ impl Workbench {
             .is_some_and(|f| f.snapshot()["busy"] == true)
         {
             Some("请先完成或取消文件传输，再安装或重启")
+        } else if let Some(reason) = self.account.update_blocker() {
+            Some(reason)
         } else if self.draft {
             Some("请先应用或取消画质修改")
         } else {
@@ -174,6 +195,7 @@ impl Workbench {
     pub fn needs_monitor(&self) -> bool {
         !self.closed
             && (self.close_requested
+                || self.account.needs_monitor()
                 || self.updater.as_ref().is_some_and(|u| u.busy())
                 || self.session.as_ref().is_some_and(|s| s.busy())
                 || self.host.as_ref().is_some_and(|h| {
@@ -186,6 +208,15 @@ impl Workbench {
             return None;
         }
         let mut changed = self.host.as_ref().is_some_and(|host| host.poll());
+        changed |= self.account.poll();
+        if let Some(connection) = self.account.take_connection() {
+            changed = true;
+            let result = if self.runtime_ready() && !self.close_requested {
+                self.session.as_mut().ok_or_else(|| "远程连接组件尚未准备好".to_string()).and_then(|session|session.inspect_account(connection.record, connection.grant))
+            } else { Err("远程连接组件尚未准备好".into()) };
+            if let Err(error) = result { self.error = error; let _ = self.account.dispatch("account.disconnect", &json!({})); }
+        }
+
         changed |= self.updater.as_ref().is_some_and(|u| u.poll());
         if let Some(session) = &mut self.session {
             changed |= session.poll(|record| Self::record_matches(&self.store, record));
@@ -209,6 +240,10 @@ impl Workbench {
                 host.request_exit();
             }
             self.host_exit_requested = true;
+            changed = true;
+        }
+        if self.session.as_ref().is_some_and(|s|s.is_account() && !s.busy()) && self.account.snapshot()["connecting"] == true {
+            let _ = self.account.dispatch("account.disconnect", &json!({}));
             changed = true;
         }
         changed |= self.sync_files();
@@ -256,6 +291,7 @@ impl Workbench {
                 return Err(error);
             }
         }
+        self.account.shutdown()?;
         self.closed = true;
         self.draft = false;
         Ok(())
@@ -447,6 +483,26 @@ impl Workbench {
         if self.restart_requested && action != "ready" {
             return Err("更新已完成，请重新打开远岚".into());
         }
+        if action.starts_with("account.") {
+            let fields: &[&str] = match action {
+                "account.connect" => &["target", "password"], "account.password" => &["password"],
+                "account.forget" => &["target"], "account.access" => &["value"], "account.copy" => &["field"],
+                "account.quality" => &["target", "draft"], "account.assistQuality" => &["draft"],
+                "account.login" | "account.cancelLogin" | "account.refresh" | "account.logout" | "account.code" | "account.disconnect" => &[],
+                _ => return Err("账号动作无效".into()),
+            };
+            Self::only(frame, fields)?;
+            if action == "account.connect" && (self.draft || !self.runtime_ready() || self.session.as_ref().is_some_and(|s|s.busy()) || self.close_requested) {
+                return Err("请先结束当前操作并确认连接组件可用".into());
+            }
+            if matches!(action, "account.disconnect" | "account.logout") {
+                if let Some(session) = &mut self.session { if session.is_account() && session.busy() { session.cancel()?; } }
+            }
+            return self.account.dispatch(action, frame);
+        }
+        if self.account.snapshot()["connecting"] == true && matches!(action, "device.add" | "session.connect" | "session.inspect" | "session.retry" | "session.softwareRetry") {
+            return Err("请先结束账号连接".into());
+        }
         if action.starts_with("session.") || action == "device.add" {
             Self::only(
                 frame,
@@ -454,6 +510,10 @@ impl Workbench {
                     "device.add" => &["name", "address", "existing"],
                     "session.launch" => &["index"],
                     "session.resume" | "session.exit" => &["value"],
+                    "session.audio.local" | "session.audio.host" | "session.ime" => &["value"],
+                    "session.displays.switch" => &["display"],
+                    "session.tuning.bitrate" => &["percent"],
+                    "session.tuning.automatic" => &["value"],
                     _ => &[],
                 },
             )?;
@@ -464,6 +524,10 @@ impl Workbench {
                 return Err("此开发候选尚未提供该功能，操作未执行".into());
             }
             match action {
+                "session.softwareRetry" => {
+                    let record = self.current_for_session()?;
+                    return self.session.as_mut().unwrap().retry_software(record);
+                }
                 "session.inspect" | "session.connect" | "session.retry" => {
                     if !self.runtime_ready() {
                         return Err("远程连接组件尚未准备好".into());
@@ -519,7 +583,9 @@ impl Workbench {
                     let value = frame["value"].as_bool().ok_or("恢复同意无效")?;
                     // Declining consent must remain available after an external
                     // config change. Only starting/resuming requires the record.
-                    if value {
+                    if value && self.session.as_ref().is_some_and(|s|s.is_account()) {
+                        if !self.account.connection_current() { return Err("账号授权已失效".into()); }
+                    } else if value {
                         self.current_for_session()?;
                         Self::record_matches(
                             &self.store,
@@ -548,6 +614,13 @@ impl Workbench {
                 "session.cancel" => return self.session.as_mut().unwrap().cancel(),
                 "session.show" => return self.session.as_mut().unwrap().show(),
                 "session.reset" => return self.session.as_mut().unwrap().reset(),
+                "session.tuning.bitrate" | "session.tuning.automatic" =>
+                    return self.session.as_mut().unwrap().auto_bitrate_action(action, frame),
+                "session.audio.local" | "session.audio.host" | "session.ime" |
+                "session.displays.open" | "session.displays.refresh" | "session.displays.close" |
+                "session.displays.switch" | "session.tuning.refresh" |
+                "session.clipboard.send" | "session.clipboard.receive" =>
+                    return self.session.as_mut().unwrap().control_action(action, frame),
                 _ => return Err("该会话能力尚未迁移，操作未执行".into()),
             }
         }
@@ -564,6 +637,7 @@ impl Workbench {
                 "host.approve" => &["target", "alias", "pin"],
                 "host.access" => &["target", "expected"],
                 "host.revoke" => &["target"],
+                "host.reject" => &["target"],
                 "host.stop" | "host.back" | "host.pair" | "host.clients" | "host.copy" => &[],
                 _ => return Err("此本机操作尚未提供".into()),
             };
@@ -594,10 +668,16 @@ impl Workbench {
             return Ok(());
         }
         match action {
+            "appearance.set" => {
+                Self::only(frame, &["prefs"])?;
+                self.store.save_appearance(&self.appearance, &frame["prefs"])?;
+                self.appearance = frame["prefs"].clone();
+            }
             "ready" => {
                 Self::only(frame, &[])?;
                 // A renderer reload starts a new command generation. Delayed
                 // operations from the old page cannot mutate the reloaded state.
+                self.account.invalidate_login();
                 self.channel += 1;
                 if let Some(files) = &self.files {
                     files.unbind();
@@ -614,6 +694,7 @@ impl Workbench {
             "devices.refresh" => {
                 Self::only(frame, &[])?;
                 self.refresh()?;
+                self.appearance = self.store.appearance()?;
             }
             "device.select" | "device.rename" | "device.remove" => {
                 Self::only(
@@ -698,9 +779,12 @@ impl Workbench {
                 "address":d.address,"status":"已保存"})
         }).collect();
         let mut state = json!({"platform":"desktop","demo":false,"devices":rows,
-            "capabilities":{"deviceLibrary":true,"connect":false,"host":false,"account":false,"files":false,"appearance":false,"update":false,"note":SCOPE_NOTE},
+            "capabilities":{"deviceLibrary":true,"connect":false,"host":false,"account":true,"files":false,"appearance":true,"update":false,"note":SCOPE_NOTE},
             "nearbyEnabled":false,"localHost":{"available":false},
             "darkSystem":self.dark,"reduceSystem":self.reduced,"appearance":self.appearance,"error":self.error});
+        state["account"] = self.account.snapshot();
+        state["account"]["choices"] = model::choices(&model::new_record("账号设备","127.0.0.1").unwrap()["settings"]);
+        if let Some(session) = &self.session { if session.is_account() && session.rendered() { state["account"]["connectionPhase"] = "connected".into(); } }
         if let Some(host) = &self.host {
             state["localHost"] = host.snapshot();
             state["capabilities"]["host"] = true.into();
@@ -727,9 +811,9 @@ impl Workbench {
             state["capabilities"]["connect"] = self.runtime_ready().into();
             if self.runtime_ready() {
                 state["capabilities"]["note"] =
-                    "当前开发候选使用软件解码；剪贴板、输入法和切屏仍待迁移。".into();
+                    "连接后按主机与查看器的实际能力提供声音、文本与显示控制；硬件性能尚待实机验证。".into();
             }
-            if session.rendered() {
+            if session.rendered() && !session.is_account() {
                 if let Some(index) = self.selected {
                     state["devices"][index]["status"] = "已连接".into();
                     state["devices"][index]["tone"] = "ready".into();

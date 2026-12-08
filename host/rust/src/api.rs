@@ -54,6 +54,9 @@ impl Api {
     ) -> Result<Value> {
         self.json("POST", path, body, Some(token), true, cancel)
     }
+    pub(crate) fn reject_pairing(&self, body: &Value, token: &str, cancel: &AtomicBool) -> Result<Value> {
+        self.json("DELETE", "/api/pin", body, Some(token), true, cancel)
+    }
     pub(crate) fn setup(&self, body: &Value, cancel: &AtomicBool) -> Result<()> {
         ensure(self.address == Ipv4Addr::LOCALHOST, "初始化仅允许回环地址")?;
         let response = self.json("POST", "/api/password", body, None, false, cancel)?;
@@ -94,7 +97,8 @@ impl Api {
                             | "/api/clients/unpair"
                             | "/api/clients/update"
                             | "/api/files"
-                    )),
+                            | "/api/account/leases"
+                    )) || (method == "DELETE" && path == "/api/pin"),
             "此管理接口尚未迁移",
         )?;
         ensure(
@@ -104,7 +108,7 @@ impl Api {
                     && self.address == Ipv4Addr::LOCALHOST),
             "此动作需要管理认证",
         )?;
-        if method == "POST" && path != "/api/password" {
+        if method != "GET" && path != "/api/password" {
             ensure(
                 token.is_some_and(|s| {
                     !s.is_empty() && s.len() <= 4096 && s.bytes().all(|c| (33..=126).contains(&c))
@@ -142,7 +146,7 @@ impl Api {
         )?;
         let mut tls = tls::Tls::connect(stream, &self.pem, deadline, cancel)?;
         // Construct authentication only after the exact certificate was verified.
-        let payload = if method == "POST" {
+        let payload = if method != "GET" {
             serde_json::to_vec(body).map_err(|_| "无法编码管理请求")?
         } else {
             Vec::new()

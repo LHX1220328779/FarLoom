@@ -23,6 +23,7 @@ void RtpvInitializeQueue(PRTP_VIDEO_QUEUE queue) {
 
     queue->currentFrameNumber = 1;
     queue->multiFecCapable = APP_VERSION_AT_LEAST(7, 1, 431);
+    TfbVideoInit(&queue->feedback);
 }
 
 static void purgeListEntries(PRTPV_QUEUE_LIST list) {
@@ -37,8 +38,21 @@ static void purgeListEntries(PRTPV_QUEUE_LIST list) {
 }
 
 void RtpvCleanupQueue(PRTP_VIDEO_QUEUE queue) {
+    RtpvFinishFeedback(queue);
     purgeListEntries(&queue->pendingFecBlockList);
     purgeListEntries(&queue->completedFecBlockList);
+}
+
+void RtpvFinishFeedback(PRTP_VIDEO_QUEUE queue) {
+    if (queue->feedback.flags & LI_TFB_FLAG_VIDEO_STOPPED) {
+        return;
+    }
+    /* Shutdown is not evidence that the pending block's missing packets
+     * were lost on the network. Exclude it from the settled denominator. */
+    TfbVideoCloseBlock(&queue->feedback, queue->bufferDataPackets,
+                      queue->receivedDataPackets, queue->bufferParityPackets,
+                      queue->receivedParityPackets, false, true);
+    TfbVideoTick(&queue->feedback, PltGetMicroseconds(), true);
 }
 
 static void insertEntryIntoList(PRTPV_QUEUE_LIST list, PRTPV_QUEUE_ENTRY entry) {
@@ -178,6 +192,7 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP
     }
 
     insertEntryIntoList(&queue->pendingFecBlockList, newEntry);
+    TfbVideoAdmit(&queue->feedback, (unsigned)length, isParity, isFecRecovery);
 
     return true;
 }
@@ -594,6 +609,9 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
     if (queue->pendingFecBlockList.count == 0 || queue->currentFrameNumber != nvPacket->frameIndex ||
             queue->multiFecCurrentBlockNumber != fecCurrentBlockNumber) {
         if (queue->pendingFecBlockList.count != 0) {
+            TfbVideoCloseBlock(&queue->feedback, queue->bufferDataPackets,
+                              queue->receivedDataPackets, queue->bufferParityPackets,
+                              queue->receivedParityPackets, true, false);
             // Report the final status of the FEC queue before dropping this frame
             reportFinalFrameFecStatus(queue);
 
@@ -610,6 +628,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
                 // we must manually advance the queue to the next frame. Parsing this
                 // frame further is not possible.
                 if (queue->currentFrameNumber == nvPacket->frameIndex) {
+                    TfbVideoDiscontinuity(&queue->feedback);
                     // Discard any unsubmitted buffers from the previous frame
                     purgeListEntries(&queue->pendingFecBlockList);
                     purgeListEntries(&queue->completedFecBlockList);
@@ -640,6 +659,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         // or block 0 of a new frame.
         uint8_t expectedFecBlockNumber = (queue->currentFrameNumber == nvPacket->frameIndex ? queue->multiFecCurrentBlockNumber : 0);
         if (fecCurrentBlockNumber != expectedFecBlockNumber) {
+            TfbVideoDiscontinuity(&queue->feedback);
             // Report the final status of the FEC queue before dropping this frame
             reportFinalFrameFecStatus(queue);
 
@@ -679,6 +699,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         // The check here looks weird, but that's because we increment the frame number
         // after successfully processing a frame.
         if (queue->currentFrameNumber != nvPacket->frameIndex) {
+            TfbVideoDiscontinuity(&queue->feedback);
             LC_ASSERT_VT(queue->currentFrameNumber < nvPacket->frameIndex);
 
             // If the frame immediately preceding this one was lost, we may have already
@@ -713,9 +734,24 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         queue->bufferHighestSequenceNumber = U16(queue->bufferFirstParitySequenceNumber + queue->bufferParityPackets - 1);
         queue->multiFecCurrentBlockNumber = fecCurrentBlockNumber;
         queue->multiFecLastBlockNumber = (nvPacket->multiFecBlocks >> 6) & 0x3;
+        TfbVideoBeginBlock(&queue->feedback,
+                          queue->bufferDataPackets != 0 &&
+                          queue->bufferDataPackets + queue->bufferParityPackets <= DATA_SHARDS_MAX &&
+                          queue->multiFecCurrentBlockNumber <= queue->multiFecLastBlockNumber);
 
         queue->stats.packetCountVideo += queue->bufferDataPackets;
         queue->stats.packetCountFec += queue->bufferParityPackets;
+    }
+
+    /* Observe metadata inconsistency without changing media acceptance rules.
+     * Such blocks are excluded rather than advertised as a known denominator. */
+    if (!(packet->header & FLAG_EXTENSION) ||
+        U16(packet->sequenceNumber - fecIndex) != queue->bufferLowestSequenceNumber ||
+        ((nvPacket->fecInfo & 0xFF0) >> 4) != queue->fecPercentage ||
+        ((nvPacket->fecInfo & 0xFFC00000) >> 22) != queue->bufferDataPackets ||
+        ((nvPacket->multiFecBlocks >> 6) & 0x3) != queue->multiFecLastBlockNumber ||
+        fecIndex >= queue->bufferDataPackets + queue->bufferParityPackets) {
+        queue->feedback.block_valid = false;
     }
 
     // Reject packets above our FEC queue valid sequence number range
@@ -776,6 +812,9 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         // Try to submit this frame. If we haven't received enough packets,
         // this will fail and we'll keep waiting.
         if (reconstructFrame(queue) == 0) {
+            TfbVideoCloseBlock(&queue->feedback, queue->bufferDataPackets,
+                              queue->receivedDataPackets, queue->bufferParityPackets,
+                              queue->receivedParityPackets, false, false);
             // Stage the complete FEC block for use once reassembly is complete
             stageCompleteFecBlock(queue);
 

@@ -2,6 +2,7 @@ package com.limelight.nvstream;
 
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.FarLoomVideoMode;
 
 public class StreamConfiguration {
     public static final int INVALID_APP_ID = 0;
@@ -158,6 +159,8 @@ public class StreamConfiguration {
         }
 
         public StreamConfiguration build() {
+            FarLoomVideoMode.requireSupported(config.width, config.height);
+            if (config.enableAdaptiveResolution) throw new IllegalArgumentException("Adaptive resolution is not supported");
             return config;
         }
     }
@@ -165,8 +168,8 @@ public class StreamConfiguration {
     private StreamConfiguration() {
         // Set default attributes
         this.app = new NvApp("Steam");
-        this.width = 1280;
-        this.height = 720;
+        this.width = 1920;
+        this.height = 1080;
         this.refreshRate = 60;
         this.launchRefreshRate = 60;
         this.bitrate = 10000;

@@ -1,48 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "decoder.hpp"
+#include "audio.hpp"
+#include "clipboard_x11.h"
 #include "input.hpp"
 #include "ipc.hpp"
+#include "transport_feedback.hpp"
 #include <csignal>
 #include <opus_multistream.h>
 #include <vector>
+#include <set>
+#include <future>
 
 namespace viewer {
 extern volatile sig_atomic_t interrupted;
-class Audio {
-public:
-    explicit Audio(bool enabled) : enabled_(enabled) {}
-    ~Audio() { cleanup(); }
-    int init(const OPUS_MULTISTREAM_CONFIGURATION&);
-    void sample(const char*, int);
-    bool setEnabled(bool);
-    void cleanup();
-    std::atomic<bool> failed{false};
-private:
-    bool openDevice();
-    std::mutex mutex_;
-    bool enabled_;
-    OPUS_MULTISTREAM_CONFIGURATION config_{};
-    OpusMSDecoder* decoder_=nullptr;
-    SDL_AudioDeviceID device_=0;
-    std::vector<float> pcm_;
-};
-
 class Session {
 public:
     Session(const StartConfig&, PipeReader&, EventWriter&);
     ~Session();
     int run();
 private:
+#ifdef VIEWER_SESSION_INPUT_TESTS
+    friend struct SessionInputContract;
+#endif
     void event(std::string_view, Json fields=Json::object());
     void control(const Control&);
     void sdlEvent(const SDL_Event&);
     void fenceInput();
+    void updateTextInput();
+    void collectClipboard();
+    bool paint();
     void stop(std::string reason, bool failure=false);
     void cleanup();
     bool present(AVFrame*);
     Viewport viewport() const;
     Json negotiated() const;
+    static void wakeForFrame(void*);
+    static int SDLCALL observeFocusBoundary(void*, SDL_Event*);
     static Session* active_;
     static int setupVideo(int,int,int,int,void*,int);
     static int submitVideo(PDECODE_UNIT);
@@ -63,9 +57,23 @@ private:
     Audio audio_;
     MoonlightInputSink sink_;
     Input input_;
+    TransportFeedback transportFeedback_;
     SDL_Window* window_=nullptr;
     SDL_Renderer* renderer_=nullptr;
     SDL_Texture* texture_=nullptr;
+    int textureFormat_=AV_PIX_FMT_NONE;
+    Uint32 frameReadyEvent_=Uint32(-1), frameReadyWindow_=0;
+    std::atomic<bool> frameWakeQueued_{false};
+    SDL_threadID inputThread_=0;
+    bool focusObserverInstalled_=false;
+    Sint32 inputBoundary_=1;
+    HostCapabilities hostCapabilities_;
+    std::set<std::string> clipboardActions_;
+    farloom_clipboard::X11Clipboard clipboard_;
+    std::future<Json> clipboardResult_;
+    std::atomic<bool> clipboardAllowed_{true};
+    std::string lastAudioState_,lastDecoderState_;
+    bool textInputEnabled_=false;
     bool sdlInitialized_=false, connectedEvent_=false, rendered_=false, closePending_=false;
     bool failed_=false, cleaned_=false;
     std::string reason_, rendererName_;

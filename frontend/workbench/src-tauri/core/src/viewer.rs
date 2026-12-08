@@ -71,6 +71,7 @@ impl Binding {
             "streaming",
             "resumed",
             "statistics",
+            "transport_feedback",
             "input_state",
             "input_released",
             "close_requested",
@@ -82,6 +83,8 @@ impl Binding {
             "audio_state",
             "disconnect_requested",
             "focus_requested",
+            "text_input_state", "text_result", "clipboard_result", "media_control_sent",
+            "host_capabilities_updated", "decoder_state",
         ]
         .contains(&kind)
         {
@@ -93,7 +96,8 @@ impl Binding {
                 || video["height"] != self.height
                 || video["codec"] != self.codec
                 || video["dimensions_source"] != "decoded_avframe"
-                || video["hardware_decoder"] != false
+                || !(video["hardware_decoder"] == false || video["hardware_decoder"] == true
+                    && matches!(video["decoder"].as_str(), Some("ffmpeg-vaapi" | "ffmpeg-cuda")))
             {
                 return Err("查看器实际画面与请求不匹配".into());
             }
@@ -342,7 +346,7 @@ impl Viewer {
                         Ok(count) => {
                             incoming.extend_from_slice(&bytes[..count]);
                             while let Some(end) = incoming.iter().position(|b| *b == b'\n') {
-                                if end > 16384 {
+                                if end > 131072 {
                                     failed.store(true, Ordering::Release);
                                     return;
                                 }
@@ -360,7 +364,7 @@ impl Viewer {
                                     return;
                                 }
                             }
-                            if incoming.len() > 16384 {
+                            if incoming.len() > 131072 {
                                 failed.store(true, Ordering::Release);
                                 break;
                             }
@@ -449,14 +453,29 @@ impl Viewer {
         {
             return Err("查看器操作不可用".into());
         }
+        let mut fields = json!({});
+        if let Some(value) = value { fields["value"] = value.into(); }
+        self.control_fields(command, fields).map(|_| ())
+    }
+    pub fn control_fields(&mut self, command: &str, fields: Value) -> Result<String, String> {
+        let keys: &[&str] = match command {
+            "cancel" | "disconnect" | "release_input" | "focus" | "confirm_close" => &[],
+            "set_input_inhibited" | "set_local_audio" | "set_text_input" | "set_host_audio" => &["value"],
+            "switch_display" => &["slot"], "set_bitrate" => &["percent"],
+            "clipboard_read" => &["permission_id"], "clipboard_write" => &["permission_id", "text"],
+            "update_host_capabilities" => &["host_capabilities"], _ => return Err("查看器操作不可用".into()),
+        };
+        if self.child.is_none() || !fields.as_object().is_some_and(|f| f.keys().all(|k| keys.contains(&k.as_str()))) {
+            return Err("查看器操作字段无效".into());
+        }
         self.sequence += 1;
+        let control_id = format!("native-{}", self.sequence);
         let mut packet = json!({"protocol":"farloom-noqt-viewer","protocol_version":1,"request_id":self.binding.request_id,
             "generation":self.binding.generation,"consent_generation":self.binding.consent_generation,"sequence":self.sequence,
-            "control_id":format!("native-{}",self.sequence),"command":command});
-        if let Some(value) = value {
-            packet["value"] = value.into();
-        }
+            "control_id":control_id,"command":command});
+        for (key, value) in fields.as_object().unwrap() { packet[key] = value.clone(); }
         let bytes = serde_json::to_vec(&packet).map_err(|_| "查看器操作编码失败")?;
+        if bytes.len() > 131072 { return Err("查看器操作过大".into()); }
         let result = if let Some(input) = &mut self.input {
             input.deadline = Instant::now() + Duration::from_millis(500);
             input.write_all(&bytes).and_then(|_| input.write_all(b"\n"))
@@ -470,7 +489,7 @@ impl Viewer {
         if matches!(command, "cancel" | "disconnect" | "confirm_close") {
             self.stopping.get_or_insert(Instant::now());
         }
-        Ok(())
+        Ok(control_id)
     }
     pub fn poll(&mut self) -> Vec<Value> {
         let mut result = Vec::new();
@@ -536,8 +555,12 @@ impl Viewer {
                 match status {
                     Ok(status) => {
                         let code = status.code();
-                        let ok =
-                            self.terminal && !self.forced && (code == Some(0) || code == Some(4));
+                        // Code 3 is a reported stream failure, with an explicit
+                        // native reason and the same resource-release contract.
+                        // Preserve that cause instead of replacing it with a
+                        // generic process-exit error after clean teardown.
+                        let ok = self.terminal && !self.forced
+                            && matches!(code, Some(0 | 3 | 4));
                         self.exit = Some(
                             json!({"code":code,"signal":status.signal(),"clean":ok,"forced":self.forced,"rendered":self.rendered}),
                         );

@@ -346,6 +346,11 @@ typedef enet_uint32 (ENET_CALLBACK * ENetChecksumCallback) (const ENetBuffer * b
 /** Callback for intercepting received raw UDP packets. Should return 1 to intercept, 0 to ignore, or -1 to propagate an error. */
 typedef int (ENET_CALLBACK * ENetInterceptCallback) (struct _ENetHost * host, struct _ENetEvent * event);
 
+/* Vendored desktop extension: called synchronously when a connected peer's
+ * ACK updates RTT and matches an outstanding reliable command. Callback must
+ * not block or re-enter ENet. All consumers must rebuild with this header. */
+typedef void (ENET_CALLBACK * ENetRttUpdateCallback) (struct _ENetHost * host, ENetPeer * peer, enet_uint32 sample);
+
 /** An ENet host for communicating with peers.
   *
   * No fields should be modified unless otherwise stated.
@@ -401,6 +406,8 @@ typedef struct _ENetHost
    size_t               duplicatePeers;              /**< optional number of allowed peers from duplicate IPs, defaults to ENET_PROTOCOL_MAXIMUM_PEER_ID */
    size_t               maximumPacketSize;           /**< the maximum allowable packet size that may be sent or received on a peer */
    size_t               maximumWaitingData;          /**< the maximum aggregate amount of buffer space a peer may use waiting for packets to be delivered */
+   ENetRttUpdateCallback rttUpdate;
+   void *               rttUpdateContext;
 } ENetHost;
 
 /**

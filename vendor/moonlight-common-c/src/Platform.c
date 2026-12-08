@@ -570,6 +570,16 @@ uint64_t PltGetMicroseconds(void) {
 
 #endif
 
+bool PltTimeIsMonotonic(void) {
+#if defined(LC_WINDOWS) || defined(LC_DARWIN) || defined(__vita__) || defined(__3DS__)
+    /* These independent platform contracts have not been validated by this
+     * desktop slice. Do not advertise timing for their feedback consumers. */
+    return false;
+#else
+    return ticks_started && has_monotonic_time;
+#endif
+}
+
 uint64_t PltGetMillis(void) {
     return PltGetMicroseconds() / 1000;
 }

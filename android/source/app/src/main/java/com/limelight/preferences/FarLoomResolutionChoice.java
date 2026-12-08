@@ -9,10 +9,10 @@ public enum FarLoomResolutionChoice {
 
     static FarLoomResolutionChoice classify(boolean fitsDisplay, boolean selected, PreferenceConfiguration.FormatOption format,
                                            boolean hdr, int width, int height, int fps, DecoderSupport decoder) {
-        if (fitsDisplay) return DISPLAY;
-        if (selected) return ABOVE_DISPLAY;
+        if (FarLoomVideoMode.match(width, height) == null) return UNAVAILABLE;
         try {
-            return decoder.supports(format, hdr, width, height, fps) ? ABOVE_DISPLAY : UNAVAILABLE;
+            return decoder.supports(format, hdr, width, height, fps)
+                    ? (fitsDisplay ? DISPLAY : ABOVE_DISPLAY) : UNAVAILABLE;
         } catch (RuntimeException unavailable) {
             return UNAVAILABLE;
         }

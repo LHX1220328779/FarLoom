@@ -100,7 +100,7 @@ fn settings(value: &Value) -> Result<(), String> {
     let bitrate = integer(&value["bitrate_kbps"], 500, 500000)?;
     for (key, allowed) in [
         ("codec", &["auto", "H.264", "HEVC", "AV1"][..]),
-        ("decoder", &["auto", "hardware", "software"]),
+        ("decoder", &["auto", "hardware", "software", "vaapi", "cuda"]),
         ("display_mode", &["fullscreen", "windowed", "borderless"]),
         ("audio_config", &["stereo", "5.1-surround", "7.1-surround"]),
         ("system_keys", &["never", "fullscreen", "always"]),
@@ -172,8 +172,7 @@ pub fn quality(settings: &Value) -> Value {
         "hostAudio":settings["audio_on_host"],"autoBitrate":settings["auto_bitrate"].as_bool().unwrap_or(false),
         "autoBitrateFloorKbps":floor})
 }
-const RESOLUTIONS: [(i64, i64, &str); 4] = [
-    (1280, 720, "720P"),
+const RESOLUTIONS: [(i64, i64, &str); 3] = [
     (1920, 1080, "1080P"),
     (2560, 1440, "2K"),
     (3840, 2160, "4K"),
@@ -181,18 +180,10 @@ const RESOLUTIONS: [(i64, i64, &str); 4] = [
 const FPS: [i64; 4] = [30, 60, 90, 120];
 const RATES: [i64; 9] = [4000, 6000, 10000, 15000, 20000, 30000, 40000, 60000, 80000];
 pub fn choices(settings: &Value) -> Value {
-    let width = integer(&settings["width"], 256, 8192).unwrap();
-    let height = integer(&settings["height"], 256, 8192).unwrap();
-    let mut resolutions: Vec<Value> = RESOLUTIONS
+    let resolutions: Vec<Value> = RESOLUTIONS
         .iter()
         .map(|(w, h, label)| json!({"label":label,"value":format!("{w}x{h}")}))
         .collect();
-    if !RESOLUTIONS
-        .iter()
-        .any(|(w, h, _)| (*w, *h) == (width, height))
-    {
-        resolutions.push(json!({"label":format!("{width} × {height}（历史）"),"value":format!("{width}x{height}")}));
-    }
     let rates = |presets: &[i64], key: &str, unit: &str, divisor: f64| {
         let saved = integer(&settings[key], 1, 500000).unwrap();
         let mut values = presets.to_vec();
@@ -223,13 +214,8 @@ pub fn apply(saved: &Value, draft: &Value) -> Result<Value, String> {
     let h = integer(&draft["height"], 256, 8192)?;
     let fps = integer(&draft["fps"], 10, 480)?;
     let rate = integer(&draft["bitrateKbps"], 500, 500000)?;
-    if (!RESOLUTIONS.iter().any(|(x, y, _)| (*x, *y) == (w, h))
-        && (w, h)
-            != (
-                integer(&saved["width"], 256, 8192)?,
-                integer(&saved["height"], 256, 8192)?,
-            ))
-        || !FPS.contains(&fps) && fps != integer(&saved["fps"], 10, 480)?
+    farloom_controller::validate_video_resolution(w as u32, h as u32)?;
+    if !FPS.contains(&fps) && fps != integer(&saved["fps"], 10, 480)?
         || !RATES.contains(&rate) && rate != integer(&saved["bitrate_kbps"], 500, 500000)?
     {
         return Err("请选择已有画质选项".into());

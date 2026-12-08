@@ -27,6 +27,19 @@ impl Controller {
     }
 }
 impl FileChannel {
+    /// Current launch-bound media control; the Host returns its reserved command.
+    pub fn bitrate(&mut self, body: &Value, cancelled: &AtomicBool) -> Result<Value> {
+        check(self.active(), "当前码率会话已失效")?;
+        check(matches!(body["op"].as_str(),Some("status" | "set")), "码率操作无效")?;
+        let c = &self.credentials;
+        let mut reply = transport::post_private(&c.endpoint, &c.identity, &c.pin, "bitrate", body,
+            cancelled, &self.cancelled, Duration::from_secs(4))?;
+        check(self.active(), "码率响应所属连接已改变")?;
+        if reply.get("snapshot").is_some() {
+            reply["snapshot"] = crate::wire::bitrate_confirmation(&reply["snapshot"])?;
+        }
+        Ok(reply)
+    }
     pub fn request(&self) -> &RequestIdentity { &self.request }
     pub fn host_uuid(&self) -> &str { &self.credentials.host_uuid }
     pub fn active(&self) -> bool {
@@ -48,4 +61,48 @@ impl FileChannel {
         check(self.active(), "files_session_expired")?;
         run()
     }
+    /// Low-frequency controls share exactly the launch-bound mTLS authority.
+    /// Response fields are validated before they can change a workbench capability.
+    pub fn media_state(&mut self, cancelled: &AtomicBool) -> Result<Value> {
+        use crate::transport::Transport;
+        check(self.active(), "当前控制会话已失效")?;
+        let c = &self.credentials;
+        let query = crate::wire::query(&[("uniqueid", c.identity.unique_id.clone()),
+            ("uuid", crate::crypto::hex(&crate::crypto::random::<16>()?)), ("farloom_displays", "1".into())]);
+        let bytes = transport::Network.get(&c.endpoint, &c.identity, Some(&c.pin), "serverinfo", &query,
+            &transport::Deadline { until: std::time::Instant::now() + Duration::from_secs(4),
+                cancelled, also_cancelled: Some(&self.cancelled) })?;
+        let info = crate::wire::ServerInfo::parse(&bytes, Some(&c.host_uuid))?;
+        check(info.https == c.endpoint.https && self.active(), "控制响应所属会话已改变")?;
+        crate::wire::media_state(&bytes)
+    }
+    /// Text stays on native pipes and pinned HTTPS, never in public snapshots.
+    pub fn clipboard(&mut self, body: &Value, cancelled: &AtomicBool) -> Result<Value> {
+        check(self.active(), "当前剪贴板会话已失效")?;
+        let op = body["op"].as_str().ok_or("剪贴板动作无效")?;
+        check(matches!(op, "capabilities" | "read" | "write"), "剪贴板动作无效")?;
+        let keys: &[&str] = if op == "capabilities" { &["op"] } else if op == "read" {
+            &["op", "generation", "request_id", "consent"]
+        } else { &["op", "generation", "request_id", "consent", "text"] };
+        check(body.as_object().is_some_and(|o| o.keys().all(|k| keys.contains(&k.as_str()))), "剪贴板字段无效")?;
+        if op != "capabilities" {
+            check(body["consent"] == true && body["request_id"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128)
+                && body["generation"].is_string(), "本次剪贴板同意已失效")?;
+        }
+        if op == "write" { valid_text(&body["text"])?; }
+        let c = &self.credentials;
+        let reply = transport::post_private(&c.endpoint, &c.identity, &c.pin, "clipboard", body,
+            cancelled, &self.cancelled, Duration::from_secs(5))?;
+        check(self.active(), "剪贴板响应已过期")?;
+        check(reply["ok"] == true, "主机未完成剪贴板操作，请重新操作")?;
+        if op != "capabilities" {
+            check(reply["generation"] == body["generation"] && reply["request_id"] == body["request_id"]
+                && reply["op"] == op, "剪贴板响应不属于本次同意")?;
+        }
+        if op == "read" { valid_text(&reply["text"])?; }
+        Ok(reply)
+    }
+}
+fn valid_text(value: &Value) -> Result<()> {
+    check(value.as_str().is_some_and(|s| s.len() <= 16384 && !s.contains('\0')), "剪贴板不是受支持的纯文本或超出16KB")
 }

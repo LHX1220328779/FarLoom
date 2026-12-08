@@ -203,7 +203,7 @@ impl Stream {
             deadline.check()?;
             match self {
                 Self::Plain(socket) => match socket.read(buffer) {
-                    Ok(0) => return Err("协议响应未完整接收".into()),
+                    Ok(0) => return Ok(0),
                     Ok(n) => return Ok(n),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         deadline.wait(socket.as_raw_fd(), libc::POLLIN)?
@@ -319,21 +319,30 @@ impl Transport for Network {
         let request=Secret(format!("GET /{path}?{query} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/xml\r\nContent-Length: 0\r\n\r\n",endpoint.authority(pin.is_some())).into_bytes());
         stream.write_all(&request.0, deadline)?;
         let mut bytes = Vec::new();
+        let close_framed_pair = pin.is_none() && path == "pair";
         loop {
-            if let Some(body) = response(&bytes)? {
+            if let Some(body) = response_frame(&bytes, 512 * 1024, false, close_framed_pair)? {
                 deadline.check()?;
                 return Ok(body.to_vec());
             }
             let mut chunk = [0u8; 4096];
             let n = stream.read(&mut chunk, deadline)?;
+            if n == 0 {
+                deadline.check()?;
+                return response_frame(&bytes, 512 * 1024, true, close_framed_pair)?
+                    .map(|body|body.to_vec()).ok_or("协议响应未完整接收".into());
+            }
             bytes.extend_from_slice(&chunk[..n]);
         }
     }
 }
-fn response(bytes: &[u8]) -> Result<Option<&[u8]>> { response_limit(bytes, 512 * 1024) }
 fn response_limit(bytes: &[u8], limit: usize) -> Result<Option<&[u8]>> {
+    response_frame(bytes, limit, false, false)
+}
+fn response_frame(bytes: &[u8], limit: usize, eof: bool, close_framed_pair: bool) -> Result<Option<&[u8]>> {
     check(bytes.len() <= 16384 + limit, "协议响应过大")?;
     let Some(split) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        check(!eof, "协议响应头未完整接收")?;
         check(bytes.len() <= 16384, "协议响应头过大")?;
         return Ok(None);
     };
@@ -379,15 +388,32 @@ fn response_limit(bytes: &[u8], limit: usize) -> Result<Option<&[u8]>> {
             _ => {}
         }
     }
-    let n = length.ok_or("协议响应缺少长度")?;
     let body = &bytes[split + 4..];
+    let Some(n) = length else {
+        // Sunshine's asynchronous HTTP getservercert/reject response sets its
+        // close flag before writing, and consequently has no Content-Length.
+        // Only this fixed plaintext pairing route accepts EOF framing. TLS
+        // and all other responses retain exact-length/truncation checks.
+        check(close_framed_pair && body.len() <= limit, "协议响应缺少长度")?;
+        return Ok(eof.then_some(body));
+    };
     check(body.len() <= n, "协议响应包含多余数据")?;
+    check(!eof || body.len() == n, "协议响应未完整接收")?;
     Ok((body.len() == n).then_some(body))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn asynchronous_pairing_accepts_bounded_eof_only_on_explicit_http_route() {
+        let bytes=b"HTTP/1.1 200 OK\r\n\r\n<root status_code=\"200\"><paired>1</paired></root>";
+        assert!(response_frame(bytes,512*1024,false,true).unwrap().is_none());
+        assert!(response_frame(bytes,512*1024,true,true).unwrap().is_some());
+        assert!(response_frame(bytes,512*1024,true,false).is_err());
+        assert!(response_frame(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nxx",512*1024,true,true).is_err());
+        assert!(response_frame(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxx",512*1024,true,true).is_err());
+    }
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
     #[link(name = "ssl")]
     extern "C" {
@@ -516,13 +542,21 @@ pub(crate) fn post_files(
     cancelled: &AtomicBool, session_cancelled: &AtomicBool, timeout: Duration,
 ) -> Result<serde_json::Value> {
     check(body.is_object() && matches!(body["op"].as_str(), Some("capabilities" | "open" | "write" | "file" | "read" | "commit" | "cancel")), "files_invalid_operation")?;
+    post_private(endpoint, identity, pin, "files", body, cancelled, session_cancelled, timeout)
+}
+pub(crate) fn post_private(
+    endpoint: &Endpoint, identity: &Identity, pin: &[u8], service: &str, body: &serde_json::Value,
+    cancelled: &AtomicBool, session_cancelled: &AtomicBool, timeout: Duration,
+) -> Result<serde_json::Value> {
+    check(matches!(service, "files" | "clipboard" | "bitrate"), "invalid_private_service")?;
+    let limit = if service == "bitrate" { 8192 } else if service == "clipboard" { 131072 } else { 1024 * 1024 };
     let deadline = Deadline { until: Instant::now() + timeout, cancelled, also_cancelled: Some(session_cancelled) };
     deadline.check()?;
     let payload = Secret(serde_json::to_vec(body).map_err(|_| "files_invalid_request")?);
-    check(payload.0.len() <= 1024 * 1024, "files_request_limit")?;
+    check(payload.0.len() <= limit, "private_request_limit")?;
     let socket = connect(endpoint, true, &deadline)?;
     let mut stream = Stream::Tls(Tls::connect(socket, identity, pin, &deadline)?);
-    let mut request = Secret(format!("POST /farloom/files/v1 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", endpoint.authority(true), payload.0.len()).into_bytes());
+    let mut request = Secret(format!("POST /farloom/{service}/v1 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", endpoint.authority(true), payload.0.len()).into_bytes());
     request.0.extend_from_slice(&payload.0);
     stream.write_all(&request.0, &deadline)?;
     let mut bytes = Vec::new();
@@ -530,13 +564,15 @@ pub(crate) fn post_files(
         if let Some(line) = bytes.windows(2).position(|w| w == b"\r\n") {
             if matches!(bytes[..line].split(|b| *b == b' ').nth(1), Some(b"404" | b"405")) { return Err("files_unsupported".into()); }
         }
-        if let Some(body) = response_limit(&bytes, 1024 * 1024)? {
+        if let Some(body) = response_limit(&bytes, limit)? {
             deadline.check()?;
             let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| "files_invalid_response")?;
             check(value.is_object(), "files_invalid_response")?;
             return Ok(value);
         }
         let mut chunk = [0u8; 4096];
-        let size = stream.read(&mut chunk, &deadline)?; bytes.extend_from_slice(&chunk[..size]);
+        let size = stream.read(&mut chunk, &deadline)?;
+        check(size != 0, "协议响应未完整接收")?;
+        bytes.extend_from_slice(&chunk[..size]);
     }
 }

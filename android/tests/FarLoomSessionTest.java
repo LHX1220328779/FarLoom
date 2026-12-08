@@ -121,8 +121,8 @@ public final class FarLoomSessionTest {
         check(permit.availablePermits() == 1 && failure.get() == null, "native teardown releases its permit exactly once");
 
         new FarLoomStreamDraft(2560, 1440, 480, 50000, "auto").validate();
-        check(FarLoomVideoMode.values().length == 4, "exactly four common resolution tiers");
-        check(FarLoomVideoMode.match(1280, 720) == FarLoomVideoMode.HD, "720P uses 1280x720");
+        check(FarLoomVideoMode.values().length == 3, "only three product resolution tiers");
+        check(FarLoomVideoMode.match(1280, 720) == null, "legacy low resolution is never a selectable tier");
         check(FarLoomVideoMode.match(1920, 1080) == FarLoomVideoMode.FULL_HD, "1080P uses 1920x1080");
         check(FarLoomVideoMode.match(2560, 1440) == FarLoomVideoMode.QHD, "2K uses 2560x1440");
         check(FarLoomVideoMode.match(3840, 2160) == FarLoomVideoMode.UHD, "4K uses 3840x2160");
@@ -140,7 +140,8 @@ public final class FarLoomSessionTest {
         int[] rates = FarLoomVideoMode.rates(), bitrates = FarLoomVideoMode.bitrates();
         rates[0] = 1; bitrates[0] = 1;
         check(FarLoomVideoMode.rates()[0] == 30 && FarLoomVideoMode.bitrates()[0] == 4000, "picker callers cannot mutate shared choices");
-        for (FarLoomStreamDraft invalid : List.of(new FarLoomStreamDraft(0,1080,60,18000,"auto"),
+        for (FarLoomStreamDraft invalid : List.of(new FarLoomStreamDraft(1280,720,60,10000,"auto"),
+                new FarLoomStreamDraft(1920,1200,60,10000,"auto"), new FarLoomStreamDraft(0,1080,60,18000,"auto"),
                 new FarLoomStreamDraft(1920,1080,0,18000,"auto"), new FarLoomStreamDraft(1920,1080,60,499,"auto"),
                 new FarLoomStreamDraft(1920,1080,60,18000,"unknown"))) {
             boolean rejected = false;

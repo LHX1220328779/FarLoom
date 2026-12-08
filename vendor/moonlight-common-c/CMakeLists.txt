@@ -117,3 +117,13 @@ target_include_directories(moonlight-common-c SYSTEM PRIVATE
 )
 
 target_compile_definitions(moonlight-common-c PRIVATE HAS_SOCKLEN_T)
+
+# The detection above previously never reached Platform.c, leaving Linux on
+# gettimeofday despite a usable monotonic clock. Keep its existing time domain
+# and selection logic, but compile the detected implementation.
+if(HAVE_CLOCK_GETTIME)
+  target_compile_definitions(moonlight-common-c PRIVATE HAVE_CLOCK_GETTIME)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(moonlight-common-c PRIVATE rt)
+  endif()
+endif()

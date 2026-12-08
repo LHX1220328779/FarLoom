@@ -1,61 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "session.hpp"
+#include "text.hpp"
+#include "render.hpp"
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace viewer {
 volatile sig_atomic_t interrupted=0;
 Session* Session::active_=nullptr;
-bool Audio::openDevice() {
-    if (device_) return true;
-    if (!(SDL_WasInit(SDL_INIT_AUDIO)&SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO)!=0) return false;
-    SDL_AudioSpec want{},have{};
-    want.freq=config_.sampleRate; want.channels=Uint8(config_.channelCount); want.format=AUDIO_F32SYS;
-    want.samples=Uint16(std::max(480,config_.samplesPerFrame*3));
-    device_=SDL_OpenAudioDevice(nullptr,0,&want,&have,0);
-    if (!device_) return false;
-    SDL_PauseAudioDevice(device_,0);
-    return true;
-}
-int Audio::init(const OPUS_MULTISTREAM_CONFIGURATION& c) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (decoder_ || c.channelCount!=2 || c.sampleRate!=48000 || c.samplesPerFrame<=0 || c.samplesPerFrame>5760) return -1;
-    config_=c;
-    int error=0;
-    decoder_=opus_multistream_decoder_create(c.sampleRate,c.channelCount,c.streams,c.coupledStreams,c.mapping,&error);
-    if (!decoder_ || error!=OPUS_OK) return -1;
-    pcm_.resize(5760*2);
-    if (enabled_ && !openDevice()) return -1;
-    return 0;
-}
-void Audio::sample(const char* data,int bytes) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!decoder_ || bytes<=0) return;
-    const int samples=opus_multistream_decode_float(decoder_,reinterpret_cast<const unsigned char*>(data),bytes,pcm_.data(),5760,0);
-    if (samples<0) {failed=true; return;}
-    if (!enabled_ || !device_) return;
-    if (SDL_GetAudioDeviceStatus(device_)==SDL_AUDIO_STOPPED) {failed=true; return;}
-    // No blocking sleep on the receive path and no unbounded output queue.
-    const auto count=Uint32(samples*config_.channelCount*sizeof(float));
-    const auto cap=Uint32(config_.sampleRate*config_.channelCount*sizeof(float)/20);
-    if (SDL_GetQueuedAudioSize(device_)+count>cap) return;
-    if (SDL_QueueAudio(device_,pcm_.data(),count)!=0) failed=true;
-}
-bool Audio::setEnabled(bool value) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    enabled_=value;
-    if (!value) {if(device_) SDL_ClearQueuedAudio(device_); return true;}
-    return !decoder_ || openDevice();
-}
-void Audio::cleanup() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (device_) {SDL_ClearQueuedAudio(device_); SDL_CloseAudioDevice(device_); device_=0;}
-    if (decoder_) {opus_multistream_decoder_destroy(decoder_); decoder_=nullptr;}
-    pcm_.clear();
-}
 Session::Session(const StartConfig& c, PipeReader& reader, EventWriter& writer)
-    : config_(c),reader_(reader),writer_(writer),decoder_(c.stream.width,c.stream.height,c.stream.supportedVideoFormats),
-      audio_(c.localAudio),input_(sink_,c.stream.width,c.stream.height) {}
+    : config_(c),reader_(reader),writer_(writer),decoder_(c.stream.width,c.stream.height,c.stream.supportedVideoFormats,c.decoder),
+      audio_(c.localAudio),input_(sink_,c.stream.width,c.stream.height),hostCapabilities_(c.hostCapabilities) {}
 Session::~Session() { cleanup(); }
 void Session::event(std::string_view kind, Json fields) {writer_.send(envelope(config_,kind,std::move(fields)));}
 int Session::setupVideo(int format,int width,int height,int,void*,int) {return active_->decoder_.setup(format,width,height);}
@@ -76,6 +33,37 @@ void Session::discardLog(const char*,...) {} // Never expose RTSP authorization 
 void Session::connectionStarted() {active_->connected_=true;}
 void Session::connectionTerminated(int error) {active_->terminationCode_=error; active_->terminated_=true;}
 
+void Session::wakeForFrame(void* context) {
+    auto* self=static_cast<Session*>(context);
+    if (self->stopping_ || self->frameReadyEvent_==Uint32(-1) || self->frameWakeQueued_.exchange(true)) return;
+    // A coalesced marker, never a frame or Session pointer in SDL's queue.
+    // SDL_PushEvent is thread-safe; window/render/input calls stay on SDL's thread.
+    SDL_Event event{};
+    event.type=self->frameReadyEvent_; event.user.windowID=self->frameReadyWindow_;
+    if (SDL_PushEvent(&event)!=1) self->frameWakeQueued_=false;
+    // A full/filtered queue does not lose the frame: hasPending() plus the
+    // existing bounded wait remains the fallback, without retrying here.
+}
+
+int SDLCALL Session::observeFocusBoundary(void* context, SDL_Event* e) {
+    // SDL copies this record after the watch returns. Capture the pointer
+    // state at FOCUS_GAINED's queue position, before a later fresh DOWN in
+    // the same pump changes it. Never call Input or send from an SDL watch.
+    if (e->type!=SDL_WINDOWEVENT) return 1;
+    auto* self=static_cast<Session*>(context);
+    if (SDL_ThreadID()!=self->inputThread_ || e->window.windowID!=self->frameReadyWindow_) return 1;
+    if (e->window.event==SDL_WINDOWEVENT_FOCUS_GAINED) {
+        e->window.data1=static_cast<Sint32>(SDL_GetMouseState(nullptr,nullptr));
+        e->window.data2=self->inputBoundary_;
+    } else if (e->window.event==SDL_WINDOWEVENT_FOCUS_LOST ||
+               e->window.event==SDL_WINDOWEVENT_HIDDEN || e->window.event==SDL_WINDOWEVENT_MINIMIZED) {
+        // Default click-to-activate protection resumes at native ingestion,
+        // not when an old queued FOCUS_LOST is eventually consumed.
+        SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH,"0");
+    }
+    return 1;
+}
+
 void Session::fenceInput() {
     // A control-channel unpause must not admit SDL events queued while paused.
     // Pump once, quarantine physically held inputs, discard only input records;
@@ -87,6 +75,17 @@ void Session::fenceInput() {
     // even if this is a redundant unpause that discards the physical button-up.
     SDL_CaptureMouse(SDL_FALSE);
     SDL_FlushEvents(SDL_KEYDOWN,SDL_MOUSEWHEEL);
+    // A lifecycle event already in the queue may predate this stronger
+    // control fence. It must not overwrite this fence's newer held snapshot.
+    if (inputBoundary_==std::numeric_limits<Sint32>::max()) stop("Input boundary exhausted",true);
+    else ++inputBoundary_;
+}
+void Session::updateTextInput() {
+    const bool active=input_.enabled() && input_.textMode();
+    if(active==textInputEnabled_) return;
+    if(active) {SDL_StartTextInput(); SDL_Rect rect{0,0,1,24}; SDL_SetTextInputRect(&rect);}
+    else {SDL_StopTextInput(); input_.setComposing(false);}
+    textInputEnabled_=active;
 }
 void Session::control(const Control& c) {
     sequence_=c.sequence;
@@ -108,11 +107,78 @@ void Session::control(const Control& c) {
     } else if (c.command=="focus") {
         // Raising does not invent focus: only SDL_WINDOWEVENT_FOCUS_GAINED
         // changes the focus gate, and cannot clear the independent modal gate.
-        if (rendered_) {SDL_RaiseWindow(window_); event("focus_requested",{{"control_id",c.id}});}
+        if (rendered_) {
+            // Seal input from before the explicit Return command, while the
+            // Workbench still owns its activation click. The later window
+            // event is an ordered boundary, not another queue-wide flush.
+            fenceInput();
+            if (stopping_) return;
+            if (input_.releaseFailed()) {stop("Remote input release could not be queued",true); return;}
+            // SDL X11's default 10ms focus-click heuristic can discard a new
+            // click after a programmatic raise. This explicit return permits
+            // new Viewer edges immediately; foreign-window events and held
+            // state are still gated below. Native blur restores the default.
+            SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH,"1");
+            SDL_RaiseWindow(window_); event("focus_requested",{{"control_id",c.id}});
+        }
         else event("control_rejected",{{"control_id",c.id},{"reason","No presented video window"}});
     } else if (c.command=="set_local_audio") {
-        if (!audio_.setEnabled(c.value)) stop("Local audio device could not be opened",true);
-        else event("audio_state",{{"control_id",c.id},{"local_audio",c.value},{"host_audio_changed",false}});
+        audio_.setEnabled(c.value);
+        event("audio_state",{{"control_id",c.id},{"local_audio",c.value},{"state",audio_.state()},{"host_audio_changed",false}});
+    } else if(c.command=="set_text_input") {
+        fenceInput(); input_.setTextMode(c.value); updateTextInput();
+        event("text_input_state",{{"control_id",c.id},{"enabled",c.value}});
+    } else if(c.command=="text_input") {
+        const bool ok=input_.text(c.text);
+        event("text_result",{{"control_id",c.id},{"ok",ok},{"bytes",ok?c.text.size():0},{"delivery_confirmed",false}});
+    } else if(c.command=="clipboard_read" || c.command=="clipboard_write") {
+        Json result={{"control_id",c.id},{"permission_id",c.permissionId},{"operation",c.command=="clipboard_read"?"read":"write"},{"ok",false}};
+        const auto action=c.command+":"+c.permissionId;
+        const auto* driver=SDL_GetCurrentVideoDriver();
+        if(!rendered_ || stopping_ || clipboardResult_.valid() || !driver || std::strcmp(driver,"x11") ||
+           clipboardActions_.size()>=1024 || !clipboardActions_.insert(action).second) {
+            result["error"]="clipboard_action_expired";
+            event("clipboard_result",std::move(result));
+        } else {
+            // X11 selection transfers can wait for another application. Keep
+            // those waits off the SDL/video/input thread, with one bounded job.
+            clipboardResult_=std::async(std::launch::async,[this,c,result=std::move(result)]() mutable {
+                farloom_clipboard::Result value;
+                try {value=clipboard_.request(c.command=="clipboard_write",c.text,[this](const auto& work) {
+                        if(!clipboardAllowed_) throw std::runtime_error("expired");work();
+                    });
+                } catch(...) {value={false,"","clipboard_unavailable"};}
+                result["ok"]=value.ok;
+                if(value.ok) {
+                    result["bytes"]=c.command=="clipboard_write"?c.text.size():value.text.size();
+                    if(c.command=="clipboard_read") result["text"]=std::move(value.text);
+                } else result["error"]=value.error;
+                return result;
+            });
+        }
+    } else if(c.command=="update_host_capabilities") {
+        hostCapabilities_=c.hostCapabilities;
+        event("host_capabilities_updated",{{"control_id",c.id}});
+    } else if(c.command=="switch_display" || c.command=="set_host_audio" || c.command=="set_bitrate") {
+        const bool supported=c.command=="switch_display" ? std::find(hostCapabilities_.displaySlots.begin(),hostCapabilities_.displaySlots.end(),c.number)!=hostCapabilities_.displaySlots.end() :
+            c.command=="set_host_audio" ? hostCapabilities_.hostAudio : hostCapabilities_.bitrate;
+        if(!connectedEvent_ || !rendered_ || !supported) event("control_rejected",{{"control_id",c.id},{"reason","Host capability unavailable"}});
+        else {
+            // Bitrate is an in-session media adjustment: it neither changes
+            // input coordinates nor grants input authority. Keep a held drag
+            // and queued edges intact; lifecycle/display fences still apply.
+            if(c.command!="set_bitrate") fenceInput();
+            const int code=c.command=="switch_display" ? 0x4600+c.number : c.command=="set_host_audio" ? (c.value?0x4611:0x4610) : 0x5200+c.number;
+            const bool queued=LiSendKeyboardEvent2(short(code),KEY_ACTION_DOWN,0,0x40)==0;
+            event("media_control_sent",{{"control_id",c.id},{"command",c.command},{"queued",queued},{"host_confirmed",false}});
+        }
+    }
+    updateTextInput();
+}
+void Session::collectClipboard() {
+    if(clipboardResult_.valid() && clipboardResult_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+        auto result=clipboardResult_.get();
+        if(!stopping_) event("clipboard_result",std::move(result));
     }
 }
 Viewport Session::viewport() const {
@@ -120,8 +186,29 @@ Viewport Session::viewport() const {
     return fitViewport(w,h,config_.stream.width,config_.stream.height);
 }
 void Session::sdlEvent(const SDL_Event& e) {
+    if (frameReadyEvent_!=Uint32(-1) && e.type==frameReadyEvent_) {
+        if (e.user.windowID==frameReadyWindow_) frameWakeQueued_=false;
+        return; // only wake; preserve the normal control/event-before-video order
+    }
+    if (stopping_) return;
+    // SDL input carries the destination window. A Workbench/other-window
+    // activation, including its UP, must not change this window's quarantine.
+    Uint32 target=0;
+    switch(e.type) {
+    case SDL_WINDOWEVENT: target=e.window.windowID; break;
+    case SDL_KEYDOWN: case SDL_KEYUP: target=e.key.windowID; break;
+    case SDL_TEXTEDITING: target=e.edit.windowID; break;
+    case SDL_TEXTINPUT: target=e.text.windowID; break;
+    case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: target=e.button.windowID; break;
+    case SDL_MOUSEMOTION: target=e.motion.windowID; break;
+    case SDL_MOUSEWHEEL: target=e.wheel.windowID; break;
+    default: break;
+    }
+    if ((e.type==SDL_WINDOWEVENT || (e.type>=SDL_KEYDOWN && e.type<=SDL_MOUSEWHEEL)) &&
+        (!target || target!=frameReadyWindow_)) return;
     if (e.type==SDL_QUIT || (e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_CLOSE)) {
         input_.setInhibited(true); SDL_CaptureMouse(SDL_FALSE); fenceInput();
+        updateTextInput();
         if (!closePending_) {closePending_=true; event("close_requested",{{"input_inhibited",true},{"held",input_.heldCount()}});}
         return;
     }
@@ -129,13 +216,38 @@ void Session::sdlEvent(const SDL_Event& e) {
     if (e.type==SDL_WINDOWEVENT) {
         if (e.window.event==SDL_WINDOWEVENT_FOCUS_LOST || e.window.event==SDL_WINDOWEVENT_MINIMIZED || e.window.event==SDL_WINDOWEVENT_HIDDEN) {
             input_.setFocused(false);
-            SDL_CaptureMouse(SDL_FALSE); fenceInput();
+            // Release immediately, then consume subsequent records in order.
+            // Pumping/flushing here could erase a later gain+fresh click.
+            SDL_CaptureMouse(SDL_FALSE);
             event("input_state",{{"focused",false},{"enabled",false},{"held",input_.heldCount()}});
         } else if (e.window.event==SDL_WINDOWEVENT_FOCUS_GAINED) {
-            fenceInput();
+            if (e.window.data2<=0 || e.window.data2>inputBoundary_) {
+                stop("Input focus boundary was not observed",true); return;
+            }
+            // X11 reconciles held keyboard keys after posting FOCUS_GAINED.
+            // Preserve that keyboard safety barrier. Pointer quarantine uses
+            // the state at enqueue, not the future state after this pump.
+            if (e.window.data2==inputBoundary_) {
+                int n=0; const auto* keys=SDL_GetKeyboardState(&n);
+                input_.quarantine(keys,n,static_cast<Uint32>(e.window.data1));
+                SDL_CaptureMouse(SDL_FALSE);
+                SDL_FlushEvents(SDL_KEYDOWN,SDL_TEXTINPUT);
+            }
             input_.setFocused(true);
             event("input_state",{{"focused",true},{"enabled",input_.enabled()}});
+        } else if(e.window.event==SDL_WINDOWEVENT_EXPOSED || e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event==SDL_WINDOWEVENT_RESTORED) {
+            if(texture_ && !paint()) stop("Video repaint failed",true);
         }
+        updateTextInput();
+    } else if(e.type==SDL_TEXTEDITING) {
+        if(textInputEnabled_ && input_.enabled()) input_.setComposing(e.edit.text[0]!=0);
+    } else if(e.type==SDL_TEXTINPUT) {
+        if(textInputEnabled_ && input_.enabled()) {input_.setComposing(false); sent=input_.text(e.text.text);}
+    } else if(e.type==SDL_AUDIODEVICEREMOVED && !e.adevice.iscapture) {
+        audio_.deviceRemoved(e.adevice.which);
+    } else if(e.type==SDL_RENDER_TARGETS_RESET || e.type==SDL_RENDER_DEVICE_RESET) {
+        if(texture_) SDL_DestroyTexture(texture_);
+        texture_=nullptr; textureFormat_=AV_PIX_FMT_NONE;
     } else if (e.type==SDL_KEYDOWN || e.type==SDL_KEYUP) sent=input_.key(e.key);
     else if (e.type==SDL_MOUSEBUTTONDOWN || e.type==SDL_MOUSEBUTTONUP) {
         sent=input_.button(e.button,viewport());
@@ -148,48 +260,36 @@ void Session::sdlEvent(const SDL_Event& e) {
 }
 Json Session::negotiated() const {
     return {{"codec",config_.stream.supportedVideoFormats==VIDEO_FORMAT_H264 ? "h264" : "hevc"},
-            {"codec_source","rtsp_decoder_setup"},{"hardware_decoder",false},{"decoder","ffmpeg-software"},
+            {"codec_source","rtsp_decoder_setup"},{"hardware_decoder",decoder_.hardware()},{"decoder",decoder_.backend()},
+            {"hardware_frame_transfer",decoder_.hardware()?"download":"none"},{"zero_copy",false},{"software_fallback",decoder_.fellBack()},
             {"width",config_.stream.width},{"height",config_.stream.height},{"dimensions_source","decoded_avframe"},
             {"fps",nullptr},{"fps_source","not_reported_by_protocol"},{"hdr",false},{"chroma","420"}};
 }
 bool Session::present(AVFrame* frame) {
-    if (!texture_) {
-        texture_=SDL_CreateTexture(renderer_,SDL_PIXELFORMAT_IYUV,SDL_TEXTUREACCESS_STREAMING,frame->width,frame->height);
-        if (!texture_) return false;
-    }
-    if (frame->color_range==AVCOL_RANGE_JPEG || frame->format==AV_PIX_FMT_YUVJ420P)
-        SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_JPEG);
-    else if (frame->colorspace==AVCOL_SPC_BT709 || frame->colorspace==AVCOL_SPC_UNSPECIFIED)
-        SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_BT709);
-    else if (frame->colorspace==AVCOL_SPC_SMPTE170M || frame->colorspace==AVCOL_SPC_BT470BG)
-        SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_BT601);
-    else return false; // no silent BT.2020/HDR-to-SDR color conversion
-    if (SDL_UpdateYUVTexture(texture_,nullptr,frame->data[0],frame->linesize[0],frame->data[1],frame->linesize[1],frame->data[2],frame->linesize[2])!=0) return false;
+    if(!uploadFrame(renderer_,texture_,textureFormat_,frame))return false;
     if (!rendered_) {
         event("video_ready",{{"negotiated",negotiated()},{"decoded_frames",decoder_.decoded.load()}});
         SDL_ShowWindow(window_);
     }
-    int w=0,h=0;
-    if (SDL_GetRendererOutputSize(renderer_,&w,&h)!=0) return false;
-    const auto v=fitViewport(w,h,frame->width,frame->height);
-    const SDL_Rect target{v.x,v.y,v.w,v.h};
-    SDL_SetRenderDrawColor(renderer_,0,0,0,255);
-    if (SDL_RenderClear(renderer_)!=0 || SDL_RenderCopy(renderer_,texture_,nullptr,&target)!=0) return false;
-    SDL_RenderPresent(renderer_);
+    if(!paint()) return false;
     ++renderedFrames_;
     if (!rendered_) {
         rendered_=true; input_.setReady(true);
+        updateTextInput();
         // SDL present returned; explicitly not a claim of physical scanout.
         event(config_.resume?"resumed":"streaming",{{"negotiated",negotiated()},{"rendered_frames",renderedFrames_},
               {"presentation_evidence","SDL_RenderPresent_returned"},{"physical_scanout_verified",false},{"renderer",rendererName_}});
     }
     return true;
 }
+bool Session::paint() {return paintFrame(renderer_,texture_,config_.stream.width,config_.stream.height);}
 void Session::stop(std::string reason,bool failure) {
     if (stopping_.exchange(true)) return;
     reason_=std::move(reason); failed_=failure;
+    clipboardAllowed_=false;
     const bool released=input_.releaseAll();
     input_.setInhibited(true);
+    updateTextInput();
     SDL_CaptureMouse(SDL_FALSE);
     event("stopping",{{"reason",reason_},{"held",input_.heldCount()},{"release_queued",released},
           {"delivery_confirmed",false},{"remote_app_quit_requested",false}});
@@ -205,7 +305,17 @@ void Session::cleanup() {
         // Failed LiStartConnection already performs its own rollback.
         if (startResult_==0) LiStopConnection();
     }
+    // All possible publishers have joined while SDL and Session are still alive.
+    decoder_.setFrameReadyCallback(nullptr,nullptr);
+    if (sdlInitialized_ && frameReadyEvent_!=Uint32(-1)) SDL_FlushEvent(frameReadyEvent_);
+    frameWakeQueued_=false;
+    if (focusObserverInstalled_) {
+        SDL_DelEventWatch(observeFocusBoundary,this); focusObserverInstalled_=false;
+    }
     input_.setConnected(false);
+    clipboardAllowed_=false;
+    clipboard_.stop();
+    if(clipboardResult_.valid()) {clipboardResult_.wait();clipboardResult_.get();}
     decoder_.cleanup(); audio_.cleanup();
     if (texture_) {SDL_DestroyTexture(texture_); texture_=nullptr;}
     if (renderer_) {SDL_DestroyRenderer(renderer_); renderer_=nullptr;}
@@ -232,8 +342,15 @@ int Session::run() {
         if (!renderer_) throw std::runtime_error("SDL renderer could not be created");
         SDL_RendererInfo info{};
         if (SDL_GetRendererInfo(renderer_,&info)==0 && info.name) rendererName_=info.name;
-        SDL_StopTextInput(); // IME needs separate composition/commit ownership; reported unsupported.
+        SDL_StopTextInput();
+        input_.setTextMode(true); // Desktop text uses the user's system IME by default.
+        event("text_input_state",{{"enabled",true}});
         fenceInput();
+        frameReadyEvent_=SDL_RegisterEvents(1);
+        frameReadyWindow_=SDL_GetWindowID(window_);
+        inputThread_=SDL_ThreadID();
+        SDL_AddEventWatch(observeFocusBoundary,this); focusObserverInstalled_=true;
+        decoder_.setFrameReadyCallback(wakeForFrame,this);
         connection_=std::thread([this] {
             if (stopping_) {startDone_=true; return;}
             SERVER_INFORMATION server{}; LiInitializeServerInformation(&server);
@@ -276,18 +393,31 @@ int Session::run() {
             if (input_.releaseFailed()) {stop("Remote input release could not be queued",true); break;}
             if (stopping_) break;
             SDL_Event e{};
-            if (SDL_WaitEventTimeout(&e,8)) {
+            // Never deliberately sleep with a frame already waiting. A frame
+            // published after this check wakes SDL via the coalesced marker.
+            const int waitMs=connectedEvent_ && decoder_.hasPending() ? 0 : 8;
+            if (SDL_WaitEventTimeout(&e,waitMs)) {
                 int budget=128;
                 do {sdlEvent(e);} while (!stopping_ && --budget>0 && SDL_PollEvent(&e));
             }
             if (stopping_) break;
+            collectClipboard();
             if (decoder_.failure!=DecodeFailure::None) {stop("Decoded frame does not match the requested format or dimensions",true); break;}
-            if (audio_.failed) {stop("Local audio playback failed",true); break;}
+            audio_.maintain();
+            const auto audioState=audio_.state();
+            if(audioState!=lastAudioState_) {lastAudioState_=audioState; event("audio_state",{{"state",audioState},{"local_audio",audioState!="muted"},{"host_audio_changed",false}});}
             if (connectedEvent_) {
                 auto* frame=decoder_.take();
                 if (frame) {const bool ok=present(frame); av_frame_free(&frame); if(!ok) {stop("Video presentation failed",true); break;}}
+                if(rendered_ && lastDecoderState_!=decoder_.backend()) {
+                    lastDecoderState_=decoder_.backend();
+                    event("decoder_state",{{"decoder",lastDecoderState_},{"hardware_decoder",decoder_.hardware()},{"zero_copy",false},{"software_fallback",decoder_.fellBack()}});
+                }
             }
             const auto now=monotonicMs(), last=decoder_.lastDecodedMs.load();
+            // Low-frequency transport heartbeat is independent of decoded progress.
+            Json feedback;
+            if (transportFeedback_.poll(now,feedback)) event("transport_feedback",{{"feedback",std::move(feedback)}});
             if ((!connectedEvent_ && now-startedAt>30000) || (connectedEvent_ && !rendered_ && now-connectedAtMs_>15000) ||
                 (rendered_ && now-last>5000)) {stop("Video progress timed out",true); break;}
             // Statistics are emitted only when actual decoder samples advance.

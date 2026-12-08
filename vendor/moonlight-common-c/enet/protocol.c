@@ -917,6 +917,10 @@ enet_protocol_handle_acknowledge (ENetHost * host, ENetEvent * event, ENetPeer *
 
     commandNumber = enet_protocol_remove_sent_reliable_command (peer, receivedReliableSequenceNumber, command -> header.channelID);
 
+    if (host -> rttUpdate != NULL && peer -> state == ENET_PEER_STATE_CONNECTED &&
+        commandNumber != ENET_PROTOCOL_COMMAND_NONE)
+      host -> rttUpdate (host, peer, roundTripTime);
+
     switch (peer -> state)
     {
     case ENET_PEER_STATE_ACKNOWLEDGING_CONNECT:
@@ -944,6 +948,14 @@ enet_protocol_handle_acknowledge (ENetHost * host, ENetEvent * event, ENetPeer *
    
     return 0;
 }
+
+#ifdef LC_TRANSPORT_FEEDBACK_TEST
+/* Reaches the actual ACK parser/update path without creating a socket. */
+int enet_test_handle_acknowledge (ENetHost * host, ENetPeer * peer, const ENetProtocol * command)
+{
+    return enet_protocol_handle_acknowledge (host, NULL, peer, command);
+}
+#endif
 
 static int
 enet_protocol_handle_verify_connect (ENetHost * host, ENetEvent * event, ENetPeer * peer, const ENetProtocol * command)

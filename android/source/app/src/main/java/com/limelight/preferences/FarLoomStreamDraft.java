@@ -10,6 +10,7 @@ public final class FarLoomStreamDraft {
     }
 
     public void validate() {
+        FarLoomVideoMode.requireSupported(width, height);
         if (width <= 0 || height <= 0 || width > 16384 || height > 16384 || fps <= 0 || fps > 1000
                 || bitrate < 500 || bitrate > 150000 || !("auto".equals(codec) || "neverh265".equals(codec)
                 || "forceh265".equals(codec) || "forceav1".equals(codec))) throw new IllegalArgumentException("stream request");

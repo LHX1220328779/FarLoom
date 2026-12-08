@@ -2,6 +2,12 @@ use crate::viewer::{self, Binding, Viewer};
 use farloom_controller::{ConnectConsent, Controller, PairResult, PairingCode, RequestIdentity};
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
+#[path = "session_controls.rs"]
+mod controls;
+#[path = "transport_feedback.rs"]
+mod transport_feedback;
+#[path = "auto_bitrate.rs"]
+mod auto_bitrate;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Intent {
@@ -13,6 +19,7 @@ enum Intent {
     Launch,
 }
 pub struct Session {
+    account: Option<farloom_controller::AccountGrant>,
     controller: Controller,
     viewer_path: PathBuf,
     viewer: Option<Viewer>,
@@ -36,10 +43,14 @@ pub struct Session {
     saved: bool,
     quality: Value,
     last_exit: Value,
+    controls: controls::Controls,
+    automatic: auto_bitrate::Automatic,
+    software_override: bool,
 }
 impl Session {
     pub fn new(config_root: PathBuf, viewer_path: PathBuf) -> Result<Self, String> {
         Ok(Self {
+            account: None,
             controller: Controller::new(config_root)?,
             viewer_path,
             viewer: None,
@@ -63,6 +74,9 @@ impl Session {
             saved: false,
             quality: Value::Null,
             last_exit: Value::Null,
+            controls: controls::Controls::new(),
+            automatic: auto_bitrate::Automatic::new(),
+            software_override: false,
         })
     }
     fn next_request(&mut self, new_consent: bool) -> RequestIdentity {
@@ -105,17 +119,23 @@ impl Session {
             .unwrap_or_default();
         json!({"busy":self.busy(),"failed":self.failed,"rendered":self.rendered,"stopping":self.stopping,
             "confirmResume":self.confirm_resume,"exitRequested":self.exit_requested,"exitScope":if self.exit_app{"app"}else{"viewer"},
-            "retryable":self.failed&&self.record.is_some()&&!self.busy(),"deviceSaved":self.saved,
-            "softwareDecoder":true,"canChooseSoftware":false,"softwareRetryAvailable":false,
+            "retryable":self.failed&&self.record.is_some()&&!self.busy()&&!self.is_account(),"deviceSaved":self.saved,
+            "softwareDecoder":self.controls.software,"canChooseSoftware":false,
+            "softwareRetryAvailable":!self.is_account() && self.failed && !self.busy() && !self.software_override && ["解码","查看器","媒体"].iter().any(|s|self.detail.contains(s)),
             "title":self.title,"detail":self.detail,"pin":self.pin,"apps":apps,
             "quality":self.quality,"lastExit":self.last_exit,"targetName":self.record.as_ref().and_then(|r|r["name"].as_str()),
             "generation":self.request.as_ref().map(|r|r.generation),
-            "features":{"clipboard":false,"files":false,"displays":false,"liveQuality":false,"ime":false,"embedded":false}})
+            "features":self.controls.features(), "tuning":self.controls.tuning(),
+            "transport":self.controls.transport(),
+            "autoBitrate":self.automatic.snapshot(),
+            "displays":self.controls.displays(), "clipboard":self.controls.clipboard(),
+            "textInput":self.controls.text_input, "embedded":false})
     }
     fn begin(&mut self, record: Value, intent: Intent) -> Result<RequestIdentity, String> {
         if self.busy() {
             return Err("请先结束当前连接操作".into());
         }
+        self.account = None;
         self.record = Some(record);
         self.intent = intent;
         self.host = Value::Null;
@@ -131,11 +151,14 @@ impl Session {
         self.pending_pair = None;
         self.quality = Value::Null;
         self.last_exit = Value::Null;
+        self.controls.reset();
+        self.automatic.reset();
         self.title = "正在核实设备".into();
         self.detail.clear();
         Ok(self.next_request(true))
     }
     pub fn inspect(&mut self, record: Value, connect: bool) -> Result<(), String> {
+        self.software_override = false;
         let request = self.begin(
             record.clone(),
             if connect {
@@ -144,11 +167,37 @@ impl Session {
                 Intent::Inspect
             },
         )?;
+        if connect {
+            if let Err(error) = Self::validate_resolution(&record) {
+                self.fail(&error);
+                return Err(error);
+            }
+        }
         let result = self.controller.inspect(record, request);
         if let Err(error) = &result {
             self.fail(error);
         }
         result
+    }
+    pub fn inspect_account(&mut self, record: Value, grant: farloom_controller::AccountGrant) -> Result<(), String> {
+        let request = self.begin(record.clone(), Intent::Desktop)?;
+        if let Err(error) = Self::validate_resolution(&record) {
+            self.fail(&error);
+            return Err(error);
+        }
+        self.account = Some(grant.clone());
+        self.software_override = false;
+        let result = self.controller.inspect_account(record, request, grant);
+        if let Err(error) = &result { self.fail(error); }
+        result
+    }
+    pub fn is_account(&self) -> bool { self.account.is_some() }
+    pub fn account_current(&self) -> bool { self.account.as_ref().is_some_and(|g|g.current()) }
+    pub fn retry_software(&mut self, record: Value) -> Result<(), String> {
+        if self.snapshot()["softwareRetryAvailable"] != true { return Err("当前错误不支持软件解码重试".into()); }
+        self.inspect(record, true)?;
+        self.software_override = true;
+        Ok(())
     }
     pub fn pair(&mut self, record: Value, existing: bool) -> Result<(), String> {
         let request = self.begin(
@@ -222,9 +271,17 @@ impl Session {
         }
         self.launch(false)
     }
+    fn validate_resolution(record: &Value) -> Result<(), String> {
+        farloom_controller::validate_video_resolution(
+            record["settings"]["width"].as_u64().and_then(|v|u32::try_from(v).ok()).unwrap_or(0),
+            record["settings"]["height"].as_u64().and_then(|v|u32::try_from(v).ok()).unwrap_or(0))
+    }
     fn launch(&mut self, resume: bool) -> Result<(), String> {
         let (app_id, app_name) = self.selected_app.clone().ok_or("请重新选择应用")?;
+        let mut record = self.record.clone().ok_or("设备记录已改变")?;
+        Self::validate_resolution(&record)?;
         let caps = viewer::capabilities(&self.viewer_path)?;
+        self.controls.viewer_caps = caps.clone();
         let request = self.next_request(resume);
         let consent = if resume {
             ConnectConsent::Resume {
@@ -235,12 +292,12 @@ impl Session {
         } else {
             ConnectConsent::Launch { app_id, app_name }
         };
-        self.controller.connect(
-            self.record.clone().ok_or("设备记录已改变")?,
-            request,
-            consent,
-            caps,
-        )?;
+        if self.software_override { record["settings"]["decoder"] = "software".into(); }
+        if let Some(grant) = &self.account {
+            self.controller.connect_account(record, request, consent, caps, grant.clone())?;
+        } else {
+            self.controller.connect(record, request, consent, caps)?;
+        }
         self.intent = Intent::Launch;
         self.confirm_resume = false;
         self.title = "正在请求远程桌面".into();
@@ -260,6 +317,9 @@ impl Session {
         result
     }
     pub fn cancel(&mut self) -> Result<(), String> {
+        self.controls.cancel();
+        self.automatic.cancel();
+        if let Some(grant) = &self.account { grant.revoke(); }
         self.controller.cancel();
         self.confirm_resume = false;
         self.pin.clear();
@@ -327,6 +387,7 @@ impl Session {
             return Err("请先结束当前连接".into());
         }
         self.controller.cancel();
+        self.account = None;
         self.record = None;
         self.host = Value::Null;
         self.selected_app = None;
@@ -359,6 +420,11 @@ impl Session {
     }
     pub fn poll(&mut self, still_current: impl Fn(&Value) -> Result<(), String>) -> bool {
         let mut changed = false;
+        if self.is_account() && !self.account_current() && self.busy() && !self.stopping {
+            let _ = self.cancel();
+            self.fail("账号连接授权已失效，本地连接已结束");
+            changed = true;
+        }
         if self.controller.poll() {
             changed = true;
             let state = self.controller.snapshot();
@@ -387,7 +453,8 @@ impl Session {
                         self.title = "主机可连接".into();
                         self.detail = "已核实保存的身份与授权。".into();
                         if intent == Intent::Desktop {
-                            if let Err(error) = still_current(self.record.as_ref().unwrap()) {
+                            let current = if self.is_account() { if self.account_current() { Ok(()) } else { Err("连接授权已失效".into()) } } else { still_current(self.record.as_ref().unwrap()) };
+                            if let Err(error) = current {
                                 self.fail(&error);
                                 return true;
                             }
@@ -447,12 +514,14 @@ impl Session {
                     }
                     "launch_ready" => {
                         if self.intent == Intent::Launch {
-                            if let Err(error) = still_current(self.record.as_ref().unwrap()) {
+                            let current = if self.is_account() { if self.account_current() { Ok(()) } else { Err("连接授权已失效".into()) } } else { still_current(self.record.as_ref().unwrap()) };
+                            if let Err(error) = current {
                                 self.controller.cancel();
                                 self.fail(&error);
                                 return true;
                             }
                             self.quality = state["requested"].clone();
+                            self.automatic.configure(&self.quality);
                             if let Some(bootstrap) = self.controller.take_bootstrap() {
                                 let b = bootstrap.binding();
                                 if self.request.as_ref() != Some(&b.request) {
@@ -496,7 +565,9 @@ impl Session {
                     "streaming" | "resumed" => {
                         self.rendered = true;
                         self.title = "已连接远程桌面".into();
-                        self.detail = "当前使用软件解码。".into();
+                        self.controls.software = event["negotiated"]["hardware_decoder"] != true;
+                        self.detail = if self.controls.software { "当前使用软件解码。" } else { "当前使用硬件解码并下载呈现。" }.into();
+                        self.controls.sample = event["negotiated"].clone();
                     }
                     "close_requested" => {
                         self.exit_requested = true;
@@ -510,10 +581,20 @@ impl Session {
                     "failed" => {
                         self.controller.cancel();
                         self.failed = true;
-                        self.detail = "远程连接或媒体已中断。".into();
+                        let reason=event["reason"].as_str().filter(|s| s.len() < 512).unwrap_or("远程连接或媒体已中断。");
+                        self.detail = match reason {
+                            "Video progress timed out" => "远程画面更新超时，请检查网络或被控电脑后重新连接。",
+                            "Media connection terminated" => "远程媒体连接已中断，请检查网络并重新连接。",
+                            "Media connection failed" => "远程媒体连接未建立，请检查被控电脑后重试。",
+                            "Decoded frame does not match the requested format or dimensions" => "解码画面与请求的格式或尺寸不符，可尝试软件解码重连。",
+                            "Viewer initialization or control transport failed" => "查看器初始化或控制通道失败，请重新连接或尝试软件解码。",
+                            "Video presentation failed" => "查看器画面呈现失败，请重新连接。",
+                            _ => reason,
+                        }.into();
                     }
                     _ => {}
                 }
+                self.controls.event(&event);
             }
             if let Some(error) = viewer.failure() {
                 self.controller.cancel();
@@ -532,6 +613,8 @@ impl Session {
                 self.exit_requested = false;
                 self.pin.clear();
                 self.intent = Intent::None;
+                self.controls.cancel();
+                self.automatic.cancel();
                 self.title = if self.failed {
                     "远程连接已结束"
                 } else {
@@ -541,6 +624,9 @@ impl Session {
                 changed = true;
             }
         }
+        changed |= self.poll_controls();
+        changed |= self.controls.poll_transport();
+        changed |= self.poll_auto_bitrate();
         changed
     }
     pub fn shutdown(&mut self) -> Result<(), String> {

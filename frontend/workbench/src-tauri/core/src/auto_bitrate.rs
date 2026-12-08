@@ -1,0 +1,295 @@
+//! Normal-session adaptive bitrate. Pressure is a settled FEC subset/ACK signal,
+//! never global loss, decoder FPS or measured available capacity.
+use super::Session;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+
+fn counter(v: &Value) -> Option<u64> { v.as_str()?.parse().ok() }
+#[derive(Clone)]
+struct Host {
+    raw: Value, stream: String, epoch: u64, revision: u64, command: u64,
+    applied: u64, actual: Option<u64>, ceiling: u64, supported: bool, state: String,
+}
+impl Host {
+    fn parse(v: &Value) -> Option<Self> {
+        if v["version"] != 1 { return None; }
+        Some(Self {raw:v.clone(),stream:v["stream_epoch"].as_str()?.into(),epoch:counter(&v["encoder_epoch"])?,
+            revision:counter(&v["revision"])?,command:counter(&v["command"])?,applied:counter(&v["applied_command"])?,
+            actual:if v["actual_known"]==true {v["actual_bps"].as_u64().filter(|v|*v>0)} else {None},
+            ceiling:v["ceiling_bps"].as_u64()?,supported:v["kind"]=="encoder_applied" && v["control_version"]==1,
+            state:v["state"].as_str()?.into()})
+    }
+}
+struct Pending { stream: String, epoch: u64, before_revision: u64, target: u64, command: Option<u64>, at: u64 }
+pub(super) struct Policy {
+    enabled: bool, floor: u64, saved_ceiling: u64, host: Option<Host>, pending: Option<Pending>,
+    phase: &'static str, message: String, feedback_ok: bool, pressure: u32, healthy_us: u64, covered_end: Option<u64>,
+    cooldown_until: u64, feedback_epoch: String, sequence: Option<u64>, rtt_sequence: Option<u64>, rtt_baseline: Option<f64>,
+    manual_target: Option<u64>,
+    host_at: u64,
+}
+impl Policy {
+    fn new() -> Self { Self {enabled:false,floor:4_000_000,saved_ceiling:20_000_000,host:None,pending:None,
+        phase:"discovering",message:"正在读取主机码率能力".into(),feedback_ok:false,pressure:0,healthy_us:0,covered_end:None,
+        cooldown_until:0,feedback_epoch:String::new(),sequence:None,rtt_sequence:None,rtt_baseline:None,manual_target:None,host_at:0} }
+    fn configure(&mut self, quality: &Value) {
+        self.enabled=quality["auto_bitrate"].as_bool().unwrap_or(false);
+        self.saved_ceiling=quality["bitrate_kbps"].as_u64().unwrap_or(20000)*1000;
+        self.floor=quality["auto_bitrate_floor_kbps"].as_u64().unwrap_or(4000).max(1)*1000;
+    }
+    fn mode(&mut self, enabled: bool, now: u64) {
+        self.enabled=enabled;self.pressure=0;self.healthy_us=0;self.covered_end=None;self.cooldown_until=now+3000;
+        // Disabling stops decisions and retains the current applied target. Manual
+        // selection can then change it; neither operation reconnects or changes FPS.
+        self.phase=if enabled{"waiting_feedback"}else{"manual"};
+        self.message=if enabled{"等待当前网络反馈"}else{"手动码率"}.into();
+    }
+    fn host(&mut self, value: &Value, now: u64) {
+        let Some(next)=Host::parse(value) else { self.unavailable("主机码率确认暂不可用");return; };
+        if self.host.as_ref().is_some_and(|old|old.stream!=next.stream || old.epoch!=next.epoch) {
+            self.pending=None;self.pressure=0;self.healthy_us=0;self.covered_end=None;self.cooldown_until=now+3000;
+            self.sequence=None;self.rtt_sequence=None;self.rtt_baseline=None;
+        }
+        if let Some(p)=&self.pending {
+            if p.stream==next.stream && p.epoch==next.epoch && next.revision>p.before_revision {
+                if p.command.is_some_and(|c|next.applied==c) && next.actual==Some(p.target) && next.state=="applied" {
+                    self.pending=None;self.cooldown_until=now+3000;self.pressure=0;self.healthy_us=0;self.covered_end=None;
+                } else if p.command==Some(next.command) && matches!(next.state.as_str(),"rejected"|"unsupported"|"unknown") {
+                    self.pending=None;self.cooldown_until=now+5000;
+                    self.unavailable("主机未应用本次调整，保留已确认目标");
+                }
+            }
+        }
+        self.host=Some(next);
+        self.host_at=now;
+    }
+    fn unavailable(&mut self, message: &str) {
+        self.phase="unavailable";self.message=message.into();self.feedback_ok=false;
+        self.pressure=0;self.healthy_us=0;self.covered_end=None;
+    }
+    fn accept_reply(&mut self, reply:&Value, now:u64) {
+        if let Some(command)=counter(&reply["queued_command"]) {
+            if let Some(p)=&mut self.pending { p.command=Some(command);self.phase="awaiting_host";self.message="已发送，等待主机应用".into(); }
+        } else if reply["ok"]!=true {
+            self.pending=None;self.cooldown_until=now+3000;self.unavailable("主机状态已变化，正在重新读取");
+        }
+        if reply.get("snapshot").is_some() { self.host(&reply["snapshot"],now); }
+    }
+    fn queue(&mut self,target:u64,now:u64,reason:&str)->Option<Value> {
+        let h=self.host.as_ref()?;
+        if self.pending.is_some() || !h.supported || h.actual.is_none() {return None;}
+        let target=target.clamp(1000,h.ceiling.min(self.saved_ceiling).max(1000));
+        if h.actual==Some(target) {return None;}
+        self.pending=Some(Pending {stream:h.stream.clone(),epoch:h.epoch,before_revision:h.revision,target,command:None,at:now});
+        self.phase="sending";self.message=reason.into();self.healthy_us=0;self.covered_end=None;
+        Some(json!({"op":"set","stream_epoch":h.stream,"encoder_epoch":h.epoch.to_string(),
+            "expected_revision":h.revision.to_string(),"target_bps":target}))
+    }
+    fn observe(&mut self,snapshot:&Value,now:u64)->Option<Value> {
+        if let Some(p)=&self.pending {
+            if now.saturating_sub(p.at)>8000 {self.phase="unconfirmed";self.feedback_ok=false;self.message="调整结果待确认，自动调整已暂停".into();}
+            return None;
+        }
+        let Some(h)=&self.host else{return None;};
+        if !self.enabled && self.manual_target.is_none() {self.phase="manual";self.message="手动码率".into();return None;}
+        if now.saturating_sub(self.host_at)>3000 {self.unavailable("等待主机确认当前码率");return None;}
+        if !h.supported {self.unavailable("当前主机不支持自动码率，使用手动码率");return None;}
+        let Some(current)=h.actual else{self.unavailable("当前生效码率待主机确认");return None;};
+        let ceiling=h.ceiling.min(self.saved_ceiling);
+        if let Some(target)=self.manual_target.take() {return self.queue(target,now,"正在应用手动码率");}
+        if !self.enabled {self.phase="manual";self.message="手动码率".into();return None;}
+        let f=&snapshot["feedback"];let v=&f["video"];let rtt=&f["control_rtt"];
+        let core_age=counter(&snapshot["core_received_age_us"]);
+        let video_age=counter(&v["age_us"]);
+        // Transit age is unmeasured. Check BOTH the native reported age and Core
+        // post-receipt age; this is not a claim about exact end-to-end sample age.
+        if snapshot["delivery_state"]!="received" || f["status"]!="ok" ||
+            !core_age.is_some_and(|a|a<=2_000_000) || !video_age.is_some_and(|a|a<=2_000_000) ||
+            v["window_valid"]!=true || v["counts_valid"]!=true || v["settled_subset_valid"]!=true ||
+            v["age_valid"]!=true || v["stopped"]==true {
+            self.unavailable("网络反馈暂不可用，保持当前码率");return None;
+        }
+        let (Some(epoch),Some(sequence),Some(duration))=(f["counter_epoch"].as_str(),counter(&v["sequence"]),counter(&v["window_duration_us"])) else{return None;};
+        if !(500_000..=3_000_000).contains(&duration) {self.unavailable("等待新的网络反馈");return None;}
+        if epoch!=self.feedback_epoch {
+            self.feedback_epoch=epoch.into();self.sequence=None;self.rtt_sequence=None;self.rtt_baseline=None;
+            self.pressure=0;self.healthy_us=0;self.covered_end=None;
+        }
+        self.feedback_ok=true;self.phase="automatic";self.message="自动码率".into();
+        if self.sequence==Some(sequence) {return None;}
+        self.sequence=Some(sequence);
+        let (Some(start),Some(end))=(counter(&v["window_start_us"]),counter(&v["window_end_us"])) else {
+            self.unavailable("等待完整的网络采样窗口");return None;
+        };
+        if end.saturating_sub(start)!=duration {self.unavailable("等待新的网络采样窗口");return None;}
+        if self.covered_end!=Some(start) {self.pressure=0;self.healthy_us=0;}
+        self.covered_end=Some(end);
+        let interval=&v["interval"];
+        let (Some(expected),Some(missing),Some(unrecovered))=(counter(&interval["settled_expected_data"]),
+            counter(&interval["settled_missing_original_data"]),counter(&interval["settled_unrecovered_data"])) else{return None;};
+        if expected<32 {self.healthy_us=0;self.pressure=0;self.message="自动码率 · 等待足够网络样本".into();return None;}
+        let subset_missing=missing as f64/expected as f64;
+        let mut rtt_pressure=false;let mut rtt_stable=None;
+        if rtt["sample_valid"]==true && rtt["age_valid"]==true && counter(&rtt["age_us"]).is_some_and(|a|a<=2_000_000) {
+            if let (Some(ms),Some(seq))=(rtt["smoothed_ms"].as_f64(),counter(&rtt["sequence"])) {
+                let base=self.rtt_baseline.unwrap_or(ms).min(ms);self.rtt_baseline=Some(base);
+                rtt_stable=Some(ms<=base+20.0f64.max(base*0.25));
+                rtt_pressure=self.rtt_sequence!=Some(seq) && rtt_stable==Some(false);
+                self.rtt_sequence=Some(seq);
+            }
+        }
+        let pressured=subset_missing>=0.02 || unrecovered>0 || rtt_pressure;
+        self.pressure=if pressured{self.pressure+1}else{0};
+        let floor=self.floor.min(ceiling).max(1000);
+        if pressured {self.healthy_us=0;}
+        else if subset_missing<=0.003 && unrecovered==0 && rtt_stable==Some(true) {self.healthy_us=self.healthy_us.saturating_add(duration);}
+        else {self.healthy_us=0;}
+        if now<self.cooldown_until {return None;}
+        if self.pressure>=2 && current>floor {
+            let factor=if subset_missing>=0.10{75}else{85};
+            return self.queue((current*factor/100).max(floor),now,"网络持续受压，正在降低码率");
+        }
+        if self.healthy_us>=10_000_000 && current<ceiling {
+            // A conservative trial, not a bandwidth-capacity estimate.
+            return self.queue((current+(current/20).clamp(100_000,1_000_000)).min(ceiling),now,"网络稳定，正在小步恢复画质");
+        }
+        if current<=floor && pressured {self.message="自动码率已到下限".into();}
+        None
+    }
+    fn snapshot(&self)->Value {
+        let h=self.host.as_ref();
+        json!({"requested":self.enabled,"active":self.enabled && self.phase!="unconfirmed" && self.feedback_ok && h.is_some_and(|h|h.supported&&h.actual.is_some()),
+            "available":h.is_some_and(|h|h.supported&&h.actual.is_some()),"phase":self.phase,"message":self.message,
+            "pending":self.pending.is_some(),"appliedKbps":h.and_then(|h|h.actual).map(|b|b as f64/1000.0),
+            "ceilingKbps":h.map(|h|h.ceiling.min(self.saved_ceiling)/1000),"floorKbps":self.floor/1000,
+            "confirmation":h.map(|h|&h.raw)})
+    }
+}
+
+pub(super) struct Automatic {
+    policy: Policy, job: Option<JoinHandle<Result<Value,String>>>, cancel:Arc<AtomicBool>,
+    origin:Instant, next_read:u64, unsupported:bool, trace:bool,
+}
+impl Automatic {
+    pub fn new()->Self {Self {policy:Policy::new(),job:None,cancel:Arc::new(AtomicBool::new(false)),origin:Instant::now(),next_read:0,unsupported:false,
+        trace:std::env::var_os("FARLOOM_BITRATE_TRACE").is_some_and(|s|s=="1")}}
+    pub fn configure(&mut self,quality:&Value){self.policy.configure(quality);}
+    pub fn snapshot(&self)->Value{
+        let mut s=self.policy.snapshot();
+        if self.now().saturating_sub(self.policy.host_at)>3000 {
+            s["active"]=false.into();s["available"]=false.into();s["appliedKbps"]=Value::Null;
+        }
+        s
+    }
+    pub fn cancel(&mut self){self.cancel.store(true,Ordering::Release);self.policy.pending=None;self.policy.feedback_ok=false;self.policy.host=None;}
+    pub fn reset(&mut self){self.cancel();if let Some(job)=self.job.take(){let _=job.join();}*self=Self::new();}
+    fn now(&self)->u64{self.origin.elapsed().as_millis() as u64}
+    fn trace(&self){if self.trace {let _=writeln!(std::io::stderr().lock(),"FARLOOM_BITRATE_STATE {}",self.snapshot());}}
+    fn spawn(&mut self,mut channel:farloom_controller::FileChannel,body:Value)->Result<(),String>{
+        let cancel=self.cancel.clone();
+        self.job=Some(thread::Builder::new().name("farloom-bitrate".into()).spawn(move||channel.bitrate(&body,&cancel)).map_err(|_|"无法创建码率调整任务")?);
+        Ok(())
+    }
+}
+impl Drop for Automatic {fn drop(&mut self){self.cancel();if let Some(job)=self.job.take(){let _=job.join();}}}
+impl Session {
+    pub fn auto_bitrate_action(&mut self,action:&str,frame:&Value)->Result<(),String>{
+        if !self.rendered || self.stopping || self.failed {return Err("请先连接远程画面".into());}
+        let now=self.automatic.now();
+        if action=="session.tuning.automatic" {
+            let enabled=frame["value"].as_bool().ok_or("自动码率开关无效")?;
+            self.automatic.policy.mode(enabled,now);
+            return Ok(());
+        }
+        if !self.automatic.policy.host.as_ref().is_some_and(|h|h.supported) {
+            if self.automatic.unsupported {
+                self.automatic.policy.mode(false,now);
+                return self.control_action(action,frame); // preserve existing old-host manual operation
+            }
+            return Err("当前主机码率能力尚未就绪，请稍后读取状态".into());
+        }
+        let percent=frame["percent"].as_u64().filter(|v|(1..=100).contains(v)).ok_or("码率比例无效")?;
+        self.automatic.policy.mode(false,now);
+        let ceiling=self.automatic.policy.host.as_ref().unwrap().ceiling.min(self.automatic.policy.saved_ceiling);
+        self.automatic.policy.manual_target=Some((ceiling*percent/100).max(1000));
+        Ok(())
+    }
+    pub fn poll_auto_bitrate(&mut self)->bool {
+        if self.stopping || self.failed {self.automatic.cancel();return false;}
+        if !self.rendered {return false;}
+        if self.automatic.cancel.load(Ordering::Acquire) {return false;}
+        let now=self.automatic.now();let mut changed=false;
+        if self.automatic.job.as_ref().is_some_and(|j|j.is_finished()) {
+            let reply=self.automatic.job.take().unwrap().join().unwrap_or_else(|_|Err("码率任务未完成".into()));
+            match reply {
+                Ok(reply)=>self.automatic.policy.accept_reply(&reply,now),
+                Err(error)=>{
+                    self.automatic.unsupported=error=="files_unsupported";
+                    self.automatic.policy.unavailable(if self.automatic.unsupported{"当前主机不支持自动码率，手动连接可继续"}else{"码率状态暂不可用，保持当前设置"});
+                }
+            }
+            self.automatic.next_read=now+1000;changed=true;
+        }
+        if self.automatic.job.is_some() || self.automatic.unsupported {
+            if changed {self.automatic.trace();}return changed;
+        }
+        let before=self.automatic.policy.snapshot();
+        let request=self.automatic.policy.observe(&self.controls.transport(),now);
+        changed|=before!=self.automatic.policy.snapshot();
+        let body=if let Some(body)=request {Some(body)} else if now>=self.automatic.next_read {Some(json!({"op":"status"}))}else{None};
+        if let Some(body)=body {
+            match self.file_channel().and_then(|channel|self.automatic.spawn(channel,body)) {
+                Ok(())=>{},Err(error)=>{self.automatic.policy.unavailable(&error);self.automatic.next_read=now+2000;}
+            }
+            changed=true;
+        }
+        if changed {self.automatic.trace();}
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn host(bps:u64,command:u64,revision:u64)->Value {json!({"version":1,"control_version":1,"kind":"encoder_applied","stream_epoch":"normal-session",
+        "encoder_epoch":"1","revision":revision.to_string(),"command":command.to_string(),"applied_command":command.to_string(),
+        "state":"applied","actual_known":true,"actual_bps":bps,"ceiling_bps":20_000_000})}
+    fn feedback(sequence:u64,missing:u64)->Value {json!({"delivery_state":"received","core_received_age_us":"2000","transit_age_us":null,
+        "feedback":{"status":"ok","counter_epoch":"1","video":{"sequence":sequence.to_string(),"window_valid":true,"counts_valid":true,
+        "settled_subset_valid":true,"age_valid":true,"age_us":"5000","window_duration_us":"1000000",
+        "window_start_us":((sequence-1)*1_000_000).to_string(),"window_end_us":(sequence*1_000_000).to_string(),"stopped":false,
+        "interval":{"settled_expected_data":"1000","settled_missing_original_data":missing.to_string(),"settled_unrecovered_data":"0"}},
+        "control_rtt":{"sample_valid":true,"age_valid":true,"age_us":"3000","sequence":sequence.to_string(),"smoothed_ms":15}}})}
+    #[test]
+    fn normal_pressure_reduce_stable_recovery_and_manual_switch(){
+        let mut p=Policy::new();p.configure(&json!({"auto_bitrate":true,"bitrate_kbps":20000,"auto_bitrate_floor_kbps":4000}));
+        p.host(&host(20_000_000,0,1),0);
+        assert!(p.observe(&feedback(1,40),1000).is_none());
+        let request=p.observe(&feedback(2,40),2000).unwrap();assert_eq!(request["target_bps"],17_000_000);
+        p.accept_reply(&json!({"ok":true,"queued_command":"1","snapshot":host(17_000_000,1,4)}),2100);
+        assert!(p.pending.is_none());assert_eq!(p.snapshot()["appliedKbps"],17000.0);
+        let mut recovery=None;
+        for second in 3..=14 {
+            p.host(&host(17_000_000,1,4),second*1000);
+            if let Some(request)=p.observe(&feedback(second,0),second*1000){recovery=Some(request);break;}
+        }
+        assert_eq!(recovery.unwrap()["target_bps"],17_850_000);
+        p.accept_reply(&json!({"ok":true,"queued_command":"2","snapshot":host(17_850_000,2,7)}),14100);
+        p.mode(false,15000);assert!(p.observe(&feedback(15,100),15000).is_none());assert_eq!(p.snapshot()["phase"],"manual");
+    }
+    #[test]
+    fn recovery_waits_for_observed_windows_and_current_ack_samples(){
+        let mut p=Policy::new();p.configure(&json!({"auto_bitrate":true,"bitrate_kbps":20000}));
+        for second in 1..=12 {
+            p.host(&host(10_000_000,0,1),second*1000);
+            let mut f=feedback(second,0);f["feedback"]["control_rtt"]=Value::Null;
+            assert!(p.observe(&f,second*1000).is_none());
+        }
+        for second in [13,14,15,18,19,20] {
+            p.host(&host(10_000_000,0,1),second*1000);
+            assert!(p.observe(&feedback(second,0),second*1000).is_none());
+        }
+        assert_eq!(p.healthy_us,3_000_000);
+    }
+}

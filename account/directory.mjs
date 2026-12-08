@@ -16,7 +16,9 @@ const uuid = s => typeof s === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d
 const invalidCode = () => reject(403, '设备或授权码不可用');
 
 // The HTTP adapter supplies a fixed WeChat code exchange. Clients never submit an account ID.
-export function directory({ path, appId, callback, exchange, now = Date.now }) {
+export function directory({ path, appId, callback, exchange, now = Date.now, loginProvider = 'wechat', onPrivateLogin }) {
+  if (!['wechat', 'private'].includes(loginProvider) || loginProvider === 'private' && typeof onPrivateLogin !== 'function')
+    throw new Error('Configure the actual identity provider');
   const db = new DatabaseSync(path);
   db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS device(id TEXT PRIMARY KEY, credential TEXT UNIQUE NOT NULL,
@@ -56,6 +58,7 @@ export function directory({ path, appId, callback, exchange, now = Date.now }) {
   }
   async function request(route, data, credential = '', token = '', source = '') {
     expire();
+    if (route === 'capabilities') return { protocol: 'farloom-account-v1', loginProvider };
     if (route === 'register') {
       limit('register:' + source, 30, 3600000);
       if (!clean(data.name)) reject(400, '设备名称无效');
@@ -73,6 +76,10 @@ export function directory({ path, appId, callback, exchange, now = Date.now }) {
       for (const [key, l] of logins) if (l.id === d.id) logins.delete(key);
       const state = secret(), poll = secret();
       logins.set(state, { id: d.id, poll: hash(poll), end: now() + 180000 });
+      if (loginProvider === 'private') {
+        onPrivateLogin({ device: d.id, state });
+        return { poll };
+      }
       const url = new URL('https://open.weixin.qq.com/connect/qrconnect');
       url.search = new URLSearchParams({ appid: appId, redirect_uri: callback, scope: 'snsapi_login',
         response_type: 'code', state, login_type: 'jssdk', self_redirect: 'true', stylelite: '1', fast_login: '0' });

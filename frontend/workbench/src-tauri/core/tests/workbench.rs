@@ -28,7 +28,7 @@ impl Fixture {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         let root = json!({"version":1,"extension":{"keep":[1,"future"]},"devices":[
             {"name":"书房电脑","address":"DESK.local.","native_host_uuid":"paired-identity-01","profile":"balanced","extra":{"keep":true}},
-            {"name":"办公电脑","address":"100.80.185.94","profile":"uhd"}
+            {"name":"办公电脑","address":"192.0.2.94","profile":"uhd"}
         ]});
         fs::write(
             path.join("devices.json"),
@@ -65,6 +65,63 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.path).unwrap();
     }
+}
+
+#[test]
+fn shared_writable_legacy_root_and_appearance_report_exact_recovery_without_changes() {
+    let mut f = Fixture::new();
+    let appearance = f.path.join("workbench-appearance.ini");
+    let bytes = b"[General]\ntheme=dark\nfuture_glass=preserve\n";
+    fs::write(&appearance, bytes).unwrap();
+    fs::set_permissions(&f.path, fs::Permissions::from_mode(0o775)).unwrap();
+    fs::set_permissions(&appearance, fs::Permissions::from_mode(0o664)).unwrap();
+    let library = f.bytes();
+    let denied = f.send(json!({"action":"ready"}));
+    assert_eq!(denied["ok"], false);
+    let detail = denied["state"]["error"].as_str().unwrap();
+    assert!(detail.contains("0775") && detail.contains(&format!("chmod 700 -- '{}'", f.path.display())), "{detail}");
+    assert!(!detail.contains("-R") && !detail.contains("chown"));
+    assert_eq!(fs::metadata(&f.path).unwrap().permissions().mode() & 0o777, 0o775);
+    assert_eq!(fs::read(&appearance).unwrap(), bytes);
+    // A deliberate single-object user repair, followed by the real ready path.
+    fs::set_permissions(&f.path, fs::Permissions::from_mode(0o700)).unwrap();
+    let denied = f.send(json!({"action":"ready"}));
+    assert_eq!(denied["ok"], false);
+    let detail = denied["state"]["error"].as_str().unwrap();
+    assert!(detail.contains("0664") && detail.contains(&format!("chmod 600 -- '{}'", appearance.display())), "{detail}");
+    assert_eq!(fs::metadata(&appearance).unwrap().permissions().mode() & 0o777, 0o664);
+    assert_eq!(fs::read(&appearance).unwrap(), bytes);
+    fs::set_permissions(&appearance, fs::Permissions::from_mode(0o600)).unwrap();
+    let ready = f.send(json!({"action":"devices.refresh"}));
+    assert_eq!(ready["ok"], true);
+    assert_eq!(ready["state"]["appearance"]["theme"], "dark");
+    assert_eq!(fs::read(&appearance).unwrap(), bytes);
+    assert_eq!(f.bytes(), library);
+}
+
+#[test]
+fn appearance_migration_saves_reopens_preserves_unknown_and_refuses_stale_write() {
+    let mut f = Fixture::new();
+    let path = f.path.join("workbench-appearance.ini");
+    fs::write(&path, b"; old style\n[General]\ntheme=dark\nfuture_glass=keep\n[other]\ntheme=original\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    f.send(json!({"action":"ready"}));
+    let prefs = json!({"theme":"light","solid":true,"reduceMotion":true,"contrast":false});
+    assert_eq!(f.send(json!({"action":"appearance.set","prefs":prefs}))["ok"], true);
+    let bytes = fs::read_to_string(&path).unwrap();
+    assert!(bytes.contains("future_glass=keep") && bytes.contains("[other]\ntheme=original"));
+    for _ in 0..3 {
+        assert_eq!(f.send(json!({"action":"appearance.set","prefs":prefs}))["ok"], true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    }
+    assert_eq!(bytes.matches("[General]").count(), 1);
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    let mut reopened = Workbench::new(f.path.clone(),false,false);
+    let state = reopened.dispatch("main", &json!({"id":1,"action":"ready"})).unwrap();
+    assert_eq!(state["state"]["appearance"],prefs);
+    fs::write(&path, bytes.replace("theme=light", "theme=dark")).unwrap();
+    assert_eq!(f.send(json!({"action":"appearance.set","prefs":prefs}))["ok"], false);
+    assert!(fs::read_to_string(path).unwrap().contains("theme=dark"));
 }
 
 #[test]
@@ -159,6 +216,63 @@ fn quality_apply_commits_real_bytes_and_cancel_never_writes() {
     assert_eq!(f.bytes(), saved);
     let refreshed = f.send(json!({"action":"devices.refresh"}));
     assert_eq!(refreshed["state"]["quality"]["fps"], 120);
+}
+
+#[test]
+fn minimum_resolution_legacy_reject_correct_apply_and_reopen_preserve_preferences() {
+    let mut f = Fixture::new();
+    let mut root=f.stored();
+    root["devices"][0]["profile"]="relay".into();
+    fs::write(f.path.join("devices.json"),serde_json::to_vec(&root).unwrap()).unwrap();
+    let before=f.bytes();
+    let ready=f.send(json!({"action":"ready"}));
+    assert_eq!(ready["state"]["quality"]["width"],1280); // read-only migration input
+    assert_eq!(f.bytes(),before);
+    let begin=f.send(json!({"action":"quality.begin"}));
+    let choices=begin["state"]["qualityChoices"]["resolution"].as_array().unwrap();
+    assert_eq!(choices.iter().map(|c|c["value"].as_str().unwrap()).collect::<Vec<_>>(),vec!["1920x1080","2560x1440","3840x2160"]);
+    let original=begin["state"]["quality"].clone();
+    let denied=f.send(json!({"action":"quality.apply","draft":original}));
+    assert_eq!(denied["ok"],false);
+    assert!(denied["state"]["error"].as_str().unwrap().contains("1080P"));
+    f.send(json!({"action":"quality.cancel"}));
+    assert_eq!(f.bytes(),before);
+    for (w,h) in [(1920,1080),(2560,1440),(3840,2160)] {
+        f.send(json!({"action":"quality.begin"}));
+        let mut draft=original.clone();draft["width"]=w.into();draft["height"]=h.into();
+        assert_eq!(f.send(json!({"action":"quality.apply","draft":draft}))["ok"],true);
+        let saved=f.stored();
+        assert_eq!(saved["devices"][0]["settings"]["fps"],30);
+        assert_eq!(saved["devices"][0]["settings"]["bitrate_kbps"],4000);
+        assert_eq!(saved["devices"][0]["native_host_uuid"],root["devices"][0]["native_host_uuid"]);
+        assert_eq!(saved["devices"][0]["extra"],root["devices"][0]["extra"]);
+        assert_eq!(saved["extension"],root["extension"]);
+        f.core=Workbench::new(f.path.clone(),false,false);
+        let reopened=f.send(json!({"action":"ready"}));
+        assert_eq!(reopened["state"]["quality"]["width"],w);
+        assert_eq!(reopened["state"]["quality"]["height"],h);
+        assert_eq!(reopened["state"]["quality"]["bitrateKbps"],4000);
+    }
+}
+
+#[test]
+fn minimum_resolution_connect_rejects_before_host_inspection_or_viewer_start() {
+    let mut f=Fixture::new();
+    let mut root=f.stored();root["devices"][0]["profile"]="relay".into();
+    fs::write(f.path.join("devices.json"),serde_json::to_vec(&root).unwrap()).unwrap();
+    let before=f.bytes();
+    let runtime=f.path.join("runtime");
+    fs::create_dir_all(runtime.join("bin")).unwrap();
+    fs::write(runtime.join("manifest.json"),br#"{"runtime_kind":"farloom-noqt-v1"}"#).unwrap();
+    // Deliberately unexecutable: rejecting a saved size must not need Viewer caps.
+    fs::write(runtime.join("bin/farloom-noqt-viewer"),b"must never execute").unwrap();
+    f.core=Workbench::with_host(f.path.clone(),runtime,false,false).unwrap();
+    f.send(json!({"action":"ready"}));
+    let reply=f.send(json!({"action":"session.connect"}));
+    assert_eq!(reply["ok"],false);
+    assert!(reply["state"]["session"]["detail"].as_str().unwrap().contains("1080P"));
+    assert_eq!(reply["state"]["session"]["busy"],false);
+    assert_eq!(f.bytes(),before);
 }
 
 #[test]

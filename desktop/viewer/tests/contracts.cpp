@@ -2,6 +2,7 @@
 #include "protocol.hpp"
 #include "input.hpp"
 #include "ipc.hpp"
+#include "text.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <tuple>
@@ -15,10 +16,12 @@ void check(bool condition,const char* reason) {++checks; if(!condition) throw st
 template<class F> void rejects(F f,const char* reason) {bool caught=false; try {f();} catch(const std::exception&) {caught=true;} check(caught,reason);}
 struct Sink : InputSink {
     std::vector<std::tuple<int,int,int,int>> records;
+    std::string committed;
     int key(short k,char a,char m,char) override {records.emplace_back(1,uint16_t(k),a,m); return 0;}
     int button(char a,int b) override {records.emplace_back(2,b,a,0); return 0;}
     int position(short x,short y,short w,short h) override {records.emplace_back(3,x,y,w+h); return 0;}
     int scroll(short v,bool h) override {records.emplace_back(4,v,h,0); return 0;}
+    int text(std::string_view s) override {committed+=s; return 0;}
 };
 SDL_KeyboardEvent key(SDL_Scancode sc,bool down,bool repeat=false,Uint16 mods=0) {
     SDL_KeyboardEvent e{}; e.type=down?SDL_KEYDOWN:SDL_KEYUP; e.repeat=repeat; e.keysym.scancode=sc; e.keysym.mod=mods; return e;
@@ -45,6 +48,15 @@ void protocol() {
     rejects([&]{StartConfig::parse(bad.dump());},"unsupported codec silently substituted");
     bad=j; bad["stream"]["width"]=1921;
     rejects([&]{StartConfig::parse(bad.dump());},"invalid 420 dimensions accepted");
+    for(const auto& size:std::vector<std::pair<int,int>>{{1280,720},{1600,900},{1920,1200},{2560,1080}}) {
+        bad=j;bad["stream"]["width"]=size.first;bad["stream"]["height"]=size.second;
+        rejects([&]{StartConfig::parse(bad.dump());},"unsupported legacy size accepted");
+    }
+    for(const auto& size:std::vector<std::pair<int,int>>{{1920,1080},{2560,1440},{3840,2160}}) {
+        auto tier=j;tier["stream"]["width"]=size.first;tier["stream"]["height"]=size.second;
+        const auto parsed=StartConfig::parse(tier.dump());
+        check(parsed.stream.width==size.first && parsed.stream.height==size.second && parsed.stream.bitrate==20000,"supported tier changed independent request");
+    }
     bad=j; bad["stream"]["remote_input_iv"]="12345678000000010000000000000000";
     rejects([&]{StartConfig::parse(bad.dump());},"invalid rikey IV accepted");
     auto duplicate=j.dump(); duplicate.insert(1,"\"generation\":999,");
@@ -59,7 +71,19 @@ void protocol() {
     rejects([&]{Control::parse(ctrl.dump(),c,0);},"unsupported action accepted");
     const auto event=envelope(c,"connecting",{{"requested",c.requested()}}).dump();
     check(event.find("01020304")==std::string::npos && event.find("12345678")==std::string::npos,"event exposed AES bytes");
-    check(!capabilities().at("hardware_decoder").get<bool>(),"software decoder advertised hardware");
+    check(capabilities().at("hardware_decoder")=="runtime-probed" && capabilities().at("zero_copy")==false,"hardware capability falsely promised active/zero-copy decoder");
+    auto next=j; next["stream"]["decoder"]="auto";
+    next["host_capabilities"]={{"display_slots",{0,3}},{"host_audio",true},{"bitrate",false}};
+    const auto hc=StartConfig::parse(next.dump()); check(hc.decoder=="auto" && hc.hostCapabilities.displaySlots.size()==2,"new optional bootstrap rejected");
+    next["host_capabilities"]["display_slots"]={0,0}; rejects([&]{StartConfig::parse(next.dump());},"duplicate display slots accepted");
+    ctrl["command"]="text_input"; ctrl["text"]="中文已提交😀";
+    check(Control::parse(ctrl.dump(),c,0).text=="中文已提交😀","Unicode committed payload changed");
+    ctrl["text"]=std::string("a\0b",3); rejects([&]{Control::parse(ctrl.dump(),c,0);},"embedded NUL accepted");
+    check(!farloom_text::valid(std::string("\xc0\x80",2),32),"overlong UTF8 accepted");
+    check(!farloom_text::valid(std::string("\xed\xa0\x80",3),32),"surrogate UTF8 accepted");
+    ctrl["command"]="clipboard_write";ctrl["text"]="";ctrl["permission_id"]="explicit-1";
+    check(Control::parse(ctrl.dump(),c,0).text.empty(),"explicit clipboard clear rejected");
+    ctrl["text"]=std::string(16385,'x');rejects([&]{Control::parse(ctrl.dump(),c,0);},"oversized clipboard accepted");
 }
 void input() {
     Sink sink; Input in(sink,1920,1080); in.setConnected(true); in.setReady(true); in.setFocused(true);
@@ -105,6 +129,13 @@ void input() {
     next.key(key(SDL_SCANCODE_A,true)); check(next.heldCount()==1,"fresh session inherited stale inhibition");
     const auto v=fitViewport(1000,1000,1920,1080);
     check(v.w==1000 && v.h==562 && v.y==219,"aspect-preserving viewport changed");
+    Sink imeSink; Input ime(imeSink,1920,1080); ime.setConnected(true); ime.setReady(true); ime.setFocused(true); ime.setTextMode(true);
+    auto printable=key(SDL_SCANCODE_A,true);printable.keysym.sym=SDLK_a;ime.key(printable);
+    check(imeSink.records.empty(),"text input also sent printable physical key");
+    ime.setComposing(true);ime.key(key(SDL_SCANCODE_RETURN,true));
+    check(imeSink.records.empty(),"IME candidate Return leaked to remote");
+    ime.setComposing(false);check(ime.text("你好😀"),"Unicode commit failed");check(imeSink.committed=="你好😀","Unicode commit changed");
+    ime.setInhibited(true);check(!ime.text("late"),"modal admitted late text commit");
 }
 void pipes() {
     int fds[2]; check(pipe(fds)==0,"pipe failed");

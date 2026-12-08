@@ -130,7 +130,15 @@ impl Engine {
         if !network.is_empty() {
             self.profile.as_mut().unwrap().save_network(&selected)?;
         }
+        let account_identity = (|| -> Result<Value> {
+            let profile = self.profile.as_ref().ok_or("本机配置未准备")?;
+            let state = profile.state()?.ok_or("本机身份缺失")?;
+            let uuid = state["root"]["uniqueid"].as_str().filter(|s|s.len()==36).ok_or("本机账号身份缺失")?;
+            let pem = String::from_utf8(profile.certificate()?.ok_or("本机证书缺失")?).map_err(|_| "本机证书编码无效")?;
+            Ok(json!({"uuid":uuid,"pem":pem,"address":address.to_string(),"generation":shared.view().generation}))
+        })().ok();
         shared.edit(|s| {
+            s.account_identity = account_identity;
             s.phase = "running";
             s.busy = false;
             s.address = address.to_string();
@@ -257,6 +265,7 @@ impl Engine {
         self.requests.clear();
         self.clients.clear();
         shared.edit(|s| {
+            s.account_identity = None;
             s.phase = "stopping";
             s.busy = true;
             s.page.clear();
@@ -277,6 +286,7 @@ impl Engine {
         self.requests.clear();
         self.clients.clear();
         shared.edit(|s| {
+            s.account_identity = None;
             s.owned = false;
             s.pid = None;
             s.busy = false;
@@ -366,7 +376,7 @@ impl Engine {
         result
     }
 
-    fn api(&self) -> Result<&Api> {
+    pub(crate) fn api(&self) -> Result<&Api> {
         self.api
             .as_ref()
             .ok_or_else(|| "本机管理服务尚未就绪".into())
@@ -395,6 +405,23 @@ impl Engine {
     }
     pub fn action(&mut self, action: Action, shared: &Shared) -> Result<()> {
         match action {
+            Action::Account { identity, certificates, cancel, reply } => {
+                let result = self.account_leases(shared, &identity, certificates, &cancel);
+                let _ = reply.send(result);
+                return Ok(());
+            }
+            Action::Reject { target, epoch } => {
+                self.check_page(shared, epoch, "pair")?;
+                let old = self.requests.iter().find(|r|r.id == target).cloned().ok_or("配对请求已过期")?;
+                let token = self.token(shared)?;
+                let current = authorization::pairings(&self.api()?.get("/api/pin", &shared.cancel)?)?;
+                ensure(current.iter().any(|r|r.id == old.id && r.name == old.name && r.leaf == old.leaf), "配对请求已改变，未拒绝其他请求")?;
+                self.check_page(shared, epoch, "pair")?;
+                let result = self.api()?.reject_pairing(&json!({"pairing_id":target}), &token, &shared.cancel)?;
+                ensure(result["status"] == true, "请求已结束，请重新读取配对列表")?;
+                self.refresh_pairings(shared)?;
+                shared.edit(|s|s.detail="已拒绝本次配对；对方可重新发起申请".into());
+            }
             Action::Start(network) => return self.start(shared, &network),
             Action::Wake => return Ok(()),
             Action::Files { body, generation } => return self.file_action(shared, &body, generation),

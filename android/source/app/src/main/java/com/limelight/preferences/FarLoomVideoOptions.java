@@ -37,13 +37,13 @@ public final class FarLoomVideoOptions {
     private boolean supportsRequestedResolution(PreferenceConfiguration.FormatOption format, boolean hdr,
                                                 int width, int height, int fps) {
         GlPreferences gl = GlPreferences.readPreferences(context);
-        if (!Build.FINGERPRINT.equals(gl.savedFingerprint) || gl.glRenderer.isEmpty()) return false;
-        MediaCodecHelper.initialize(context, gl.glRenderer);
+        // Tauri can reach settings without the legacy GL cache. Codec size/rate
+        // capability is queried directly; absent GL metadata is not a size limit.
+        MediaCodecHelper.initialize(context, Build.FINGERPRINT.equals(gl.savedFingerprint) ? gl.glRenderer : "");
         return MediaCodecDecoderRenderer.supportsRequestedResolution(format, hdr, width, height, fps);
     }
 
     private static boolean fitsDisplay(Display display, int w, int h) {
-        if (w <= 1280) return true;
         if (Build.VERSION.SDK_INT >= 23) {
             for (Display.Mode mode : display.getSupportedModes()) {
                 int a=mode.getPhysicalWidth(), b=mode.getPhysicalHeight();
@@ -68,13 +68,15 @@ public final class FarLoomVideoOptions {
     }
 
     public void setFormat(String resolution, int rate) {
+        int[] size = FarLoomStoredVideo.parseResolution(resolution);
+        FarLoomVideoMode.requireSupported(size[0], size[1]);
         int bitrate = current().bitrate;
-        prefs.edit().putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, resolution)
-                .putString(PreferenceConfiguration.FPS_PREF_STRING, Integer.toString(rate))
-                .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, bitrate).apply();
+        setQuality(size[0], size[1], rate, bitrate);
     }
     void setQuality(int width, int height, int fps, int bitrate) {
-        prefs.edit().putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, width + "x" + height)
+        FarLoomVideoMode.requireSupported(width, height);
+        prefs.edit().remove(PreferenceConfiguration.LEGACY_RES_FPS_PREF_STRING)
+                .putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, width + "x" + height)
                 .putString(PreferenceConfiguration.FPS_PREF_STRING, Integer.toString(fps))
                 .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, bitrate).apply();
     }
@@ -90,7 +92,8 @@ public final class FarLoomVideoOptions {
 
     public void applyStream(FarLoomStreamDraft draft) {
         draft.validate();
-        prefs.edit().putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, draft.width + "x" + draft.height)
+        prefs.edit().remove(PreferenceConfiguration.LEGACY_RES_FPS_PREF_STRING)
+                .putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, draft.width + "x" + draft.height)
                 .putString(PreferenceConfiguration.FPS_PREF_STRING, Integer.toString(draft.fps))
                 .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, draft.bitrate)
                 .putString("video_format", draft.codec).apply();

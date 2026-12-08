@@ -2,6 +2,10 @@ package com.limelight.nvstream;
 
 /** Preflight capability checks. Missing declarations remain unknown; RTSP must enforce the request. */
 public final class FarLoomVideoContract {
+    public static boolean matchesRequestedSize(int requestedWidth, int requestedHeight, int width, int height) {
+        return com.limelight.preferences.FarLoomVideoMode.match(requestedWidth, requestedHeight) != null
+                && width == requestedWidth && height == requestedHeight;
+    }
     public static int visibleExtent(int coded, int first, int last, int fallback) {
         if (coded <= 0) return fallback;
         if (first == -1 && last == -1) return coded;

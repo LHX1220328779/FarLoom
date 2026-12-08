@@ -11,11 +11,13 @@ import { HostSheet } from './HostSheet';
 import { DesktopDesk } from './DesktopDesk';
 import { RemoteTabs } from './RemoteTabs';
 import './utilities.css';
-import { autoBitrateFloor, defaultAccountQuality, formatBitrate, mbps, native, qualityLabel, resolutionName, send, snapshot, subscribe, trace } from './host';
+import { autoBitrateFloor, defaultAccountQuality, formatBitrate, mbps, native, qualityLabel, resolutionName, resolutionCorrection, supportedResolution, send, snapshot, subscribe, trace } from './host';
 import type { Appearance, Choice, Command, Device, Dimension, Nearby, Quality, State } from './host';
 import { startBrowserPreview } from './preview';
 import './style.css';
 import './desktop.css';
+import './glass.css';
+import './pairing.css';
 
 if (!native && import.meta.env.DEV) startBrowserPreview();
 
@@ -273,11 +275,11 @@ function UpdateSheet({ state, close, compact, reduced }: {
   </Sheet>;
 }
 
-function QualitySheet({ state, draft, setDraft, dimension, setDimension, cancel, apply, saving, checking, failure, compact, reduced }: {
+function QualitySheet({ state, draft, setDraft, dimension, setDimension, cancel, apply, saving, checking, failure, compact, reduced, returnFocus }: {
   state: State; draft: Quality; setDraft: (q: Quality) => void;
   dimension: Dimension | null; setDimension: (page: Dimension | null) => void;
   cancel: () => void; apply: () => void; saving: boolean; checking: boolean; failure: string;
-  compact: boolean; reduced: boolean;
+  compact: boolean; reduced: boolean; returnFocus?: HTMLElement | null;
 }) {
   const body = useRef<HTMLDivElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
@@ -287,6 +289,7 @@ function QualitySheet({ state, draft, setDraft, dimension, setDimension, cancel,
   const choices = dimension ? state.qualityChoices?.[dimension] ?? [] : [];
   const selected = dimension === 'resolution' ? `${draft.width}x${draft.height}` : String(dimension === 'fps' ? draft.fps : draft.bitrateKbps);
   const busy = saving || checking;
+  const resolutionInvalid = !supportedResolution(draft);
   const floor = autoBitrateFloor(draft);
   const floorChoices = state.platform === 'desktop' && draft.autoBitrate
     ? [...new Set([1000, 2000, 3000, floor, draft.bitrateKbps, ...(state.qualityChoices?.bitrate ?? [])
@@ -311,11 +314,18 @@ function QualitySheet({ state, draft, setDraft, dimension, setDimension, cancel,
     else if (dimension === 'bitrate') setDraft({ ...draft, bitrateKbps: Number(choice.value) });
   }
   const up = () => setDimension(null);
-  return <Sheet title={title} label="取消画质修改" dismiss={cancel} back={dimension ? up : cancel} blockDismiss={busy} compact={compact} reduced={reduced}
+  return <Sheet title={title} label="取消画质修改" dismiss={cancel} back={dimension ? up : cancel} blockDismiss={busy} compact={compact} reduced={reduced} returnFocus={returnFocus}
     leading={dimension && <button ref={backButton} type="button" className="icon-button sheet-back" aria-label="返回画质与显示" title="返回画质与显示" onClick={up} disabled={busy}><ChevronLeft size={21} /></button>}
     footer={<>{failure && <p className="error-note save-error" role="alert">{failure}</p>}
       <output>{qualityLabel(draft)}</output><button type="button" className="pill primary" onClick={apply} disabled={busy}>{saving ? '正在应用' : checking ? '正在检查' : '应用'}</button></>}>
     <div ref={body}>
+      {resolutionInvalid && <p className="error-note" role="alert" id="quality-resolution-error">
+        已保存 {resolutionName(draft)}。{resolutionCorrection}
+        <button type="button" className="mini-action" disabled={busy} onClick={() => {
+          if (state.platform === 'desktop') body.current?.querySelector<HTMLInputElement>('input[name="quality-resolution"]:not(:disabled)')?.focus();
+          else setDimension('resolution');
+        }}>选择分辨率</button>
+      </p>}
       {state.platform === 'desktop' ? <div className="quality-direct">
         {qualityFields.map(field => <fieldset key={field.dimension} className={`quality-picks ${field.dimension}`} disabled={busy}>
           <legend><field.icon size={17} /><span>{field.dimension === 'bitrate' ? '码率上限' : field.title}</span></legend>
@@ -332,6 +342,7 @@ function QualitySheet({ state, draft, setDraft, dimension, setDimension, cancel,
         </fieldset>)}
         <Section>
           <Toggle title="自动码率" value={draft.autoBitrate === true} disabled={busy} onChange={autoBitrate => setDraft({ ...draft, autoBitrate })} />
+          {draft.autoBitrate && <p className="desk-note">保持所选分辨率和帧率，按网络状况调节码率。主机不支持时仍可手动连接。</p>}
           {draft.autoBitrate && <label className="row quality-floor">
             <span className="row-copy">自动码率下限</span>
             <select value={floor} disabled={busy} onChange={event => setDraft({ ...draft, autoBitrateFloorKbps: Number(event.target.value) })}>
@@ -361,18 +372,28 @@ function QualitySheet({ state, draft, setDraft, dimension, setDimension, cancel,
 }
 
 function AppearanceSheet({ prefs, close, compact, reduced }: { prefs: Appearance; close: () => void; compact: boolean; reduced: boolean }) {
-  const set = (change: Partial<Appearance>) => { void send({ action: 'appearance.set', prefs: { ...prefs, ...change } }); };
+  const pending = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState('');
+  async function set(change: Partial<Appearance>) {
+    if (pending.current) return;
+    pending.current = true; setSaving(true); setFailure('');
+    try { if (!await send({ action: 'appearance.set', prefs: { ...prefs, ...change } })) setFailure(snapshot()?.error || '外观设置未保存，请重试。'); }
+    finally { pending.current = false; setSaving(false); }
+  }
   const themes = [{ id: 'system', label: '系统' }, { id: 'light', label: '浅色' }, { id: 'dark', label: '深色' }] as const;
   return <Sheet title="外观" dismiss={close} compact={compact} reduced={reduced}>
-    <fieldset className="appearance-choices"><legend className="visually-hidden">颜色模式</legend>
+    <p className="appearance-intro">选择适合当前环境的外观，文字和操作始终保持清晰。</p>
+    <fieldset className="appearance-choices" disabled={saving}><legend className="visually-hidden">颜色模式</legend>
       {themes.map(theme => <label key={theme.id}><input type="radio" name="appearance" checked={prefs.theme === theme.id} onChange={() => set({ theme: theme.id })} />
         <span className={`appearance-preview ${theme.id}`} aria-hidden="true"><i /><b><em /><em /><em /></b></span><span>{theme.label}</span><Check size={16} /></label>)}
     </fieldset>
     <Section>
-      <Toggle title="降低透明度" icon={Glasses} value={prefs.solid} onChange={solid => set({ solid })} />
-      <Toggle title="减少动态效果" icon={Activity} value={prefs.reduceMotion} onChange={reduceMotion => set({ reduceMotion })} />
-      <Toggle title="提高对比度" icon={Contrast} value={prefs.contrast} onChange={contrast => set({ contrast })} />
+      <Toggle title="降低透明度" icon={Glasses} disabled={saving} value={prefs.solid} onChange={solid => void set({ solid })} />
+      <Toggle title="减少动态效果" icon={Activity} disabled={saving} value={prefs.reduceMotion} onChange={reduceMotion => void set({ reduceMotion })} />
+      <Toggle title="提高对比度" icon={Contrast} disabled={saving} value={prefs.contrast} onChange={contrast => void set({ contrast })} />
     </Section>
+    {failure && <p className="error-note" role="alert">{failure}</p>}
   </Sheet>;
 }
 
@@ -392,9 +413,9 @@ function InputSheet({ trackpad, change, close, compact, reduced }: {
 type AddressDraft = { name: string; address: string; naming: boolean; existing: boolean };
 const emptyAddressDraft: AddressDraft = { name: '', address: '', naming: false, existing: false };
 
-function AddForm({ back, busy, disabled, error, demo, submit, help, nearby, desktopDraft }:
+function AddForm({ back, busy, disabled, error, demo, submit, help, nearby, desktopDraft, cancel }:
   { back?: () => void; busy?: boolean; disabled?: boolean; error?: string; demo?: boolean; submit: (name: string, address: string, existing: boolean) => void;
-    help?: () => void; nearby?: Nearby; desktopDraft?: { value: AddressDraft; update: (draft: AddressDraft) => void } }) {
+    help?: () => void; nearby?: Nearby; desktopDraft?: { value: AddressDraft; update: (draft: AddressDraft) => void }; cancel?: () => void }) {
   const formId = useId();
   const [localDraft, setLocalDraft] = useState(emptyAddressDraft);
   const [showNearby, setShowNearby] = useState(false);
@@ -403,19 +424,29 @@ function AddForm({ back, busy, disabled, error, demo, submit, help, nearby, desk
   const update = desktopDraft?.update ?? setLocalDraft;
   const { name, address, naming, existing } = draft;
   const enabled = !busy && !disabled && !demo && !!address.trim();
-  const onSubmit = (e: FormEvent) => {
+  const onSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!enabled) return;
     const button = (e.nativeEvent as SubmitEvent).submitter;
     const verify = button instanceof HTMLButtonElement ? button.value === 'existing' : existing;
-    desktopDraft?.update({ ...draft, existing: verify });
-    submit(name, address, verify);
+    // Read the submitted controls as well as updating the draft. A final IME
+    // input event may be committed in the same turn as the submit event.
+    const values = new FormData(e.currentTarget);
+    const submittedName = values.get('name')?.toString() ?? name;
+    const submittedAddress = values.get('address')?.toString() ?? address;
+    update({ ...draft, name: submittedName, address: submittedAddress, existing: verify });
+    submit(submittedName, submittedAddress, verify);
   };
-  const form = <form id={formId} className="add-form" onSubmit={onSubmit} autoComplete="off">
+  const form = <form id={formId} className="add-form" onSubmit={onSubmit} autoComplete="off" aria-busy={!!busy}
+    onKeyDown={e => {
+      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) { if (e.key === 'Enter') e.preventDefault(); return; }
+      if (e.key === 'Escape' && cancel && !busy) { e.preventDefault();e.stopPropagation();cancel(); }
+    }}>
     <div className="group form-group">
-      {!back && naming && <label>备注<input value={name} maxLength={64} onChange={e => update({ ...draft, name: e.target.value })} placeholder="可选" disabled={busy} /></label>}
-      <label>设备地址<input data-initial-focus={!back || undefined} value={address} maxLength={260} inputMode="url" enterKeyHint="done" autoCapitalize="none" spellCheck={false} onChange={e => update({ ...draft, address: e.target.value })} placeholder="主机名或 IP 地址" disabled={busy} /></label>
+      {!back && naming && <label>备注<input name="name" value={name} maxLength={64} onChange={e => update({ ...draft, name: e.target.value })} placeholder="可选" disabled={busy} /></label>}
+      <label htmlFor={`${formId}-address`}>设备地址<input id={`${formId}-address`} name="address" data-initial-focus={!back || undefined} value={address} maxLength={260} inputMode="url" enterKeyHint="done" autoCapitalize="none" spellCheck={false} onChange={e => update({ ...draft, address: e.target.value })} placeholder="主机名或 IP 地址" disabled={busy} aria-invalid={!!error} aria-describedby={`${formId}-hint${error ? ` ${formId}-error` : ''}`} /></label>
     </div>
+    <p className="pairing-hint" id={`${formId}-hint`}>地址 + PIN 手动配对：继续后请在被控电脑输入本次 4 位 PIN 并批准，无需登录账号。</p>
     {nearby && <>
       <button type="button" className="text-action" disabled={busy || disabled} onClick={() => {
         setShowNearby(!scan?.busy);
@@ -428,7 +459,7 @@ function AddForm({ back, busy, disabled, error, demo, submit, help, nearby, desk
           disabled={busy || disabled} onClick={() => update({ ...draft, name: found.name, address: found.address })} />)}
       </Section> : <p className="inline-note" role="status">未发现附近电脑。</p>)}
     </>}
-    {error && <p role="alert" className="error-note">{error}</p>}
+    {error && <p id={`${formId}-error`} role="alert" className="error-note">{error}</p>}
     {!back && <>
       <button type="submit" className="pill primary" value={existing ? 'existing' : 'new'} disabled={!enabled}>{busy ? '正在连接' : existing ? '验证已有配对' : '继续'}<ArrowUpRight size={17} /></button>
       <div className="pair-options"><button type="button" className="text-action" onClick={() => update({ ...draft, naming: !naming })} aria-expanded={naming} disabled={busy}>{naming ? '收起备注' : '添加备注'}</button>
@@ -448,8 +479,8 @@ function AddForm({ back, busy, disabled, error, demo, submit, help, nearby, desk
   </section>;
 }
 
-function SessionSheet({ state, adding, addressForm, compact, reduced, close, showSaved, confirmStop, setConfirmStop }:
-  { state: State; adding: boolean; addressForm?: ReactNode; compact: boolean; reduced: boolean; close: () => void; showSaved: () => void; confirmStop: boolean; setConfirmStop: (v: boolean) => void }) {
+function SessionSheet({ state, adding, submitting = false, addressForm, compact, reduced, close, showSaved, confirmStop, setConfirmStop }:
+  { state: State; adding: boolean; submitting?: boolean; addressForm?: ReactNode; compact: boolean; reduced: boolean; close: () => void; showSaved: () => void; confirmStop: boolean; setConfirmStop: (v: boolean) => void }) {
   const session = state.session;
   const [selectedApp, selectApp] = useState(-1);
   const [details, setDetails] = useState(false);
@@ -466,17 +497,17 @@ function SessionSheet({ state, adding, addressForm, compact, reduced, close, sho
   function inspect() { selectApp(-1); void send({ action: 'session.inspect' }); }
   function toggleDetails() { setDetails(!details); }
 
-  return <Sheet title={title} dismiss={close} blockDismiss={busy && !session?.rendered} compact={compact} reduced={reduced}>
+  return <Sheet title={title} dismiss={close} blockDismiss={submitting || (busy && !session?.rendered)} compact={compact} reduced={reduced}>
     {adding && <div className="pair-intro">
-      {!session?.deviceSaved && <ol className="pair-steps" aria-label="配对进度"><li aria-current={!session?.pin ? 'step' : undefined}><span>{session?.pin ? <Check size={12} /> : '1'}</span>设备地址</li><li aria-current={session?.pin ? 'step' : undefined}><span>2</span>配对码</li></ol>}
+      {!session?.deviceSaved && <ol className="pair-steps" aria-label="配对进度"><li aria-current={!session?.pin ? 'step' : undefined}><span>{session?.pin ? <Check size={12} /> : '1'}</span>设备地址</li><li aria-current={session?.pin ? 'step' : undefined}><span>2</span>PIN 配对码</li></ol>}
     </div>}
-    {(busy || !adding || state.demo || session?.deviceSaved || session?.failed) && <div className={`session-status ${adding ? 'pair-status' : ''}`} role={session?.failed ? 'alert' : 'status'}>
-      <strong>{busy && !session?.rendered && !confirm && <LoaderCircle className="working-icon" size={17} aria-hidden="true" />}{adding && session?.deviceSaved ? state.devices.find(device => device.id === state.selected)?.name : status || '尚未连接'}</strong>
-      {session?.detail && (session.failed || state.demo || details || session.confirmResume || confirm) && <p>{session.detail}</p>}
+    {(submitting || busy || !adding || state.demo || session?.deviceSaved || session?.failed) && <div className={`session-status ${adding ? 'pair-status' : ''}`} data-phase={session?.failed ? 'error' : session?.deviceSaved || session?.rendered ? 'ready' : submitting || busy ? 'pending' : 'idle'} role={!submitting && session?.failed ? 'alert' : 'status'}>
+      <strong>{(submitting || busy) && !session?.rendered && !confirm && <LoaderCircle className="working-icon" size={17} aria-hidden="true" />}{submitting ? '正在提交设备地址…' : adding && session?.deviceSaved ? state.devices.find(device => device.id === state.selected)?.name : status || '尚未连接'}</strong>
+      {!submitting && session?.detail && (session.failed || state.demo || details || session.confirmResume || confirm) && <p>{session.detail}</p>}
     </div>}
     {adding && !session?.deviceSaved && <div hidden={busy}>{addressForm}</div>}
     {adding && session?.deviceSaved && <button type="button" className="pill primary full" onClick={showSaved}>连接桌面</button>}
-    {session?.pin && !confirm && <div className="pair-code"><small>在被控电脑的「配对设备」中输入</small><div className="pin-digits" role="img" aria-label={`配对码 ${session.pin}`}>{[...session.pin].map((digit, index) => <span key={index} aria-hidden="true">{digit}</span>)}</div></div>}
+    {session?.pin && !confirm && <div className="pair-code"><small>在被控电脑的「配对设备」中输入本次 PIN</small><div className="pin-digits" role="img" aria-label={`PIN 配对码 ${session.pin}`}>{[...session.pin].map((digit, index) => <span key={index} aria-hidden="true">{digit}</span>)}</div></div>}
     {canShowApps && <Section title="应用目录">
       {single ? <div className="row with-icon"><TileIcon icon={Monitor} /><span className="row-copy">{catalog[0]}</span></div> :
         <fieldset className="options"><legend className="visually-hidden">选择要连接的应用</legend>
@@ -526,6 +557,9 @@ function Workbench({ state }: { state: State }) {
   const [confirmStop, setConfirmStop] = useState(false);
   const [failed, setFailed] = useState('');
   const [addressDraft, setAddressDraft] = useState(emptyAddressDraft);
+  const [addressError, setAddressError] = useState('');
+  const [addressSubmitting, setAddressSubmitting] = useState(false);
+  const addressPending = useRef(false);
   const [saving, setSaving] = useState(false);
   const [checkingQuality, setCheckingQuality] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -533,6 +567,7 @@ function Workbench({ state }: { state: State }) {
   const listReturn = useRef<{ id: string; scrollTop: number } | null>(null);
   const focusAfterDeviceEdit = useRef(false);
   const qualityWork = useRef<'open' | 'preview' | 'save' | 'cancel' | null>(null);
+  const qualityOpener = useRef<HTMLElement | null>(null);
   const selecting = useRef(false);
   const pairingFromAssist = useRef(false);
   const desktop = state.platform === 'desktop';
@@ -556,6 +591,9 @@ function Workbench({ state }: { state: State }) {
 
   useLayoutEffect(() => {
     document.documentElement.dataset.platform = state.platform;
+    // The CSS build expands @supports for older Safari. Keep the observed
+    // standard-property gate explicit so prefix-only WebKit stays opaque.
+    document.documentElement.dataset.backdrop = String(CSS.supports('backdrop-filter', 'blur(1px)'));
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     document.documentElement.dataset.solid = String(state.appearance.solid);
     document.documentElement.dataset.contrast = String(state.appearance.contrast);
@@ -625,21 +663,33 @@ function Workbench({ state }: { state: State }) {
     setPanel(null);
   }
   function openAdd() {
-    if (qualityWork.current || selecting.current) return;
+    if (qualityWork.current || selecting.current || addressPending.current) return;
     if (!desktop) { void act({ action: 'add.open' }); return; }
     pairingFromAssist.current = false;
     setAddressDraft(emptyAddressDraft);
+    setAddressError('');
     void send({ action: 'session.reset' });
     setPanel('pair');
   }
   function addressForm(fromAssist: boolean) {
-    return <AddForm demo={state.demo} busy={state.session?.busy} nearby={state.nearbyEnabled ? state.nearby : undefined}
-      desktopDraft={{ value: addressDraft, update: setAddressDraft }} submit={(name, address, existing) => {
+    return <AddForm demo={state.demo} busy={addressSubmitting || state.session?.busy} error={addressError} nearby={state.nearbyEnabled ? state.nearby : undefined}
+      cancel={fromAssist?()=>{setAddressDraft(emptyAddressDraft);setAddressError('');}:undefined}
+      desktopDraft={{ value: addressDraft, update: setAddressDraft }} submit={async (name, address, existing) => {
+        if (addressPending.current || snapshot()?.session?.busy) return;
+        addressPending.current = true;
+        setAddressSubmitting(true);
+        setAddressError('');
         if (fromAssist) {
           pairingFromAssist.current = true;
           setPanel('pair');
         }
-        void send({ action: 'device.add', name, address, existing });
+        try {
+          const ok = await send({ action: 'device.add', name, address, existing });
+          if (!ok) setAddressError(snapshot()?.error || '未能提交设备地址，请重试。');
+        } finally {
+          addressPending.current = false;
+          setAddressSubmitting(false);
+        }
       }} />;
   }
   function openConnection() {
@@ -649,8 +699,9 @@ function Workbench({ state }: { state: State }) {
     void send({ action: state.demo ? 'session.reset' : 'session.connect' });
     setPanel('connect');
   }
-  async function openQuality() {
+  async function openQuality(opener?: HTMLElement) {
     if (!state.quality || qualityWork.current || selecting.current) return;
+    qualityOpener.current = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     qualityWork.current = 'open';
     setFailed('');
     const ok = await send({ action: 'quality.begin' });
@@ -669,6 +720,7 @@ function Workbench({ state }: { state: State }) {
   }
   function openAccountQuality(scope:AccountQualityScope, value:Quality) {
     if (qualityWork.current || selecting.current || panel) return;
+    qualityOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setAccountQualityScope(scope); setDraft({ ...value }); setSaveError(''); setDimension(null); setPanel('quality');
   }
   async function changeQuality(next: Quality) {
@@ -706,6 +758,7 @@ function Workbench({ state }: { state: State }) {
     qualityWork.current = null;
   }
   function closeSession() {
+    if (addressPending.current) return;
     if (state.session?.exitRequested) {
       void send({ action: 'session.exit', value: false }).then(ok => { if (ok) setPanel(null); });
       return;
@@ -783,9 +836,9 @@ function Workbench({ state }: { state: State }) {
   };
   return <MotionConfig reducedMotion={reduced ? 'always' : 'user'}>
     {desktop ? <DesktopDesk state={state} reduced={reduced} locked={!!panel} settings={settingsPage} alert={panel?'':failed||state.error||''}
-      address={openAdd} addressForm={addressForm(true)} openUpdate={openUpdate}
+      cancelAddress={()=>{setAddressDraft(emptyAddressDraft);setAddressError('');}} addressForm={addressForm(true)} openUpdate={openUpdate}
       connect={d=>void forSaved(d,openConnection)} manage={d=>deviceMenu(d.id)}
-      quality={d=>void forSaved(d,()=>void openQuality())} apps={d=>void forSaved(d,()=>{setPanel('connect');void send({action:'session.inspect'});})}
+      quality={(d,opener)=>void forSaved(d,()=>void openQuality(opener))} apps={d=>void forSaved(d,()=>{setPanel('connect');void send({action:'session.inspect'});})}
       accountQuality={target=>openAccountQuality({kind:'saved',target},state.account?.profiles[target]??defaultAccountQuality)}
       assistanceQuality={value=>openAccountQuality({kind:'assistance'},value)}
       hostPage={kind=>{void act({action:kind==='pair'?'host.pair':'host.clients'}).then(ok=>{if(ok)setPanel('host');});}}/> :
@@ -810,12 +863,12 @@ function Workbench({ state }: { state: State }) {
         trace(page ? `quality.${page}` : 'quality.dimension_back');
         setDimension(page);
       }} cancel={() => void cancelQuality()}
-      apply={() => void applyQuality()} saving={saving} checking={checkingQuality} failure={saveError} compact={compact && !desktop} reduced={reduced} />}
+      apply={() => void applyQuality()} saving={saving} checking={checkingQuality} failure={saveError} compact={compact && !desktop} reduced={reduced} returnFocus={qualityOpener.current} />}
     {panel === 'appearance' && <AppearanceSheet prefs={state.appearance} close={() => { trace('appearance.close'); setPanel(null); }} compact={compact && !desktop} reduced={reduced} />}
     {panel === 'input' && state.trackpad !== undefined && <InputSheet trackpad={state.trackpad}
       change={async value => { if (await act({ action: 'input.set', value })) setPanel(panel => panel === 'input' ? null : panel); }}
       close={() => { trace('input.close'); setPanel(null); }} compact={compact && !desktop} reduced={reduced} />}
-    {(panel === 'pair' || panel === 'connect') && !(state.exitInWindow && state.session?.exitRequested) && <SessionSheet state={state} adding={panel === 'pair'} addressForm={panel === 'pair' ? addressForm(false) : undefined} close={closeSession}
+    {(panel === 'pair' || panel === 'connect') && !(state.exitInWindow && state.session?.exitRequested) && <SessionSheet state={state} adding={panel === 'pair'} submitting={addressSubmitting} addressForm={panel === 'pair' ? addressForm(false) : undefined} close={closeSession}
       showSaved={savedDevice} confirmStop={confirmStop} setConfirmStop={setConfirmStop} compact={compact && !desktop} reduced={reduced} />}
     </>}
   </MotionConfig>;

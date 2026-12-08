@@ -1,13 +1,14 @@
 # 桌面账号服务
 
-桌面用 Tauri 2、React 和原生视频窗口。独立的 Node.js 服务维护微信登录、设备目录和短期连接授权，不传输视频。以下行为对应桌面 dev345 开发候选，正式微信扫码尚未验收。没有配置账号服务的安装仍支持原有的地址与 PIN 配对。
+桌面用 Tauri 2、React 和原生视频窗口。独立的 Node.js 服务维护微信登录、设备目录和短期连接授权，不传输视频。以下配置对应 2026-12-08 原生 HTTPS 账号桥开发修订；正式微信服务部署及扫码尚未验收。没有配置账号服务的安装仍支持原有的地址与 PIN 配对。
 
 ## 部署
 
 1. 在微信开放平台准备具有登录权限的网站应用，登记 HTTPS 回调域名。两端通过同一个 AppID 和同一设备目录识别登录的微信账号；不需要读取昵称、朋友圈或通讯录。
 2. 在服务端准备支持 `node:sqlite` 的 Node.js（本次使用 26.13.1）。运行用户应当能写入一个私有数据目录。配置 `FARLOOM_ACCOUNT_DB`（SQLite 文件绝对路径）、`FARLOOM_ACCOUNT_ORIGIN`（站点 HTTPS 源，无末尾斜线）、`WECHAT_APP_ID` 和 `WECHAT_APP_SECRET`。AppSecret 只放在服务端受保护的运行环境，不能进入客户端配置、日志或版本库。
 3. 用普通用户运行 `node account/server.mjs`。默认监听 `127.0.0.1:8789`，可用 `PORT` 修改。HTTPS 反向代理仅转发 `/v1/` 和 `/oauth/wechat/callback`。关闭回调查询参数、请求体、认证头的日志；服务不依赖客户端可伪造的转发头。持久化数据库及其 WAL，公网部署应在入口按真实来源限流。
-4. 在两台电脑的 `/etc/farloom/account.json` 配置同一服务，例如 `{"origin":"https://account.example.org"}`，重新打开远岚。公共证书使用系统 CA；私有部署可在配置中明确提供 `caCertificate`。本仓库不提供已上线的官方账号地址。只有服务端需要 Node.js。
+4. 在两台电脑分别准备原生 provider 配置，例如 `{"origin":"https://account.example.org","providerKind":"wechat"}`。当前 Rust 桥仅从启动环境变量 `FARLOOM_ACCOUNT_PROVIDER_CONFIG` 指向的绝对路径读取它，不自动读取 `/etc/farloom/account.json`。配置必须是当前用户或 root 所有、仅所有者可访问的普通文件（例如权限 `0600`），不能是符号链接或多重硬链接，大小不超过 32768 字节。`origin` 必须是没有路径、末尾斜线、用户信息、查询或片段的 HTTPS 源；只接受 `origin`、`providerKind`、`caCertificate` 三个字段。
+5. 退出客户端后，以配置路径启动，例如 `FARLOOM_ACCOUNT_PROVIDER_CONFIG="$HOME/.config/farloom/provider.json" farloom`。此命令假定该私有文件已按上述契约配置；仅创建文件不会登录。`providerKind` 必须明确为 `wechat`（正式服务）或 `private`（隔离身份验证）；公共证书使用系统 CA，私有部署可提供 PEM 格式的公共 CA 证书字符串 `caCertificate`，不能含私钥。正式服务还必须通过真实能力握手、扫码回调及登录轮询。本仓库不提供已上线的官方账号地址；只有服务端需要 Node.js。
 
 微信官方文档：[网站应用微信登录](https://developers.weixin.qq.com/doc/oplatform/Website_App/WeChat_Login/Wechat_Login.html)。扫码使用微信自己的 `qrconnect` 页面；回调由服务端向微信交换 `code`、核对授权范围和 OpenID。回调 state 和桌面领取登录结果的凭据不同，均限时且一次性。
 
@@ -23,3 +24,9 @@
 - **网络可达性独立：** 服务不打通无可达路由的地址，也不提供 NAT 穿透或媒体中继。媒体实际走可达的地址或已有私网路径；本仓库没有已上线的官方账号或公网中继实例。
 
 `node --test account/directory.test.mjs` 验证账号边界、登录过的设备、临时和永久授权码、失联和撤销。实体联调使用[私有验证入口](../lab/account-physical.mjs)，只替换第三方身份确认，测试入口不得部署到生产，也不能当作正式微信扫码验收。
+
+## 本机注册身份与恢复
+
+原生桥仅在真实登录确认后，把设备注册信息写入本机配置目录的 `account-identity.json`；同目录的 `account-identity.lock` 防止并发替换。注册凭据属于秘密，不得放入截图、诊断附件或源码，也不能在两台电脑之间复制。账号登录会话、连接 grant 和永久授权码不由此文件持久化。退出登录保留本机设备注册，重开仍需重新登录；既有手动 PIN 配对文件不由账号桥迁移。
+
+身份按 `providerKind:HTTPS-origin` 绑定服务，桥会拒绝不同服务范围、非法所有权或权限、链接及并发替换。切换 provider 或恢复备份前应退出应用，私下保留该端自己的配置备份，并将旧注册身份单独留存；不要修改内容来绕过检查，也不要把私有测试注册带入正式服务。新服务重新注册可能产生新的设备 ID，旧目录项须由用户明确移除。安装 helper 不负责提供账号服务或完成这项服务迁移。

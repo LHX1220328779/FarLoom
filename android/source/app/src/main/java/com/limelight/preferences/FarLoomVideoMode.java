@@ -2,7 +2,6 @@ package com.limelight.preferences;
 
 /** Resolution, frame rate and bitrate are independent requests in every video picker. */
 public enum FarLoomVideoMode {
-    HD("720P", 1280, 720),
     FULL_HD("1080P", 1920, 1080),
     QHD("2K", 2560, 1440),
     UHD("4K", 3840, 2160);
@@ -28,6 +27,11 @@ public enum FarLoomVideoMode {
     public static String nameOf(int width, int height) {
         FarLoomVideoMode mode = match(width, height);
         return mode == null ? width + " × " + height : mode.title;
+    }
+
+    public static void requireSupported(int width, int height) {
+        if (match(width, height) == null) throw new IllegalArgumentException(
+                "此分辨率不再支持。请在画质设置选择 1080P、2K 或 4K，确认应用后重新连接。");
     }
 
     public static int[] rates() { return RATES.clone(); }

@@ -91,6 +91,8 @@ static SOCKET ctlSock = INVALID_SOCKET;
 static ENetHost* client;
 static ENetPeer* peer;
 static PLT_MUTEX enetMutex;
+static uint64_t transportFeedbackEpoch;
+static TFB_RTT_STATE transportRtt;
 static bool usePeriodicPing;
 
 static PLT_THREAD lossStatsThread;
@@ -299,6 +301,7 @@ static bool supportsIdrFrameRequest;
 
 // Initializes the control stream
 int initializeControlStream(void) {
+    transportFeedbackEpoch = TfbBeginConnection(AppVersionQuad[0] >= 5);
     stopping = false;
     PltCreateEvent(&idrFrameRequiredEvent);
     LbqInitializeLinkedBlockingQueue(&referenceFrameControlQueue, 20);
@@ -372,6 +375,7 @@ static void freeBasicLbqList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
 
 // Cleans up control stream
 void destroyControlStream(void) {
+    TfbEndConnection(transportFeedbackEpoch);
     LC_ASSERT(stopping);
     PltDestroyCryptoContext(encryptionCtx);
     PltDestroyCryptoContext(decryptionCtx);
@@ -1641,6 +1645,7 @@ static void requestIdrFrameFunc(void* context) {
 
 // Stops the control stream
 int stopControlStream(void) {
+    TfbEndConnection(transportFeedbackEpoch);
     stopping = true;
     LbqSignalQueueShutdown(&referenceFrameControlQueue);
     LbqSignalQueueShutdown(&frameFecStatusQueue);
@@ -1777,6 +1782,7 @@ int startControlStream(void) {
         }
 
         client->intercept = ignoreDisconnectIntercept;
+        TfbAttachEnetRtt(client, &transportRtt);
 
         // Enable high priority QoS marking on control stream traffic
         //

@@ -101,10 +101,18 @@ fn read_file(dir: &File, name: &str) -> Result<Option<Vec<u8>>> {
         m.is_file()
             && m.uid() == unsafe { libc::getuid() }
             && m.nlink() == 1
-            && m.mode() & 0o077 == 0
+            && m.mode() & 0o022 == 0
             && m.len() <= LIMIT as u64,
         "客户端身份文件权限、类型或大小异常，未覆盖",
     )?;
+    // Qt's old QSettings writer commonly left a 0644 file. Tighten only a
+    // verified, owned, single-link inode; never replace an identity to recover.
+    if m.mode() & 0o077 != 0 {
+        check(
+            unsafe { libc::fchmod(file.as_raw_fd(), m.mode() & 0o700) } == 0,
+            "无法收紧旧客户端身份权限；请将该身份文件权限设为仅本人可读写后重试",
+        )?;
+    }
     let mut bytes = Vec::new();
     file.take((LIMIT + 1) as u64)
         .read_to_end(&mut bytes)
@@ -680,6 +688,31 @@ pub(crate) fn temp() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_readable_identity_is_secured_without_replacing_any_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp();
+        directory(&root.join(ORG), true).unwrap();
+        let path = root.join(ORG).join(FILE);
+        let identity = Identity::generate().unwrap();
+        let mut ini = Ini::parse(b"[General]\nfuture_option=keep exactly\n").unwrap();
+        ini.set("General", "certificate", encode_bytes(&identity.certificate));
+        ini.set("General", "key", encode_bytes(&identity.key.0));
+        ini.set("General", "uniqueid", encode(&identity.unique_id));
+        let bytes = ini.serialize();
+        fs::write(&path, &bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        let loaded = Settings::load(&root).unwrap();
+        assert_eq!(loaded.identity(false).unwrap().certificate, identity.certificate);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), before.ino());
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(Settings::load(&root).is_err());
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o664);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn qsettings_bytes_arrays_and_unknown_lines_survive() {
         let raw=b"; keep exact\n[General]\ncertificate=\"@ByteArray(-----BEGIN CERTIFICATE-----\\nTEST\\n-----END CERTIFICATE-----\\n)\"\nfuture=opaque, values\n[hosts]\nsize=1\n1\\uuid=old-id\n1\\opaque=leave-this-alone\n";

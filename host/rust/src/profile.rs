@@ -60,9 +60,15 @@ fn private_dir(dir: File) -> Result<File> {
     ensure(
         metadata.is_dir()
             && metadata.uid() == unsafe { libc::getuid() }
-            && metadata.mode() & 0o077 == 0,
+            && metadata.mode() & 0o022 == 0,
         "本机配置目录必须仅属于当前用户",
     )?;
+    if metadata.mode() & 0o077 != 0 {
+        ensure(
+            unsafe { libc::fchmod(dir.as_raw_fd(), metadata.mode() & 0o700) } == 0,
+            "无法收紧旧本机配置目录权限，请将该目录设为仅本人可访问后重试",
+        )?;
+    }
     Ok(dir)
 }
 fn read(dir: &File, name: &str, limit: usize, public_cert: bool) -> Result<Vec<u8>> {
@@ -72,10 +78,16 @@ fn read(dir: &File, name: &str, limit: usize, public_cert: bool) -> Result<Vec<u
         m.is_file()
             && m.uid() == unsafe { libc::getuid() }
             && m.nlink() == 1
-            && m.mode() & if public_cert { 0o033 } else { 0o077 } == 0
+            && m.mode() & 0o022 == 0
             && m.len() <= limit as u64,
         "本机配置权限、类型或大小异常，未读取或覆盖",
     )?;
+    if !public_cert && m.mode() & 0o077 != 0 {
+        ensure(
+            unsafe { libc::fchmod(file.as_raw_fd(), m.mode() & 0o700) } == 0,
+            "无法收紧旧本机身份文件权限，请将该文件设为仅本人可读写后重试",
+        )?;
+    }
     let mut bytes = Vec::new();
     file.take((limit + 1) as u64)
         .read_to_end(&mut bytes)
@@ -136,9 +148,12 @@ impl Profile {
             m.is_file()
                 && m.nlink() == 1
                 && m.uid() == unsafe { libc::getuid() }
-                && m.mode() & 0o077 == 0,
+                && m.mode() & 0o022 == 0,
             "本机所有权锁异常",
         )?;
+        if m.mode() & 0o077 != 0 {
+            ensure(unsafe { libc::fchmod(lock.as_raw_fd(), 0o600) } == 0, "无法收紧旧本机所有权锁权限")?;
+        }
         ensure(
             unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
             "另一个窗口正在管理本机服务，未接管或停止",
@@ -447,6 +462,24 @@ pub(crate) fn temp_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_owned_readable_profile_keeps_identity_and_rejects_shared_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("access-network"), b"tailnet\n").unwrap();
+        fs::set_permissions(dir.join("access-network"), fs::Permissions::from_mode(0o644)).unwrap();
+        let profile = Profile::open(&dir).unwrap();
+        assert_eq!(profile.preferred_network().unwrap(), "tailnet");
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(dir.join("access-network")).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(dir.join("access-network")).unwrap(), b"tailnet\n");
+        drop(profile);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(Profile::open(&dir).is_err());
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o775);
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn preserves_unknown_config_identity_and_rejects_lost_capture() {
         let dir = temp_dir();

@@ -1,0 +1,409 @@
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -1,7 +1,8 @@
+ NAME = avcodec
+ DESC = FFmpeg codec library
+ 
+-HEADERS = ac3_parser.h                                                  \
++HEADERS = farloom_bitrate.h                                              \
++          ac3_parser.h                                                  \
+           adts_parser.h                                                 \
+           avcodec.h                                                     \
+           avdct.h                                                       \
+--- /dev/null
++++ b/libavcodec/farloom_bitrate.h
+@@ -0,0 +1,42 @@
++/* FarLoom local API v1, for pinned FFmpeg bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa.
++ * GPL-3.0-or-later. No AVCodecContext or private NVENC layout is exported.
++ * All calls must be serialized with encode/flush/close on the codec owner thread.
++ * A successful driver return confirms an accepted target, never measured bitrate.
++ */
++#ifndef AVCODEC_FARLOOM_BITRATE_H
++#define AVCODEC_FARLOOM_BITRATE_H
++#include <stdint.h>
++#define AV_FARLOOM_BITRATE_API 1
++struct AVCodecContext;
++enum AVFarLoomBitrateState {
++    AV_FL_BITRATE_UNKNOWN = 0,
++    AV_FL_BITRATE_APPLIED = 1,
++    AV_FL_BITRATE_REJECTED = 2,
++    AV_FL_BITRATE_UNSUPPORTED = 3
++};
++enum AVFarLoomBitrateReason {
++    AV_FL_REASON_NONE = 0,
++    AV_FL_REASON_BACKEND = 1,
++    AV_FL_REASON_NOT_INITIALIZED = 2,
++    AV_FL_REASON_CONSTQP = 3,
++    AV_FL_REASON_NO_DYNAMIC = 4,
++    AV_FL_REASON_INVALID = 5,
++    AV_FL_REASON_DRIVER = 6,
++    AV_FL_REASON_CONTEXT = 7,
++    AV_FL_REASON_UNMANAGED = 8
++};
++typedef struct AVFarLoomBitrateResult {
++    uint32_t version, size;
++    uint64_t revision, command_id;
++    int32_t state, reason, supported, actual_known;
++    int64_t actual_bps, max_bps, vbv_bits;
++    int32_t driver_status, changed;
++} AVFarLoomBitrateResult;
++/* Output is initialized even for a non-NVENC codec. Negative return is an API
++ * misuse/unknown ABI; backend outcomes are in the result, not inferred from 0. */
++int avcodec_farloom_bitrate_get(struct AVCodecContext *ctx,
++                              AVFarLoomBitrateResult *out, uint32_t size);
++int avcodec_farloom_bitrate_request(struct AVCodecContext *ctx, uint64_t command_id,
++                                  int64_t bps, int64_t max_bps, int64_t vbv_bits,
++                                  AVFarLoomBitrateResult *out, uint32_t size);
++#endif
+--- /dev/null
++++ b/libavcodec/farloom_nvenc_bitrate.h
+@@ -0,0 +1,153 @@
++/* Included only by the pinned nvenc.c. Tests compile the same functions with
++ * the same NvencContext definition and controlled NVENC/CUDA function tables.
++ * GPL-3.0-or-later. */
++#ifndef AVCODEC_FARLOOM_NVENC_BITRATE_H
++#define AVCODEC_FARLOOM_NVENC_BITRATE_H
++#include <limits.h>
++
++static void farloom_bitrate_initialized(AVCodecContext *avctx)
++{
++    NvencContext *ctx = avctx->priv_data;
++    AVFarLoomBitrateResult *r = &ctx->farloom_bitrate;
++    memset(r, 0, sizeof(*r));
++    r->version = AV_FARLOOM_BITRATE_API;
++    r->size = sizeof(*r);
++    r->revision = 1;
++    r->supported = ctx->encode_config.rcParams.rateControlMode != NV_ENC_PARAMS_RC_CONSTQP && ctx->support_dyn_bitrate > 0;
++    r->actual_known = ctx->encode_config.rcParams.rateControlMode != NV_ENC_PARAMS_RC_CONSTQP && ctx->encode_config.rcParams.averageBitRate > 0;
++    r->actual_bps = r->actual_known ? ctx->encode_config.rcParams.averageBitRate : 0;
++    r->max_bps = r->actual_known ? ctx->encode_config.rcParams.maxBitRate : 0;
++    r->vbv_bits = r->actual_known ? ctx->encode_config.rcParams.vbvBufferSize : 0;
++    r->state = r->supported ? AV_FL_BITRATE_APPLIED : AV_FL_BITRATE_UNSUPPORTED;
++    r->reason = ctx->encode_config.rcParams.rateControlMode == NV_ENC_PARAMS_RC_CONSTQP ? AV_FL_REASON_CONSTQP :
++                !r->supported ? AV_FL_REASON_NO_DYNAMIC : AV_FL_REASON_NONE;
++}
++
++static int farloom_bitrate_context(AVCodecContext *avctx)
++{
++    return avctx && avctx->codec && avctx->priv_data &&
++        (!strcmp(avctx->codec->name, "h264_nvenc") ||
++         !strcmp(avctx->codec->name, "hevc_nvenc") ||
++         !strcmp(avctx->codec->name, "av1_nvenc"));
++}
++
++int avcodec_farloom_bitrate_get(AVCodecContext *avctx, AVFarLoomBitrateResult *out, uint32_t size)
++{
++    if (!out || size != sizeof(*out)) return AVERROR(EINVAL);
++    memset(out, 0, sizeof(*out));
++    out->version = AV_FARLOOM_BITRATE_API;
++    out->size = sizeof(*out);
++    out->state = AV_FL_BITRATE_UNSUPPORTED;
++    out->reason = AV_FL_REASON_BACKEND;
++    if (farloom_bitrate_context(avctx)) {
++        NvencContext *ctx = avctx->priv_data;
++        if (ctx->farloom_bitrate.version) *out = ctx->farloom_bitrate;
++        else {
++            out->state = AV_FL_BITRATE_UNKNOWN;
++            out->reason = AV_FL_REASON_NOT_INITIALIZED;
++        }
++    }
++    return 0;
++}
++
++static void farloom_bitrate_unknown(NvencContext *ctx, int reason, int status)
++{
++    AVFarLoomBitrateResult *r = &ctx->farloom_bitrate;
++    r->state = AV_FL_BITRATE_UNKNOWN;
++    r->reason = reason;
++    r->actual_known = 0;
++    r->actual_bps = r->max_bps = r->vbv_bits = 0;
++    r->driver_status = status;
++    r->changed = 0;
++}
++
++int avcodec_farloom_bitrate_request(AVCodecContext *avctx, uint64_t command_id,
++                                  int64_t bps, int64_t max_bps, int64_t vbv_bits,
++                                  AVFarLoomBitrateResult *out, uint32_t size)
++{
++    NvencContext *ctx;
++    AVFarLoomBitrateResult *r;
++    NV_ENC_CONFIG candidate;
++    NV_ENC_RECONFIGURE_PARAMS params = { 0 };
++    NVENCSTATUS status;
++    int err;
++    if (avcodec_farloom_bitrate_get(avctx, out, size) < 0) return AVERROR(EINVAL);
++    if (!farloom_bitrate_context(avctx)) return 0;
++    ctx = avctx->priv_data;
++    r = &ctx->farloom_bitrate;
++    if (!r->version || !ctx->nvencoder) return 0;
++    if (!command_id || command_id <= r->command_id || r->revision == UINT64_MAX) {
++        /* Do not replace a newer result with an old command's rejection. */
++        out->state = AV_FL_BITRATE_REJECTED;
++        out->reason = AV_FL_REASON_INVALID;
++        out->command_id = command_id;
++        return 0;
++    }
++    ++r->revision;
++    r->command_id = command_id;
++    r->changed = 0;
++    r->driver_status = 0;
++    if (!r->supported) {
++        r->state = AV_FL_BITRATE_UNSUPPORTED;
++        goto done;
++    }
++    if (bps <= 0 || bps > UINT32_MAX || max_bps < bps || max_bps > UINT32_MAX ||
++        vbv_bits < 0 || vbv_bits > INT_MAX) {
++        r->state = AV_FL_BITRATE_REJECTED;
++        r->reason = AV_FL_REASON_INVALID;
++        goto done;
++    }
++    /* An uncertain encoder cannot be rehabilitated by assigning a field or
++     * submitting a successful frame. The owner must stop/recreate it. */
++    if (!r->actual_known) {
++        farloom_bitrate_unknown(ctx, AV_FL_REASON_DRIVER, 0);
++        goto done;
++    }
++    if (bps == r->actual_bps && max_bps == r->max_bps && vbv_bits == r->vbv_bits) {
++        r->state = AV_FL_BITRATE_APPLIED;
++        r->reason = AV_FL_REASON_NONE;
++        goto done;
++    }
++    candidate = ctx->encode_config;
++    candidate.rcParams.averageBitRate = bps;
++    candidate.rcParams.maxBitRate = max_bps;
++    candidate.rcParams.vbvBufferSize = vbv_bits;
++    params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
++    params.reInitEncodeParams = ctx->init_encode_params;
++    params.reInitEncodeParams.encodeConfig = &candidate;
++    params.resetEncoder = 1;
++    params.forceIDR = 1;
++    err = nvenc_push_context(avctx);
++    if (err < 0) {
++        /* Driver was not called. The old accepted target remains proven. */
++        r->state = AV_FL_BITRATE_REJECTED;
++        r->reason = AV_FL_REASON_CONTEXT;
++        r->driver_status = err;
++        goto done;
++    }
++    status = ctx->nvenc_dload_funcs.nvenc_funcs.nvEncReconfigureEncoder(ctx->nvencoder, &params);
++    err = nvenc_pop_context(avctx);
++    if (status != NV_ENC_SUCCESS || err < 0) {
++        /* No general rollback guarantee exists for a failed NVENC call. */
++        farloom_bitrate_unknown(ctx, status != NV_ENC_SUCCESS ? AV_FL_REASON_DRIVER : AV_FL_REASON_CONTEXT,
++                               status != NV_ENC_SUCCESS ? (int)status : err);
++        goto done;
++    }
++    ctx->encode_config = candidate;
++    ctx->init_encode_params.encodeConfig = &ctx->encode_config;
++    avctx->bit_rate = bps;
++    avctx->rc_max_rate = max_bps;
++    if (avctx->rc_min_rate > 0) avctx->rc_min_rate = bps;
++    avctx->rc_buffer_size = vbv_bits;
++    r->state = AV_FL_BITRATE_APPLIED;
++    r->reason = AV_FL_REASON_NONE;
++    r->actual_known = 1;
++    r->actual_bps = candidate.rcParams.averageBitRate;
++    r->max_bps = candidate.rcParams.maxBitRate;
++    r->vbv_bits = candidate.rcParams.vbvBufferSize;
++    r->changed = 1;
++done:
++    *out = *r;
++    return 0;
++}
++#endif
+--- a/libavcodec/nvenc.c
++++ b/libavcodec/nvenc.c
+@@ -346,6 +346,8 @@
+     return CHECK_CU(dl_fn->cuda_dl->cuCtxPopCurrent(&dummy));
+ }
+ 
++#include "farloom_nvenc_bitrate.h"
++
+ static av_cold int nvenc_open_session(AVCodecContext *avctx)
+ {
+     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS params = { 0 };
+@@ -1832,6 +1834,8 @@
+     res = nvenc_pop_context(avctx);
+     if (res < 0)
+         return res;
++
++    farloom_bitrate_initialized(avctx);
+ 
+     if (ctx->encode_config.frameIntervalP > 1)
+         avctx->has_b_frames = 2;
+@@ -2816,6 +2820,7 @@
+     NVENCSTATUS ret;
+ 
+     NV_ENC_RECONFIGURE_PARAMS params = { 0 };
++    NV_ENC_CONFIG candidate = ctx->encode_config;
+     int needs_reconfig = 0;
+     int needs_encode_config = 0;
+     int reconfig_bitrate = 0, reconfig_dar = 0;
+@@ -2823,6 +2828,7 @@
+ 
+     params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+     params.reInitEncodeParams = ctx->init_encode_params;
++    params.reInitEncodeParams.encodeConfig = &candidate;
+ 
+     compute_dar(avctx, &dw, &dh);
+     if (dw != ctx->init_encode_params.darWidth || dh != ctx->init_encode_params.darHeight) {
+@@ -2882,6 +2888,9 @@
+         params.reInitEncodeParams.encodeConfig = NULL;
+ 
+     if (needs_reconfig) {
++        /* Out-of-band reconfiguration has no matching FarLoom command. */
++        if (ctx->farloom_bitrate.revision != UINT64_MAX) ++ctx->farloom_bitrate.revision;
++        farloom_bitrate_unknown(ctx, AV_FL_REASON_UNMANAGED, 0);
+         ret = p_nvenc->nvEncReconfigureEncoder(ctx->nvencoder, &params);
+         if (ret != NV_ENC_SUCCESS) {
+             nvenc_print_error(avctx, ret, "failed to reconfigure nvenc");
+--- a/libavcodec/nvenc.h
++++ b/libavcodec/nvenc.h
+@@ -39,6 +39,7 @@
+ #include "hwconfig.h"
+ 
+ #include "avcodec.h"
++#include "farloom_bitrate.h"
+ 
+ #define MAX_REGISTERED_FRAMES 64
+ 
+@@ -235,6 +236,7 @@
+     enum AVPixelFormat data_pix_fmt;
+ 
+     int support_dyn_bitrate;
++    AVFarLoomBitrateResult farloom_bitrate;
+ 
+     void *nvencoder;
+ 
+@@ -313,6 +315,7 @@
+     size_t preset;
+     size_t profile;
+     size_t display_sei_sent;
++    size_t farloom_bitrate;
+ } NvencContextABI;
+ 
+ static inline NvencContextABI nvenc_context_abi(void)
+@@ -330,6 +333,7 @@
+         .preset             = offsetof(NvencContext, preset),
+         .profile            = offsetof(NvencContext, profile),
+         .display_sei_sent   = offsetof(NvencContext, display_sei_sent),
++        .farloom_bitrate = offsetof(NvencContext, farloom_bitrate),
+     };
+ }
+ 
+@@ -348,7 +352,8 @@
+            actual.nvencoder          == expected->nvencoder &&
+            actual.preset             == expected->preset &&
+            actual.profile            == expected->profile &&
+-           actual.display_sei_sent   == expected->display_sei_sent;
++           actual.display_sei_sent   == expected->display_sei_sent &&
++           actual.farloom_bitrate == expected->farloom_bitrate;
+ }
+ 
+ int ff_nvenc_encode_init(AVCodecContext *avctx);
+--- a/libavcodec/nvenc_1100.c
++++ b/libavcodec/nvenc_1100.c
+@@ -11,6 +11,9 @@
+ #define ff_nvenc_pix_fmts        ff_nvenc_pix_fmts_1100
+ #define ff_nvenc_hw_configs      ff_nvenc_hw_configs_1100
+ 
++#define avcodec_farloom_bitrate_get avcodec_farloom_bitrate_get_1100
++#define avcodec_farloom_bitrate_request avcodec_farloom_bitrate_request_1100
++
+ #include "nvenc.c"
+ 
+ int ff_nvenc_context_abi_matches_1100(const NvencContextABI *expected);
+--- a/libavcodec/nvenc_1200.c
++++ b/libavcodec/nvenc_1200.c
+@@ -5,6 +5,9 @@
+ #define ff_nvenc_encode_flush    ff_nvenc_encode_flush_1200
+ #define ff_nvenc_pix_fmts        ff_nvenc_pix_fmts_1200
+ #define ff_nvenc_hw_configs      ff_nvenc_hw_configs_1200
++
++#define avcodec_farloom_bitrate_get avcodec_farloom_bitrate_get_1200
++#define avcodec_farloom_bitrate_request avcodec_farloom_bitrate_request_1200
+ 
+ #include "nvenc.c"
+ 
+--- a/libavcodec/nvenc_1300.c
++++ b/libavcodec/nvenc_1300.c
+@@ -5,6 +5,9 @@
+ #define ff_nvenc_encode_flush    ff_nvenc_encode_flush_1300
+ #define ff_nvenc_pix_fmts        ff_nvenc_pix_fmts_1300
+ #define ff_nvenc_hw_configs      ff_nvenc_hw_configs_1300
++
++#define avcodec_farloom_bitrate_get avcodec_farloom_bitrate_get_1300
++#define avcodec_farloom_bitrate_request avcodec_farloom_bitrate_request_1300
+ 
+ #include "nvenc.c"
+ 
+--- a/libavcodec/nvenc_1310.c
++++ b/libavcodec/nvenc_1310.c
+@@ -4,4 +4,7 @@
+ #define ff_nvenc_receive_packet  ff_nvenc_receive_packet_1310
+ #define ff_nvenc_encode_flush    ff_nvenc_encode_flush_1310
+ 
++#define avcodec_farloom_bitrate_get avcodec_farloom_bitrate_get_1310
++#define avcodec_farloom_bitrate_request avcodec_farloom_bitrate_request_1310
++
+ #include "nvenc.c"
+--- a/libavcodec/nvenc_dispatch.c
++++ b/libavcodec/nvenc_dispatch.c
+@@ -219,3 +219,57 @@
+         break;
+     }
+ }
++
++/* Versioned confirmation dispatch uses the same selected SDK as encode. */
++int avcodec_farloom_bitrate_get_1100(AVCodecContext *, AVFarLoomBitrateResult *, uint32_t);
++int avcodec_farloom_bitrate_request_1100(AVCodecContext *, uint64_t, int64_t, int64_t, int64_t, AVFarLoomBitrateResult *, uint32_t);
++int avcodec_farloom_bitrate_get_1200(AVCodecContext *, AVFarLoomBitrateResult *, uint32_t);
++int avcodec_farloom_bitrate_request_1200(AVCodecContext *, uint64_t, int64_t, int64_t, int64_t, AVFarLoomBitrateResult *, uint32_t);
++int avcodec_farloom_bitrate_get_1300(AVCodecContext *, AVFarLoomBitrateResult *, uint32_t);
++int avcodec_farloom_bitrate_request_1300(AVCodecContext *, uint64_t, int64_t, int64_t, int64_t, AVFarLoomBitrateResult *, uint32_t);
++int avcodec_farloom_bitrate_get_1310(AVCodecContext *, AVFarLoomBitrateResult *, uint32_t);
++int avcodec_farloom_bitrate_request_1310(AVCodecContext *, uint64_t, int64_t, int64_t, int64_t, AVFarLoomBitrateResult *, uint32_t);
++
++int avcodec_farloom_bitrate_get(AVCodecContext *avctx, AVFarLoomBitrateResult *out, uint32_t size)
++{
++    NvencContext *ctx;
++    if (!out || size != sizeof(*out)) return AVERROR(EINVAL);
++    memset(out, 0, sizeof(*out));
++    out->version = 1;
++    out->size = sizeof(*out);
++    out->state = AV_FL_BITRATE_UNSUPPORTED;
++    out->reason = AV_FL_REASON_BACKEND;
++    if (!avctx || !avctx->codec || !avctx->priv_data ||
++        (strcmp(avctx->codec->name, "h264_nvenc") && strcmp(avctx->codec->name, "hevc_nvenc") && strcmp(avctx->codec->name, "av1_nvenc"))) return 0;
++    ctx = avctx->priv_data;
++    if (!nvenc_sdk_context_abi_matches(ctx->selected_sdk)) return 0;
++    switch (ctx->selected_sdk) {
++    case NVENC_SDK_1100: return avcodec_farloom_bitrate_get_1100(avctx, out, size);
++    case NVENC_SDK_1200: return avcodec_farloom_bitrate_get_1200(avctx, out, size);
++    case NVENC_SDK_1300: return avcodec_farloom_bitrate_get_1300(avctx, out, size);
++    case NVENC_SDK_1310: return avcodec_farloom_bitrate_get_1310(avctx, out, size);
++    default: return 0;
++    }
++}
++
++int avcodec_farloom_bitrate_request(AVCodecContext *avctx, uint64_t command, int64_t bps, int64_t max_bps, int64_t vbv, AVFarLoomBitrateResult *out, uint32_t size)
++{
++    NvencContext *ctx;
++    if (!out || size != sizeof(*out)) return AVERROR(EINVAL);
++    memset(out, 0, sizeof(*out));
++    out->version = 1;
++    out->size = sizeof(*out);
++    out->state = AV_FL_BITRATE_UNSUPPORTED;
++    out->reason = AV_FL_REASON_BACKEND;
++    if (!avctx || !avctx->codec || !avctx->priv_data ||
++        (strcmp(avctx->codec->name, "h264_nvenc") && strcmp(avctx->codec->name, "hevc_nvenc") && strcmp(avctx->codec->name, "av1_nvenc"))) return 0;
++    ctx = avctx->priv_data;
++    if (!nvenc_sdk_context_abi_matches(ctx->selected_sdk)) return 0;
++    switch (ctx->selected_sdk) {
++    case NVENC_SDK_1100: return avcodec_farloom_bitrate_request_1100(avctx, command, bps, max_bps, vbv, out, size);
++    case NVENC_SDK_1200: return avcodec_farloom_bitrate_request_1200(avctx, command, bps, max_bps, vbv, out, size);
++    case NVENC_SDK_1300: return avcodec_farloom_bitrate_request_1300(avctx, command, bps, max_bps, vbv, out, size);
++    case NVENC_SDK_1310: return avcodec_farloom_bitrate_request_1310(avctx, command, bps, max_bps, vbv, out, size);
++    default: return 0;
++    }
++}

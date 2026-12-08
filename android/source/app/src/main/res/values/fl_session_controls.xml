@@ -20,7 +20,10 @@
     <string name="fls_hdr_display">当前手机屏幕不支持 HDR10。请返回设备主页关闭 HDR 后再连接。</string>
     <string name="fls_hdr_decoder">当前选择无法播放 HDR10。请返回设备主页选择受支持的编码，或关闭 HDR 后再连接。</string>
     <string name="fls_hdr_host">被控电脑不支持所选的 HDR 画面。请返回设备主页调整画质后再连接。</string>
-    <string name="fls_resolution_host">被控电脑不支持所选的分辨率。请返回设备主页调整分辨率后再连接。</string>
+    <string name="fls_resolution_host">被控电脑不支持所选的分辨率。请返回画质设置改选受支持的 1080P、2K 或 4K 并应用后再连接，不会自动降档。</string>
+    <string name="fls_resolution_selection_required">此分辨率不再支持。请返回「画质与设置」，选择 1080P、2K 或 4K 并确认应用后重新连接；帧率和码率保持原值。</string>
+    <string name="fls_resolution_device">当前设备未确认支持所选分辨率与帧率。请返回画质设置选择受支持的 1080P、2K 或 4K 并应用；设备无法支持 1080P 时不能连接，不会自动降档。</string>
+    <string name="fls_resolution_mismatch">实际视频尺寸与所选分辨率不一致，已停止连接。请核对被控端能力后重试，不会拉伸或降档继续。</string>
     <string name="fls_pip_unavailable">系统暂时无法打开小窗，请检查这款应用的小窗权限后重试。</string>
     <string name="fls_key_left">向左移动光标</string>
     <string name="fls_key_up">向上移动光标</string>

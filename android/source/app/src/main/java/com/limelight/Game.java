@@ -467,6 +467,12 @@ public class Game extends FarLoomActivity implements SurfaceHolder.Callback,
             });
         }
 
+        // Keep historical selections visible, but never start their media session.
+        if (com.limelight.preferences.FarLoomVideoMode.match(prefConfig.width, prefConfig.height) == null) {
+            rejectStreamRequest(getString(R.string.fls_resolution_selection_required));
+            return;
+        }
+
         // Warn the user if they're on a metered connection
         ConnectivityManager connMgr = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         if (connMgr.isActiveNetworkMetered()) {
@@ -562,6 +568,12 @@ public class Game extends FarLoomActivity implements SurfaceHolder.Callback,
         // Check if the user has enabled performance stats overlay
         if (prefConfig.enablePerfOverlay) {
             performanceOverlayView.setVisibility(View.VISIBLE);
+        }
+
+        if (!MediaCodecDecoderRenderer.supportsRequestedResolution(prefConfig.videoFormat, willStreamHdr,
+                prefConfig.width, prefConfig.height, prefConfig.fps)) {
+            rejectStreamRequest(getString(R.string.fls_resolution_device));
+            return;
         }
 
         decoderRenderer = new MediaCodecDecoderRenderer(
@@ -4330,6 +4342,13 @@ public class Game extends FarLoomActivity implements SurfaceHolder.Callback,
         FarLoomEventLog.record("stream", "video_size", "width_" + width + "_height_" + height);
         runOnUiThread(() -> {
             if (stopRequested || isFinishing() || isDestroyed()) return;
+            if (!com.limelight.nvstream.FarLoomVideoContract.matchesRequestedSize(
+                    prefConfig.width, prefConfig.height, width, height)) {
+                displayedFailureDialog = true;
+                stopConnection();
+                rejectStreamRequest(getString(R.string.fls_resolution_mismatch));
+                return;
+            }
             if (streamView.setVideoSize(width, height)) {
                 hideSessionKeyboard();
                 inputViewport.forgetTarget();

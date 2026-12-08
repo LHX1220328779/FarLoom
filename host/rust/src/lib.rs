@@ -3,6 +3,8 @@
 //! sole worker thread owns the child, profile lock and all bounded TLS I/O.
 #![cfg(target_os = "linux")]
 
+mod account;
+pub use account::AccountHost;
 mod api;
 mod files;
 pub use files::FileTicket;
@@ -33,6 +35,7 @@ fn ensure(condition: bool, message: &str) -> Result<()> {
 }
 
 struct View {
+    account_identity: Option<Value>,
     phase: &'static str,
     owned: bool,
     busy: bool,
@@ -56,6 +59,7 @@ struct View {
 impl View {
     fn new() -> Self {
         Self {
+            account_identity: None,
             phase: "stopped",
             owned: false,
             busy: false,
@@ -83,8 +87,8 @@ impl View {
             "network":self.network,"page":self.page,"approving":self.approving,"confirmExit":self.confirm_exit,
             "requests":self.requests,"clients":self.clients,"phase":self.phase,"ownedPid":self.pid,"lastExit":self.last_exit,
             "generation":self.generation,"revision":self.revision,"files":self.files,"exitReady":self.exiting && !self.owned,
-            "capabilities":{"lifecycle":true,"manualPairing":true,"clientAccess":true,"revoke":true,
-                "accountLeases":false,"assistanceCodes":false,"files":true,"discovery":false,"customApps":false}})
+            "capabilities":{"lifecycle":true,"manualPairing":true,"rejectPairing":true,"clientAccess":true,"revoke":true,
+                "accountLeases":true,"assistanceCodes":true,"files":true,"discovery":false,"customApps":false}})
     }
 }
 struct Shared {
@@ -106,6 +110,7 @@ impl Shared {
     }
 }
 enum Action {
+    Account { identity: Value, certificates: Vec<String>, cancel: Arc<AtomicBool>, reply: SyncSender<Result<()>> },
     Start(String),
     Pair(u64),
     Clients(u64),
@@ -115,6 +120,7 @@ enum Action {
         alias: String,
         epoch: u64,
     },
+    Reject { target: String, epoch: u64 },
     Access {
         target: String,
         expected: bool,
@@ -168,6 +174,7 @@ impl Host {
         })
     }
     /// Safe public localHost state. No credentials, PIN, certificate or CSRF token is exposed.
+    pub fn account_bridge(&self) -> AccountHost { AccountHost { shared: self.shared.clone(), commands: self.commands.clone() } }
     pub fn snapshot(&self) -> Value {
         self.shared.view().snapshot()
     }
@@ -214,7 +221,7 @@ impl Host {
                 }
                 return Ok(());
             }
-            "host.start" | "host.pair" | "host.clients" | "host.approve" | "host.access"
+            "host.start" | "host.pair" | "host.clients" | "host.approve" | "host.reject" | "host.access"
             | "host.revoke" => {}
             _ => return Err("此本机操作尚未迁移；未调用旧服务".into()),
         }
@@ -255,6 +262,12 @@ impl Host {
                         view.requests.clear();
                         view.clients.clear();
                         Action::Clients(view.epoch)
+                    }
+                    "host.reject" => {
+                        ensure(view.page == "pair", "配对页面已改变")?;
+                        let target = field(packet, "target", 32)?;
+                        ensure(view.requests.iter().any(|r|r["id"] == target), "配对请求已过期")?;
+                        Action::Reject { target, epoch: view.epoch }
                     }
                     "host.approve" => {
                         ensure(view.page == "pair", "配对页面已改变")?;
@@ -357,6 +370,7 @@ impl Host {
         }
         self.shared.cancel.store(true, Ordering::Release);
         state.phase = "stopping";
+        state.account_identity = None;
         state.files = json!({"busy":false,"sessions":[]});
         state.busy = true;
         state.page.clear();

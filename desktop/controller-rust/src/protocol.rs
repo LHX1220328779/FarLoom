@@ -27,6 +27,7 @@ struct Session<'a, T: Transport> {
     pin: Option<Vec<u8>>,
     cancel: &'a AtomicBool,
     until: Instant,
+    account: Option<&'a crate::AccountGrant>,
 }
 impl<T: Transport> Session<'_, T> {
     fn get(&mut self, path: &str, fields: &[(&str, String)], seconds: u64) -> Result<Vec<u8>> {
@@ -39,6 +40,7 @@ impl<T: Transport> Session<'_, T> {
         extra: &str,
         seconds: u64,
     ) -> Result<Vec<u8>> {
+        if let Some(grant) = self.account { check(grant.current(), "连接授权已失效")?; }
         let mut query = wire::query(&[
             ("uniqueid", self.identity.unique_id.clone()),
             ("uuid", crypto::hex(&crypto::random::<16>()?)),
@@ -52,9 +54,10 @@ impl<T: Transport> Session<'_, T> {
         let deadline = Deadline {
             until: self
                 .until
-                .min(Instant::now() + Duration::from_secs(seconds)),
+                .min(Instant::now() + Duration::from_secs(seconds))
+                .min(self.account.map(|g|g.deadline()).unwrap_or(self.until)),
             cancelled: self.cancel,
-            also_cancelled: None,
+            also_cancelled: self.account.map(|g| g.cancelled.as_ref()),
         };
         self.transport.get(
             &self.endpoint,
@@ -108,6 +111,9 @@ pub(crate) fn inspect<T: Transport>(
     let saved = Settings::load(root)?;
     let identity = saved.identity(false)?;
     let (host, endpoint) = saved.select(record)?;
+    inspect_identity(&identity, &host, endpoint, cancel, transport, None)
+}
+fn inspect_identity<T: Transport>(identity: &Identity, host: &SavedHost, endpoint: Endpoint, cancel: &AtomicBool, transport: &mut T, account: Option<&crate::AccountGrant>) -> Result<Inspected> {
     let mut session = Session {
         transport,
         identity: &identity,
@@ -115,6 +121,7 @@ pub(crate) fn inspect<T: Transport>(
         pin: Some(host.certificate.clone()),
         cancel,
         until: Instant::now() + Duration::from_secs(65),
+        account,
     };
     let info = session.verified(&host.uuid)?;
     let apps = session.catalog(Some(&host))?;
@@ -154,6 +161,7 @@ pub(crate) fn pair<T: Transport>(
         pin: None,
         cancel,
         until: Instant::now() + Duration::from_secs(100),
+        account: None,
     };
     stage("checking_unpaired_host");
     let info = ServerInfo::parse(&session.get("serverinfo", &[], 5)?, None)?;
@@ -296,6 +304,9 @@ pub(crate) fn connect<T: Transport>(
     let saved = Settings::load(root)?;
     let identity = saved.identity(false)?;
     let (host, endpoint) = saved.select(record)?;
+    connect_identity(identity, host, endpoint, saved.sops()?, record, request, consent, caps, cancel, transport, stage, None)
+}
+fn connect_identity<T: Transport>(identity: Identity, host: SavedHost, endpoint: Endpoint, sops: bool, record: &Value, request: &RequestIdentity, consent: &ConnectConsent, caps: ViewerCaps, cancel: Arc<AtomicBool>, transport: &mut T, stage: &mut impl FnMut(&str), account: Option<&crate::AccountGrant>) -> Result<Connected> {
     let mut session = Session {
         transport,
         identity: &identity,
@@ -303,6 +314,7 @@ pub(crate) fn connect<T: Transport>(
         pin: Some(host.certificate.clone()),
         cancel: &cancel,
         until: Instant::now() + Duration::from_secs(155),
+        account,
     };
     stage("checking_authenticated_host");
     let first = session.verified(&host.uuid)?;
@@ -313,7 +325,15 @@ pub(crate) fn connect<T: Transport>(
             .any(|app| app.id == app_id && app.name == app_name),
         "应用 ID 已改名、重分配或不可用，未连接",
     )?;
-    let stream = StreamOptions::from_record(record, first.codec)?;
+    let mut stream = StreamOptions::from_record(record, first.codec)?;
+    // Old viewers have only a software decoder and reject new bootstrap keys.
+    // New viewers explicitly advertise their bounded mode selection.
+    if caps.decoder_modes.is_empty() {
+        check(matches!(stream.decoder.as_str(), "auto" | "software"), "查看器组件尚未迁移所选硬件解码模式")?;
+        stream.decoder.clear();
+    } else {
+        check(caps.decoder_modes.contains(&stream.decoder), "查看器不支持所选解码模式")?;
+    }
     let before = session.verified(&host.uuid)?;
     check(
         before.codec == first.codec && before.app_version == first.app_version,
@@ -338,7 +358,7 @@ pub(crate) fn connect<T: Transport>(
             format!("{}x{}x{}", stream.width, stream.height, stream.fps),
         ),
         ("additionalStates", "1".into()),
-        ("sops", if saved.sops()? { "1" } else { "0" }.into()),
+        ("sops", if sops { "1" } else { "0" }.into()),
         ("rikey", crypto::hex(&key)),
         ("rikeyid", i32::from_be_bytes(prefix).to_string()),
         (
@@ -372,8 +392,7 @@ pub(crate) fn connect<T: Transport>(
         })? == "1",
         "主机未确认创建本次串流",
     )?;
-    let url = response.one("sessionUrl0")?.to_owned();
-    session.endpoint.validate_rtsp(&url)?;
+    let url = session.endpoint.routed_rtsp(response.one("sessionUrl0")?)?;
     let after = session.verified(&host.uuid)?;
     check(
         after.current == app_id,
@@ -407,6 +426,19 @@ pub(crate) fn connect<T: Transport>(
         bootstrap,
         public: json!({"host":after.public(&apps),"requested":stream.public(),"rendered":false,"phase":"launch_ready"}),
     })
+}
+
+fn account_host(grant: &crate::AccountGrant) -> Result<SavedHost> {
+    check(grant.current(), "连接授权已失效")?;
+    Ok(SavedHost { uuid: grant.uuid.clone(), certificate: grant.pem.clone(), addresses: vec![grant.endpoint.clone()], prefs: Default::default() })
+}
+pub(crate) fn inspect_account<T: Transport>(grant: &crate::AccountGrant, cancel: &AtomicBool, transport: &mut T) -> Result<Inspected> {
+    inspect_identity(&grant.identity(), &account_host(grant)?, grant.endpoint.clone(), cancel, transport, Some(grant))
+}
+pub(crate) fn connect_account<T: Transport>(grant: &crate::AccountGrant, record: &Value, request: &RequestIdentity, consent: &ConnectConsent, caps: &Value, cancel: Arc<AtomicBool>, transport: &mut T, stage: &mut impl FnMut(&str)) -> Result<Connected> {
+    request.validate()?; consent.validate(request)?;
+    check(record["address"] == grant.address() && record["native_host_uuid"] == grant.host_uuid(), "授权与连接目标不一致")?;
+    connect_identity(grant.identity(), account_host(grant)?, grant.endpoint.clone(), false, record, request, consent, ViewerCaps::parse(caps)?, cancel, transport, stage, Some(grant))
 }
 
 #[cfg(test)]
@@ -630,6 +662,33 @@ mod tests {
         .unwrap();
     }
     #[test]
+    fn account_inspect_launch_pin_uuid_and_cancellation_use_memory_only() {
+        let mut fixture = Fixture::new();
+        fixture.uuid = "11223344-5566-7788-99aa-bbccddeeff00".into();
+        fixture.paired = true; // Synthetic host has acknowledged the lease.
+        let identity = crate::AccountIdentity::generate().unwrap();
+        let host = json!({"address":"127.0.0.1","uuid":fixture.uuid,
+            "pem":String::from_utf8(fixture.server.certificate.clone()).unwrap()});
+        let grant = crate::AccountGrant::new(identity.clone(), &host).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = inspect_account(&grant, &cancel, &mut fixture).unwrap();
+        assert_eq!(result.public["tls_pin_verified"], true);
+        let mut selected = record();selected["native_host_uuid"] = fixture.uuid.clone().into();
+        let connected = connect_account(&grant, &selected, &request(1),
+            &ConnectConsent::Launch { app_id:-7, app_name:"Desktop".into() },
+            &caps(),cancel.clone(),&mut fixture,&mut |_|{}).unwrap();
+        assert_eq!(connected.bootstrap.binding().host_uuid,fixture.uuid);
+        assert!(fixture.client.is_empty()); // PIN pairing operation never ran.
+        assert_eq!(fixture.launches,1);
+        grant.revoke();assert!(inspect_account(&grant,&cancel,&mut fixture).is_err());
+        let mut changed=host.clone();changed["uuid"]="11223344-5566-7788-99aa-bbccddeeff11".into();
+        let wrong_uuid=crate::AccountGrant::new(identity.clone(),&changed).unwrap();
+        assert!(inspect_account(&wrong_uuid,&cancel,&mut fixture).is_err());
+        changed=host;changed["pem"]=identity.certificate().unwrap().into();
+        let wrong_pin=crate::AccountGrant::new(identity,&changed).unwrap();
+        assert!(inspect_account(&wrong_pin,&cancel,&mut fixture).is_err());
+    }
+    #[test]
     fn complete_pair_preserves_identity_then_launch_uses_same_response_key_and_capabilities() {
         let root = crate::settings::temp();
         let mut fixture = Fixture::new();
@@ -683,6 +742,30 @@ mod tests {
         );
         assert_eq!(result.public["rendered"], false);
         assert!(!result.public.to_string().contains("remote_input"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn minimum_resolution_launch_and_bootstrap_agree_and_low_tiers_never_launch() {
+        let root=crate::settings::temp();let mut fixture=Fixture::new();seed(&root,&mut fixture);
+        for (i,(w,h)) in [(1280,720),(1600,900),(1920,1200)].into_iter().enumerate() {
+            let mut r=record();r["settings"]["width"]=w.into();r["settings"]["height"]=h.into();
+            let result=connect(&root,&r,&request(i as u64+2),&ConnectConsent::Launch{app_id:-7,app_name:"Desktop".into()},
+                &caps(),Arc::new(AtomicBool::new(false)),&mut fixture,&mut |_|{});
+            assert!(result.is_err());assert_eq!(fixture.launches,0);
+        }
+        for (i,(w,h)) in [(1920,1080),(2560,1440),(3840,2160)].into_iter().enumerate() {
+            fixture.current=0;
+            let mut r=record();r["settings"]["width"]=w.into();r["settings"]["height"]=h.into();
+            r["settings"]["fps"]=90.into();r["settings"]["bitrate_kbps"]=18500.into();
+            let result=connect(&root,&r,&request(i as u64+10),&ConnectConsent::Launch{app_id:-7,app_name:"Desktop".into()},
+                &caps(),Arc::new(AtomicBool::new(false)),&mut fixture,&mut |_|{}).unwrap();
+            let mut bytes=Vec::new();result.bootstrap.write_to(&mut bytes).unwrap();
+            let bootstrap:Value=serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(fields(&fixture.raw_launch)["mode"],format!("{w}x{h}x90"));
+            assert_eq!(bootstrap["stream"]["width"],w);assert_eq!(bootstrap["stream"]["height"],h);
+            assert_eq!(bootstrap["stream"]["fps"],90);assert_eq!(bootstrap["stream"]["bitrate_kbps"],18500);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

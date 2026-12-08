@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useId, useLayoutEffect, useRef } from 'react';
 import type { ButtonHTMLAttributes, PointerEvent, ReactNode } from 'react';
 import { animate, motion, useMotionValue } from 'motion/react';
 import { Check, ChevronRight, X } from 'lucide-react';
@@ -7,7 +7,7 @@ import type { LucideIcon } from 'lucide-react';
 export function IconButton({ icon: Icon, label, className = '', ...props }:
   ButtonHTMLAttributes<HTMLButtonElement> & { icon: LucideIcon; label: string }) {
   return <button type="button" className={`glint icon-button ${className}`} aria-label={label} title={label} {...props}>
-    <Icon size={22} strokeWidth={1.8} />
+    <Icon size={22} strokeWidth={1.8} aria-hidden="true" />
   </button>;
 }
 
@@ -42,10 +42,11 @@ export function Toggle({ title, value, onChange, icon, tone, id, disabled }:
   </label>;
 }
 
-export function Sheet({ title, dismiss, back = dismiss, blockDismiss = false, allowEscapeWhenBlocked = false, reduced, compact, children, footer, leading, label = '关闭' }:
+export function Sheet({ title, dismiss, back = dismiss, blockDismiss = false, allowEscapeWhenBlocked = false, reduced, compact, children, footer, leading, label = '关闭', returnFocus }:
   { title: string; dismiss: () => void; back?: () => void; blockDismiss?: boolean; allowEscapeWhenBlocked?: boolean; reduced: boolean; compact: boolean;
-    children: ReactNode; footer?: ReactNode; leading?: ReactNode; label?: string }) {
+    children: ReactNode; footer?: ReactNode; leading?: ReactNode; label?: string; returnFocus?: HTMLElement | null }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
   const close = useRef<HTMLButtonElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const y = useMotionValue(0);
@@ -55,13 +56,17 @@ export function Sheet({ title, dismiss, back = dismiss, blockDismiss = false, al
 
   useLayoutEffect(() => {
     const el = dialog.current!;
-    const returnTo = document.activeElement;
+    const returnTo = returnFocus ?? document.activeElement;
     el.showModal();
     (el.querySelector<HTMLElement>('[data-initial-focus]') ?? close.current ?? content.current)?.focus({ preventScroll: true });
     return () => {
       anim.current?.stop();
       el.close();
-      if (returnTo instanceof HTMLElement && returnTo.isConnected && !returnTo.hidden) returnTo.focus({ preventScroll: true });
+      // Parent controls may still be disabled during React's unmount cleanup.
+      // Restore after the commit removes that modal-only state, without a timer.
+      queueMicrotask(() => {
+        if (returnTo instanceof HTMLElement && returnTo.isConnected && !returnTo.hidden && !returnTo.matches(':disabled')) returnTo.focus({ preventScroll: true });
+      });
     };
   }, []);
 
@@ -123,7 +128,7 @@ export function Sheet({ title, dismiss, back = dismiss, blockDismiss = false, al
     action();
   }
 
-  return <dialog ref={dialog} aria-labelledby="sheet-title" className="sheet" onCancel={e => { e.preventDefault(); requestClose(back, allowEscapeWhenBlocked); }}
+  return <dialog ref={dialog} aria-labelledby={titleId} className="sheet" onCancel={e => { e.preventDefault(); requestClose(back, allowEscapeWhenBlocked); }}
     onPointerDown={e => { backdrop.current = e.target === e.currentTarget; }}
     onClick={e => { if (backdrop.current && e.target === e.currentTarget) requestClose(dismiss); }}>
     <motion.div className="sheet-card" style={{ y }}>
@@ -131,7 +136,7 @@ export function Sheet({ title, dismiss, back = dismiss, blockDismiss = false, al
         onPointerUp={e => release(e, false)} onPointerCancel={e => release(e, true)} onLostPointerCapture={e => release(e, true)}><span /></div>}
       <header className="sheet-header">
         {leading}
-        <h2 id="sheet-title">{title}</h2>
+        <h2 id={titleId}>{title}</h2>
         <button ref={close} type="button" className="icon-button close-button" title={label} aria-label={label} disabled={blockDismiss} onClick={() => requestClose(dismiss)}><X size={20} /></button>
       </header>
       <div className="sheet-scroll" ref={content} tabIndex={-1}>{children}</div>

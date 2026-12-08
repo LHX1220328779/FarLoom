@@ -52,14 +52,30 @@ fn checked_file(dir: &File, name: &str, flags: i32, mode: u32) -> Result<File, s
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 }
-fn check_private(file: &File, strict: bool) -> Result<(), String> {
-    let m = file.metadata().map_err(|_| "无法核对配置属性")?;
-    if !m.is_file()
-        || m.uid() != unsafe { libc::getuid() }
-        || m.nlink() != 1
-        || m.mode() & if strict { 0o077 } else { 0o022 } != 0
-    {
-        return Err("配置文件类型、所有者或权限异常，未读取或覆盖".into());
+fn permission_recovery(path: &Path, mode: u32, directory: bool) -> String {
+    let kind = if directory { "配置目录" } else { "配置文件" };
+    let private_mode = if directory { "700" } else { "600" };
+    // This advice is only emitted after checking ownership and object type.
+    // Quote one exact object; never suggest recursive permission changes.
+    let quoted = format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    format!("{kind}「{}」权限为 {:04o}，组或其他用户可写，已拒绝读取或覆盖。确认该对象是你的配置后，仅执行 chmod {private_mode} -- {quoted}；完成后刷新或重新打开远岚重试，原内容不会被替换。", path.display(), mode & 0o7777)
+}
+fn check_private(file: &File, strict: bool, path: &Path) -> Result<(), String> {
+    let m = file.metadata().map_err(|_| format!("无法核对配置文件「{}」的属性", path.display()))?;
+    if !m.is_file() {
+        return Err(format!("配置对象「{}」不是普通文件，未读取或覆盖；请恢复原普通配置文件后重试。", path.display()));
+    }
+    if m.uid() != unsafe { libc::getuid() } {
+        return Err(format!("配置文件「{}」不属于当前用户，未读取或覆盖；请使用原所属账户，或选择当前用户的私有配置目录。", path.display()));
+    }
+    if m.nlink() != 1 {
+        return Err(format!("配置文件「{}」存在多个硬链接，未读取或覆盖；请核对并恢复独立普通配置文件后重试。", path.display()));
+    }
+    if m.mode() & 0o022 != 0 {
+        return Err(permission_recovery(path, m.mode(), false));
+    }
+    if strict && m.mode() & 0o077 != 0 && unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        return Err(format!("无法收紧旧配置锁「{}」权限，请关闭其他窗口后重试。", path.display()));
     }
     Ok(())
 }
@@ -86,12 +102,14 @@ fn directory(path: &Path, create: bool) -> Result<Option<File>, String> {
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open("/")
         .map_err(|_| "无法打开配置目录")?;
+    let mut resolved = PathBuf::from("/");
     for part in path.components() {
         let name = match part {
             Component::RootDir => continue,
             Component::Normal(name) => name.to_str().ok_or("配置目录编码无效")?,
             _ => return Err("配置目录必须规范化".into()),
         };
+        resolved.push(name);
         match checked_file(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
             Ok(next) => dir = next,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
@@ -106,25 +124,29 @@ fn directory(path: &Path, create: bool) -> Result<Option<File>, String> {
                     .map_err(|_| "无法安全打开新设备库目录")?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("配置目录不可访问或包含符号链接".into()),
+            Err(_) => return Err(format!("配置目录「{}」不可访问、不是目录或包含符号链接，未读取或覆盖；请核对原目录后重试。", resolved.display())),
         }
     }
     let m = dir.metadata().map_err(|_| "无法核对配置目录")?;
-    if m.uid() != unsafe { libc::getuid() } || m.mode() & 0o022 != 0 {
-        return Err("配置目录所有者或权限异常".into());
+    if m.uid() != unsafe { libc::getuid() } {
+        return Err(format!("配置目录「{}」不属于当前用户，未读取或覆盖；请使用原所属账户，或选择当前用户的私有配置目录。", path.display()));
+    }
+    if m.mode() & 0o022 != 0 {
+        return Err(permission_recovery(path, m.mode(), true));
     }
     Ok(Some(dir))
 }
 
-fn read(dir: &File, name: &str, limit: u64) -> Result<Option<(Vec<u8>, Stamp)>, String> {
+fn read(dir: &File, root: &Path, name: &str, limit: u64) -> Result<Option<(Vec<u8>, Stamp)>, String> {
+    let path = root.join(name);
     let mut file = match checked_file(dir, name, libc::O_RDONLY, 0) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("无法安全读取配置文件".into()),
+        Err(_) => return Err(format!("无法安全读取配置文件「{}」，请核对访问权限及符号链接；原内容未改动。", path.display())),
     };
     // Old version-1 libraries may be 0644. Read these, but every successful
     // mutation writes 0600. Group/other write access and hardlinks are refused.
-    check_private(&file, false)?;
+    check_private(&file, false, &path)?;
     let before = stamp(&file)?;
     if before.length > limit {
         return Err("配置文件过大".into());
@@ -146,11 +168,11 @@ fn empty() -> Snapshot {
         stamp: None,
     }
 }
-fn snapshot(dir: Option<&File>) -> Result<Snapshot, String> {
+fn snapshot(dir: Option<&File>, path: &Path) -> Result<Snapshot, String> {
     let Some(dir) = dir else {
         return Ok(empty());
     };
-    let Some((bytes, stamp)) = read(dir, NAME, LIMIT)? else {
+    let Some((bytes, stamp)) = read(dir, path, NAME, LIMIT)? else {
         return Ok(empty());
     };
     let root = crate::json::object(&bytes)?;
@@ -182,14 +204,14 @@ impl Store {
         Self { directory }
     }
     pub fn load(&self) -> Result<Snapshot, String> {
-        snapshot(directory(&self.directory, false)?.as_ref())
+        snapshot(directory(&self.directory, false)?.as_ref(), &self.directory)
     }
     pub fn appearance(&self) -> Result<Value, String> {
         let mut prefs = serde_json::json!({"theme":"system","solid":false,"reduceMotion":false,"contrast":false});
         let Some(dir) = directory(&self.directory, false)? else {
             return Ok(prefs);
         };
-        let Some((bytes, _)) = read(&dir, "workbench-appearance.ini", 64 * 1024)? else {
+        let Some((bytes, _)) = read(&dir, &self.directory, "workbench-appearance.ini", 64 * 1024)? else {
             return Ok(prefs);
         };
         let text = std::str::from_utf8(&bytes).map_err(|_| "外观配置编码无效")?;
@@ -221,6 +243,56 @@ impl Store {
         Ok(prefs)
     }
 
+    pub fn save_appearance(&self, expected: &Value, prefs: &Value) -> Result<(), String> {
+        let map = prefs.as_object().ok_or("外观配置无效")?;
+        if map.len() != 4 || !matches!(prefs["theme"].as_str(), Some("system" | "light" | "dark"))
+            || ["solid", "reduceMotion", "contrast"].iter().any(|k| !prefs[*k].is_boolean()) {
+            return Err("外观配置字段无效".into());
+        }
+        let dir = directory(&self.directory, true)?.ok_or("外观配置目录缺失")?;
+        let lock = checked_file(&dir, "workbench-appearance.lock", libc::O_RDWR | libc::O_CREAT, 0o600)
+            .map_err(|_| "无法取得外观配置锁")?;
+        check_private(&lock, true, &self.directory.join("workbench-appearance.lock"))?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err("外观设置正由其他窗口更新，请重试".into()); }
+        let before = read(&dir, &self.directory, "workbench-appearance.ini", 64 * 1024)?;
+        if &self.appearance()? != expected { return Err("外观设置已由其他窗口改变，请重新打开设置".into()); }
+        let original = before.as_ref().map(|v| v.0.as_slice()).unwrap_or(b"");
+        let original = std::str::from_utf8(original).map_err(|_| "外观配置编码无效")?;
+        let settings = format!("theme={}\nsolid={}\nreduceMotion={}\ncontrast={}\n",
+            prefs["theme"].as_str().unwrap(),prefs["solid"],prefs["reduceMotion"],prefs["contrast"]);
+        let mut text = String::new();
+        let mut general = true;
+        let mut inserted = false;
+        for line in original.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                general = trimmed == "[General]";
+                if general && !inserted {
+                    text.push_str(line);
+                    if !line.ends_with('\n') { text.push('\n'); }
+                    text.push_str(&settings);
+                    inserted = true;
+                    continue;
+                }
+            }
+            let known = general && trimmed.split_once('=').is_some_and(|(key,_)| ["theme","solid","reduceMotion","contrast"].contains(&key.trim()));
+            if !known { text.push_str(line); }
+        }
+        if !inserted { text = format!("[General]\n{settings}{text}"); }
+        if text.len() > 64 * 1024 { return Err("外观配置过大，未保存".into()); }
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let name = format!(".appearance-{}-{}.tmp",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed));
+        let mut output = checked_file(&dir, &name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600).map_err(|_| "无法准备外观配置")?;
+        let mut temporary = Temporary { dir:&dir, name, renamed:false };
+        output.write_all(text.as_bytes()).and_then(|_|output.sync_all()).map_err(|_| "外观设置保存失败，原配置保留")?;
+        if read(&dir, &self.directory, "workbench-appearance.ini", 64 * 1024)? != before { return Err("外观配置在保存时改变，未覆盖".into()); }
+        if unsafe { libc::renameat(dir.as_raw_fd(),cstr(&temporary.name).as_ptr(),dir.as_raw_fd(),cstr("workbench-appearance.ini").as_ptr()) } != 0 {
+            return Err("外观配置替换失败，原配置保留".into());
+        }
+        temporary.renamed = true;
+        dir.sync_all().map_err(|_| "外观设置已写入，请重新读取确认".into())
+    }
+
     pub fn commit(&self, expected: &Snapshot, mut next: Value) -> Result<Snapshot, String> {
         next["version"] = 2.into();
         crate::model::devices(&next)?;
@@ -238,12 +310,12 @@ impl Store {
             0o600,
         )
         .map_err(|_| "无法取得设备库锁")?;
-        check_private(&lock, true)?;
+        check_private(&lock, true, &self.directory.join("devices.json.lock"))?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("设备库正由其他窗口更新，请刷新后重试".into());
         }
         let matches = || -> Result<(), String> {
-            let current = snapshot(Some(&dir))?;
+            let current = snapshot(Some(&dir), &self.directory)?;
             if current.bytes != expected.bytes || current.stamp != expected.stamp {
                 return Err("设备库已在其他窗口改变，请取消修改并刷新后重试".into());
             }
@@ -308,7 +380,7 @@ mod tests {
         let initial = store.load().unwrap();
         assert!(!path.exists());
         let first = serde_json::json!({"version":1,"devices":[{
-            "name":"首次配对设备","address":"100.80.185.94","profile":"balanced",
+            "name":"首次配对设备","address":"192.0.2.94","profile":"balanced",
             "native_host_uuid":"approved-host-identity"}]});
         store.commit(&initial, first).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o700);

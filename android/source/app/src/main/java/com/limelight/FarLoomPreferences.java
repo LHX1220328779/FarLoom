@@ -46,6 +46,7 @@ public final class FarLoomPreferences extends FarLoomActivity {
     private FarLoomUi.PageColumn root;
     private LinearLayout content, group;
     private int draft=-1;
+    private int formatWidth=-1, formatHeight=-1, formatRate=-1;
     private boolean rendered;
 
     @Override protected void onCreate(Bundle state) {
@@ -60,17 +61,20 @@ public final class FarLoomPreferences extends FarLoomActivity {
         if (state!=null) {
             try { page=Page.valueOf(state.getString("flp.page",entry.name())); } catch(IllegalArgumentException ignored) { page=entry; }
         }
-        if (state!=null) draft=state.getInt("flp.draft",-1);
+        if (state!=null) {
+            draft=state.getInt("flp.draft",-1);
+            formatWidth=state.getInt("flp.width",-1);formatHeight=state.getInt("flp.height",-1);formatRate=state.getInt("flp.fps",-1);
+        }
         root=new FarLoomUi.PageColumn(this,null);
         root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundResource(R.drawable.fl_workspace);
         setContentView(root); FarLoomUi.installPage(this,false);
         if (Build.VERSION.SDK_INT >= 33) getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0,this::up);
     }
     @Override protected void onResume() { super.onResume(); render(0); }
-    @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); b.putString("flp.page",page.name()); b.putInt("flp.draft",draft); }
+    @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); b.putString("flp.page",page.name()); b.putInt("flp.draft",draft); b.putInt("flp.width",formatWidth); b.putInt("flp.height",formatHeight); b.putInt("flp.fps",formatRate); }
     @Override public void onBackPressed() { up(); }
     private void up() { if (page==entry||page.parent==null) finish(); else go(page.parent,-1); }
-    private void go(Page next,int direction) { page=next; draft=-1; render(direction); }
+    private void go(Page next,int direction) { page=next; draft=-1; formatWidth=formatHeight=formatRate=-1; render(direction); }
     private int dp(float n) { return Math.round(getResources().getDisplayMetrics().density*n); }
     private int color(int id) { return getResources().getColor(id); }
     private GradientDrawable fill(int id,float radius) {
@@ -183,26 +187,46 @@ public final class FarLoomPreferences extends FarLoomActivity {
     private void footer(String value) {TextView t=text(value,13,R.color.fl_muted,false);t.setPaddingRelative(dp(4),dp(9),0,0);content.addView(t);}
     private void setInput(boolean value){PreferenceConfiguration.saveTouchscreenTrackpad(this,value);up();}
     private void formats() {
-        final String current=resolution(config);boolean included=false;
+        if(formatWidth<0) {formatWidth=config.width;formatHeight=config.height;formatRate=config.fps;}
+        final Display display=getWindowManager().getDefaultDisplay();
         if(page==Page.RESOLUTION) {
-            Display display=getWindowManager().getDefaultDisplay();
             for(FarLoomVideoMode mode:FarLoomVideoMode.values()) {
-                int w=mode.width,h=mode.height;String res=w+"x"+h;boolean selected=res.equals(current);
-                FarLoomResolutionChoice availability=options.resolutionChoice(display,w,h,config.fps,config.videoFormat,config.enableHdr,selected);
-                boolean enabled=availability!=FarLoomResolutionChoice.UNAVAILABLE;
-                included|=selected;choice(mode.title,dimensions(w,h)+(enabled?"":" · "+getString(R.string.flp_resolution_unavailable)),
-                        selected,enabled,()->{if(!selected)options.setFormat(res,config.fps);up();});
+                final int w=mode.width,h=mode.height;
+                boolean selected=w==formatWidth&&h==formatHeight;
+                boolean enabled=options.resolutionChoice(display,w,h,formatRate,config.videoFormat,config.enableHdr,selected)
+                        !=FarLoomResolutionChoice.UNAVAILABLE;
+                choice(mode.title,dimensions(w,h)+(enabled?"":" · "+getString(R.string.flp_resolution_unavailable)),selected,enabled,
+                        ()->{formatWidth=w;formatHeight=h;render(0);});
             }
-            if(!included)footer(getString(R.string.flp_saved_value,dimensions(config.width,config.height)));
         } else {
             for(int fps:FarLoomVideoMode.rates()) {
-                boolean selected=config.fps==fps;
-                boolean enabled=selected||options.offersRate(getWindowManager().getDefaultDisplay(),fps,config.unlockFps);
-                included|=selected;choice(rate(fps),enabled?null:getString(R.string.flp_rate_unavailable),selected,enabled,
-                        ()->{if(!selected)options.setFormat(current,fps);up();});
+                boolean selected=formatRate==fps;
+                boolean enabled=selected||options.offersRate(display,fps,config.unlockFps);
+                choice(rate(fps),enabled?null:getString(R.string.flp_rate_unavailable),selected,enabled,
+                        ()->{formatRate=fps;render(0);});
             }
-            if(!included)footer(getString(R.string.flp_saved_value,rate(config.fps)));
         }
+        if(FarLoomVideoMode.match(formatWidth,formatHeight)==null) {
+            footer(getString(R.string.flp_saved_value,dimensions(config.width,config.height)));
+            footer(R.string.fls_resolution_selection_required);
+            if(page==Page.FPS) {
+                section(0);row(R.id.flpResolution,0,R.string.flp_resolution,null,()->go(Page.RESOLUTION,1));
+            }
+        }
+        LinearLayout actions=column();actions.setBackgroundResource(R.drawable.fl_glass_nav);pad(actions,8,6);
+        TextView summary=text(dimensions(formatWidth,formatHeight)+" · "+rate(formatRate)+" · "+mbps(config.bitrate)+" Mbps",14,R.color.fl_muted,false);
+        summary.setGravity(Gravity.CENTER);summary.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        actions.addView(summary,lp(MATCH,WRAP));
+        Button apply=new Button(this,null,0,R.style.FlPrimary);apply.setId(R.id.flpSave);apply.setText(R.string.flp_save);
+        apply.setEnabled(FarLoomVideoMode.match(formatWidth,formatHeight)!=null);
+        apply.setOnClickListener(view->{
+            if(options.resolutionChoice(display,formatWidth,formatHeight,formatRate,config.videoFormat,config.enableHdr,false)
+                    ==FarLoomResolutionChoice.UNAVAILABLE) {
+                Toast.makeText(this,R.string.fls_resolution_device,Toast.LENGTH_LONG).show();return;
+            }
+            options.setFormat(formatWidth+"x"+formatHeight,formatRate);up();
+        });
+        actions.addView(apply,lp(MATCH,WRAP));root.addView(actions,lp(MATCH,WRAP));
     }
     private void stats() {
         rule(16);Switch toggle=new Switch(this);toggle.setId(R.id.flpStats);toggle.setText(R.string.flp_stats);toggle.setTextSize(16);toggle.setTextColor(color(R.color.fl_text));

@@ -99,6 +99,15 @@ def verify_replay(checkout, revisions, patches):
             if process.wait():
                 raise ValueError("Could not export pinned host source")
         run(["git", "init", "--quiet", replay])
+        # The authoritative dev414 export omits two upstream test-key fixtures.
+        # Verify their digests before omission, preserving the recorded source set.
+        omission_file = RECIPE / "source-omissions.json"
+        if omission_file.exists():
+            for name, record in json.loads(omission_file.read_text()).items():
+                path = replay / name
+                if sha256(path) != record["sha256"]:
+                    raise ValueError("Source omission changed: " + name)
+                path.unlink()
         for patch in patches:
             run(["git", "apply", "--check", patch], cwd=replay)
             run(["git", "apply", patch], cwd=replay)
@@ -130,6 +139,7 @@ def main():
     parser.add_argument("--prepare", action="store_true", help="Fetch/extract locked local build dependencies")
     parser.add_argument("--apply-patches", action="store_true")
     parser.add_argument("--configure-only", action="store_true")
+    parser.add_argument("--bitrate-overlay", type=Path, help="Verified local NVENC SDK confirmation overlay receipt")
     parser.add_argument("--cuda-toolkit", type=Path, help="Local CUDA Toolkit prefix; build dependency only")
     parser.add_argument("--cuda-host-compiler", type=Path, default=Path("/usr/bin/g++-12"))
     parser.add_argument("--assets-dir", choices=("/usr/share/sunshine", "/usr/share/farloom/sunshine"),
@@ -139,6 +149,14 @@ def main():
         parser.error("jobs must be 1..8")
     checkout, tools = options.checkout.resolve(), options.tools.resolve()
     existing, output = options.existing_deps.resolve(), options.output.resolve()
+    overlay = None
+    if options.bitrate_overlay:
+        overlay = json.loads(options.bitrate_overlay.read_text())
+        for name, digest in overlay["installed_files"].items():
+            if sha256(tools / "ffmpeg" / name) != digest:
+                raise ValueError("Bitrate dependency overlay changed: " + name)
+    elif (tools / "ffmpeg/include/libavcodec/farloom_bitrate.h").exists():
+        raise ValueError("Confirmation header requires a verified matching dependency overlay")
     cuda = options.cuda_toolkit.resolve() if options.cuda_toolkit else None
     if cuda and not all((cuda / name).is_file() for name in
                         ("bin/nvcc", "include/cuda_runtime.h", "lib/libcudart_static.a")):
@@ -231,8 +249,15 @@ def main():
     if has_cuda != bool(cuda):
         raise ValueError("CUDA compilation does not match the requested build")
     binary = output / "sunshine"
+    binary.chmod(0o755)
+    if binary.stat().st_mode & 0o777 != 0o755:
+        raise ValueError("Host ELF must have mode 0755")
     dynamic = subprocess.run(["readelf", "--dynamic", "--wide", str(binary)],
-                             check=True, capture_output=True, text=True).stdout
+                             check=True, capture_output=True, text=True,
+                             env=dict(os.environ, LC_ALL="C")).stdout
+    needed = re.findall(r"\(NEEDED\).*Shared library: \[([^]]+)\]", dynamic)
+    if not needed or any("Qt" in name for name in needed):
+        raise ValueError("Empty NEEDED list or forbidden Qt dependency")
     if re.search(r"\((?:RPATH|RUNPATH)\)", dynamic):
         raise ValueError("Native host contains a forbidden RPATH or RUNPATH")
     if re.search(r"Shared library: \[libcudart", dynamic):
@@ -248,6 +273,9 @@ def main():
         "source_diff_sha256": hashlib.sha256(changed).hexdigest(),
         "source_state": before,
         "sunshine_sha256": sha256(binary),
+        "sunshine_mode": "0755",
+        "needed": needed,
+        "bitrate_dependency_overlay": overlay,
         "elf_runtime_search_path": "absent; verified with readelf --dynamic --wide",
         "cuda_compute": has_cuda,
         "cuda_runtime": "static" if has_cuda else "absent",

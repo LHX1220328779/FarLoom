@@ -14,12 +14,14 @@ public final class FarLoomResolutionChoiceTest {
         check(FarLoomResolutionChoice.UNAVAILABLE, false, false, FormatOption.AUTO, false, 2560, 1440, 60,
                 (format, hdr, width, height, fps) -> { throw new IllegalArgumentException("broken codec metadata"); });
 
-        FarLoomResolutionChoice.DecoderSupport neverQuery = (format, hdr, width, height, fps) -> {
-            throw new AssertionError("Preserved entries must not query decoder metadata");
-        };
-        check(FarLoomResolutionChoice.DISPLAY, true, false, FormatOption.AUTO, false, 1920, 1080, 120, neverQuery);
-        check(FarLoomResolutionChoice.ABOVE_DISPLAY, false, true, FormatOption.FORCE_H264, false, 3840, 2160, 120, neverQuery);
-        System.out.println("FarLoom resolution-choice checks passed: 8");
+        FarLoomResolutionChoice.DecoderSupport unsupported = (format, hdr, width, height, fps) -> false;
+        check(FarLoomResolutionChoice.UNAVAILABLE, true, false, FormatOption.AUTO, false, 1920, 1080, 120, unsupported);
+        check(FarLoomResolutionChoice.UNAVAILABLE, false, true, FormatOption.FORCE_H264, false, 3840, 2160, 120, unsupported);
+        check(FarLoomResolutionChoice.DISPLAY, true, false, FormatOption.AUTO, false, 1920, 1080, 120,
+                (format, hdr, width, height, fps) -> true);
+        check(FarLoomResolutionChoice.UNAVAILABLE, true, true, FormatOption.AUTO, false, 1280, 720, 60,
+                (format, hdr, width, height, fps) -> { throw new AssertionError("Legacy low size must fail before codec probing"); });
+        System.out.println("FarLoom resolution-choice checks passed: 10");
     }
 
     private static void check(FarLoomResolutionChoice expected, boolean fitsDisplay, boolean selected, FormatOption format,

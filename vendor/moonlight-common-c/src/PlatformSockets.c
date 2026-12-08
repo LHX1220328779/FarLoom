@@ -180,8 +180,15 @@ bool isSocketReadable(SOCKET s) {
 }
 
 int recvUdpSocket(SOCKET s, char* buffer, int size, bool useSelect) {
+    return recvUdpSocketObserved(s, buffer, size, useSelect, NULL);
+}
+
+int recvUdpSocketObserved(SOCKET s, char* buffer, int size, bool useSelect, bool* received) {
     int err;
 
+    if (received != NULL) {
+        *received = false;
+    }
     do {
         if (useSelect) {
             struct pollfd pfd;
@@ -228,6 +235,9 @@ int recvUdpSocket(SOCKET s, char* buffer, int size, bool useSelect) {
     } while (err < 0 && LastSocketError() == ECONNREFUSED);
 #endif
 
+    if (received != NULL) {
+        *received = err >= 0;
+    }
     return err;
 }
 

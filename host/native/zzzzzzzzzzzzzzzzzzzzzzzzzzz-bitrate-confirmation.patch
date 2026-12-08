@@ -1,0 +1,673 @@
+--- /dev/null
++++ b/src/bitrate_confirmation.h
+@@ -0,0 +1,269 @@
++/** @file src/bitrate_confirmation.h
++ * @brief Versioned, coherent confirmation owned by one stream, never by a field write.
++ */
++#pragma once
++#include <cstdint>
++#include <limits>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++
++namespace video::bitrate {
++  /** @brief Never wrap an identity/revision counter back into an old generation. */
++  inline bool advance_counter(uint64_t &counter) {
++    if (counter == UINT64_MAX) return false;
++    ++counter;
++    return true;
++  }
++  /** @brief Driver result copied on the codec owner thread. */
++  struct result_t {
++    enum state_e { unknown, applied, rejected, unsupported } state = unsupported;
++    bool supported = false; ///< Exact backend/driver/mode supports confirmation.
++    bool known = false; ///< Accepted target remains provable in this encoder epoch.
++    int64_t bps = 0; ///< Accepted payload target, not measured output throughput.
++    uint64_t command = 0; ///< Host-assigned command, zero for initialization.
++    uint64_t revision = 0; ///< Dependency revision within this codec instance.
++    int reason = 1; ///< Versioned dependency reason, or host failure code.
++    int driver_status = 0; ///< Unmodified driver/API error code.
++  };
++  /** @brief Atomic logical snapshot; strings are copied under one mutex. */
++  struct snapshot_t {
++    unsigned version = 1; ///< Host confirmation contract version.
++    std::string stream_epoch; ///< Random stream identity; not an authorization token.
++    uint64_t encoder_epoch = 0, revision = 0, command = 0, applied_command = 0;
++    uint64_t dependency_revision = 0;
++    std::string state = "unknown", reason = "no_single_stream";
++    bool running = false, supported = false, known = false;
++    int requested_percent = -1, applied_percent = -1;
++    int64_t requested_bps = 0, actual_bps = 0, ceiling_bps = 0;
++    int driver_status = 0;
++  };
++  /** @brief Per-frame pacer provenance, copied before submission. */
++  struct packet_rate_t {
++    int kbps = 0;
++    uint64_t encoder_epoch = 0, revision = 0, command = 0;
++  };
++  /** @brief Legacy fields projected solely from one valid, confirmed snapshot. */
++  struct legacy_t { bool live = false; int percent = -1; int64_t kbps = 0; };
++  inline legacy_t legacy_view(const snapshot_t &s, bool keyboard) {
++    if (!keyboard || !s.running || !s.supported || !s.known || s.applied_percent < 1 || s.applied_percent > 100) return {};
++    return {true, s.applied_percent, (s.actual_bps + 999) / 1000};
++  }
++  /** @brief Bounded PTS association retains the actual target of a delayed frame. */
++  class frame_rates_t {
++    std::map<int64_t, packet_rate_t> frames_;
++  public:
++    void submit(int64_t pts, packet_rate_t rate) {
++      if (frames_.size() >= 512) frames_.erase(frames_.begin());
++      frames_[pts] = rate;
++    }
++    packet_rate_t take(int64_t pts) {
++      const auto i = frames_.find(pts);
++      if (i == frames_.end()) return {};
++      auto rate = i->second;
++      frames_.erase(i);
++      return rate;
++    }
++  };
++  /** @brief Stream state with epoch fencing for callbacks and teardown. */
++  class state_t {
++    mutable std::mutex mutex_;
++    snapshot_t value_;
++    uint64_t next_command_ = 0;
++    bool pending_ = false;
++    bool terminal_ = false; ///< The stream was stopped; no encoder may revive it.
++
++    /** @brief Forget knowledge when the encoder's outcome cannot be proved. */
++    void forget() {
++      value_.known = false;
++      value_.actual_bps = 0;
++      value_.applied_command = 0;
++      value_.applied_percent = -1;
++    }
++    /** @brief Fail closed at exhausted identity space instead of recycling IDs. */
++    void exhausted() {
++      terminal_ = true;
++      pending_ = false;
++      value_.running = value_.supported = false;
++      value_.state = "unknown";
++      value_.reason = "counter_exhausted";
++      forget();
++    }
++    /** @brief Reserve the next publication revision before mutating state. */
++    bool advance() {
++      if (advance_counter(value_.revision)) return true;
++      exhausted();
++      return false;
++    }
++  public:
++    /** @brief Construct a stream with a distinct process/session identity. */
++    explicit state_t(std::string stream) { value_.stream_epoch = std::move(stream); }
++
++    /** @brief Publish one consistent snapshot. */
++    snapshot_t snapshot() const { std::lock_guard lock(mutex_); return value_; }
++
++    /** @brief Invalidate prior results before constructing a replacement encoder. */
++    uint64_t begin_encoder() {
++      std::lock_guard lock(mutex_);
++      if (terminal_ || !advance()) return 0;
++      if (!advance_counter(value_.encoder_epoch)) { exhausted(); return 0; }
++      value_.running = true;
++      value_.supported = false;
++      value_.dependency_revision = 0;
++      value_.state = "unknown";
++      value_.reason = "encoder_initializing";
++      value_.requested_percent = -1;
++      value_.requested_bps = value_.ceiling_bps = 0;
++      value_.command = 0;
++      pending_ = false;
++      forget();
++      return value_.encoder_epoch;
++    }
++
++    /** @brief Import initialization only after the dependency's actual driver call. */
++    bool initialize(uint64_t epoch, const result_t &r, int64_t ceiling) {
++      std::lock_guard lock(mutex_);
++      if (!value_.running || epoch != value_.encoder_epoch || value_.dependency_revision || pending_) return false;
++      if (!advance()) return false;
++      value_.ceiling_bps = ceiling;
++      value_.supported = r.supported;
++      value_.dependency_revision = r.revision;
++      value_.state = r.state == result_t::applied ? "applied" :
++                     r.state == result_t::unsupported ? "unsupported" : "unknown";
++      value_.reason = "backend_" + std::to_string(r.reason);
++      value_.driver_status = r.driver_status;
++      if (r.known && r.bps > 0) {
++        value_.known = true;
++        value_.actual_bps = r.bps;
++        value_.applied_percent = r.bps == ceiling ? 100 : -1;
++      } else forget();
++      return true;
++    }
++
++    /** @brief Record a consumed legacy request. ID is assigned here, not by a client. */
++    uint64_t request(uint64_t epoch, int percent, int64_t target) {
++      std::lock_guard lock(mutex_);
++      if (!value_.running || epoch != value_.encoder_epoch || pending_) return 0;
++      if (!advance()) return 0;
++      if (!advance_counter(next_command_)) { exhausted(); return 0; }
++      value_.command = next_command_;
++      value_.requested_percent = percent;
++      value_.requested_bps = target;
++      value_.state = "requested";
++      value_.reason = "host_consumed_legacy_request";
++      pending_ = true;
++      return value_.command;
++    }
++
++    /** @brief Queue for the serialized owner-thread adapter, never implying success. */
++    bool queued(uint64_t epoch, uint64_t command) {
++      std::lock_guard lock(mutex_);
++      if (!value_.running || epoch != value_.encoder_epoch || !pending_ || command != value_.command) return false;
++      if (!advance()) return false;
++      value_.state = "queued";
++      value_.reason = "awaiting_backend";
++      return true;
++    }
++
++    /** @brief Consume a matching backend receipt; old epoch/command results are inert. */
++    bool complete(uint64_t epoch, uint64_t command, const result_t &r) {
++      std::lock_guard lock(mutex_);
++      if (!value_.running || epoch != value_.encoder_epoch || !pending_ || command != value_.command || command != r.command) return false;
++      if (!advance()) return false;
++      pending_ = false;
++      value_.driver_status = r.driver_status;
++      const bool fresh = r.revision > value_.dependency_revision;
++      if (!fresh) {
++        value_.state = "unknown";
++        value_.reason = "stale_backend_revision";
++        value_.supported = false;
++        forget();
++        return true;
++      }
++      value_.supported = r.supported;
++      value_.dependency_revision = r.revision;
++      value_.reason = "backend_" + std::to_string(r.reason);
++      value_.state = r.state == result_t::rejected ? "rejected" :
++                     r.state == result_t::unsupported ? "unsupported" : "unknown";
++      if (fresh && r.state == result_t::applied && r.supported && r.known && r.bps > 0) {
++        value_.state = "applied";
++        value_.known = true;
++        value_.actual_bps = r.bps;
++        value_.applied_command = command;
++        value_.applied_percent = r.bps == value_.requested_bps ? value_.requested_percent : -1;
++      } else if (!(fresh && (r.state == result_t::rejected || r.state == result_t::unsupported) &&
++                   r.known && value_.known && r.bps == value_.actual_bps)) {
++        forget();
++        if (r.state != result_t::unsupported) value_.state = "unknown";
++      }
++      return true;
++    }
++
++    /** @brief Invalidate before waiting for worker teardown; late receipts cannot revive it. */
++    void stop_encoder(uint64_t epoch, const char *reason) {
++      std::lock_guard lock(mutex_);
++      if (epoch != value_.encoder_epoch || !value_.running) return;
++      if (!advance()) return;
++      value_.running = false;
++      value_.supported = false;
++      value_.state = "unknown";
++      value_.reason = reason;
++      pending_ = false;
++      forget();
++    }
++
++    /** @brief Fence a stream before the session shutdown/worker joins. */
++    void stop_stream() {
++      std::lock_guard lock(mutex_);
++      if (!advance()) return;
++      terminal_ = true;
++      value_.running = false;
++      value_.supported = false;
++      value_.state = "unknown";
++      value_.reason = "stream_stopped";
++      pending_ = false;
++      forget();
++    }
++
++    /** @brief Use only current confirmed target for this frame's pacing metadata. */
++    packet_rate_t packet_rate(uint64_t epoch) const {
++      std::lock_guard lock(mutex_);
++      if (epoch != value_.encoder_epoch || !value_.running || !value_.known) return {};
++      return {static_cast<int>((value_.actual_bps + 999) / 1000), epoch, value_.revision, value_.applied_command};
++    }
++    /** @brief Fence packet publication against stop/rebuild using the same mutex. */
++    template<class Publish> bool publish_current(uint64_t epoch, Publish publish) const {
++      std::lock_guard lock(mutex_);
++      if (epoch != value_.encoder_epoch || !value_.running) return false;
++      publish();
++      return true;
++    }
++  };
++  /** @brief Actual stream lifecycle registry; snapshot and owner selection share a lock. */
++  class registry_t {
++    mutable std::mutex mutex_;
++    std::map<void *, std::shared_ptr<state_t>> owners_;
++  public:
++    void start(void *owner, std::string id) {
++      std::lock_guard lock(mutex_);
++      owners_.emplace(owner, std::make_shared<state_t>(std::move(id)));
++    }
++    void stop(void *owner) {
++      std::lock_guard lock(mutex_);
++      const auto i = owners_.find(owner);
++      if (i == owners_.end()) return;
++      i->second->stop_stream();
++      owners_.erase(i);
++    }
++    std::shared_ptr<state_t> find(void *owner) const {
++      std::lock_guard lock(mutex_);
++      const auto i = owners_.find(owner);
++      return i == owners_.end() ? nullptr : i->second;
++    }
++    snapshot_t snapshot() const {
++      std::lock_guard lock(mutex_);
++      return owners_.size() == 1 ? owners_.begin()->second->snapshot() : snapshot_t {};
++    }
++  };
++}
+--- /dev/null
++++ b/src/bitrate_ffmpeg.h
+@@ -0,0 +1,63 @@
++/** @file src/bitrate_ffmpeg.h
++ * @brief Owner-thread adapter; no private FFmpeg structures or log interpretation.
++ */
++#pragma once
++#include "bitrate_confirmation.h"
++extern "C" {
++#include <libavcodec/avcodec.h>
++#if __has_include(<libavcodec/farloom_bitrate.h>)
++#include <libavcodec/farloom_bitrate.h>
++#endif
++}
++namespace video::bitrate {
++#if defined(AV_FARLOOM_BITRATE_API) && AV_FARLOOM_BITRATE_API == 1
++  /** @brief Translate the explicitly versioned dependency result. */
++  inline result_t translate(const AVFarLoomBitrateResult &r) {
++    if (r.version != 1 || r.size != sizeof(r) || r.state < AV_FL_BITRATE_UNKNOWN || r.state > AV_FL_BITRATE_UNSUPPORTED)
++      return {result_t::unknown, false, false, 0, r.command_id, r.revision, 9, 0};
++    return {r.state == AV_FL_BITRATE_APPLIED ? result_t::applied :
++            r.state == AV_FL_BITRATE_REJECTED ? result_t::rejected :
++            r.state == AV_FL_BITRATE_UNSUPPORTED ? result_t::unsupported : result_t::unknown,
++            r.supported != 0, r.actual_known != 0, r.actual_bps, r.command_id,
++            r.revision, r.reason, r.driver_status};
++  }
++#endif
++  /** @brief Query only on the same thread that owns this codec context. */
++  inline result_t read_backend(AVCodecContext *ctx) {
++#if defined(AV_FARLOOM_BITRATE_API) && AV_FARLOOM_BITRATE_API == 1
++    AVFarLoomBitrateResult r {};
++    if (avcodec_farloom_bitrate_get(ctx, &r, sizeof(r)) == 0) return translate(r);
++    return {result_t::unknown, false, false, 0, 0, 0, 9, 0};
++#endif
++    return {};
++  }
++  /** @brief Apply through an observable driver transaction, never through bit_rate assignment. */
++  inline bool apply_backend(state_t &state, uint64_t epoch, AVCodecContext *ctx,
++                            int percent, int64_t ceiling, int64_t initial_vbv) {
++    const int64_t bps = percent >= 1 && percent <= 100 ? ceiling * percent / 100 : 0;
++    const auto command = state.request(epoch, percent, bps);
++    if (!command || !state.queued(epoch, command)) return false;
++    result_t result;
++    result.command = command;
++    result.revision = state.snapshot().dependency_revision;
++    if (!advance_counter(result.revision)) { state.stop_encoder(epoch, "backend_revision_exhausted"); return false; }
++    const auto refusal_revision = result.revision;
++#if defined(AV_FARLOOM_BITRATE_API) && AV_FARLOOM_BITRATE_API == 1
++    AVFarLoomBitrateResult r {};
++    if (avcodec_farloom_bitrate_request(ctx, command, bps, bps, initial_vbv * percent / 100, &r, sizeof(r)) == 0) {
++      result = translate(r);
++      if (result.reason == 9) result.command = command;
++      // Unsupported contexts have no backend command state; correlate their refusal locally.
++      if (result.state == result_t::unsupported && !result.revision) {
++        result.command = command;
++        result.revision = refusal_revision;
++      }
++    } else {
++      result.state = result_t::unknown;
++      result.reason = 9;
++    }
++#endif
++    if (!state.complete(epoch, command, result)) return false;
++    return state.snapshot().state != "unknown";
++  }
++}
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -1421,11 +1421,27 @@
+     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+       tree.put("root.FarLoomAudioLive", config::audio.stream && config::input.keyboard && stream::session::active_count() == 1 ? 1 : 0);
+       tree.put("root.FarLoomHostAudio", audio::host_playback_state());
+-      const bool live_bitrate = config::input.keyboard && stream::session::active_count() == 1 &&
+-          video::live_bitrate_percent() > 0;
+-      tree.put("root.FarLoomBitrateLive", live_bitrate ? 1 : 0);
+-      tree.put("root.FarLoomBitratePercent", live_bitrate ? video::live_bitrate_percent() : -1);
+-      tree.put("root.FarLoomEncoderKbps", live_bitrate ? video::live_encoder_kbps() : 0);
++      const auto rate = video::live_bitrate_snapshot();
++      const bool single_stream = rate.running; // The snapshot includes the lifecycle registry's single-owner check.
++      const auto legacy = video::bitrate::legacy_view(rate, config::input.keyboard);
++      tree.put("root.FarLoomBitrateLive", legacy.live ? 1 : 0);
++      tree.put("root.FarLoomBitratePercent", legacy.percent);
++      tree.put("root.FarLoomEncoderKbps", legacy.kbps);
++      // Additive v1 status over the existing authenticated endpoint. No new service.
++      tree.put("root.FarLoomBitrateConfirmationVersion", rate.version);
++      tree.put("root.FarLoomBitrateConfirmationKind", single_stream && rate.supported ? "encoder_applied" : "unsupported");
++      tree.put("root.FarLoomBitrateStreamEpoch", rate.stream_epoch);
++      tree.put("root.FarLoomBitrateEncoderEpoch", rate.encoder_epoch);
++      tree.put("root.FarLoomBitrateRevision", rate.revision);
++      tree.put("root.FarLoomBitrateCommand", rate.command);
++      tree.put("root.FarLoomBitrateAppliedCommand", rate.applied_command);
++      tree.put("root.FarLoomBitrateState", rate.state);
++      tree.put("root.FarLoomBitrateReason", rate.reason);
++      tree.put("root.FarLoomBitrateDriverStatus", rate.driver_status);
++      tree.put("root.FarLoomBitrateActualKnown", single_stream && rate.known ? 1 : 0);
++      tree.put("root.FarLoomBitrateActualBps", single_stream && rate.known ? rate.actual_bps : 0);
++      tree.put("root.FarLoomBitrateRequestedBps", rate.requested_bps);
++      tree.put("root.FarLoomBitrateEncoderCeilingBps", rate.ceiling_bps);
+     }
+ #endif
+ 
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -2216,6 +2216,7 @@
+         return;
+       }
+ 
++      video::bitrate_stream_stop(&session);
+       session.shutdown_event->raise(true);
+     }
+ 
+@@ -2223,6 +2224,7 @@
+      * @brief Wait for worker threads owned by the session to exit.
+      */
+     void join(session_t &session) {
++      video::bitrate_stream_stop(&session);
+       // Current Nvidia drivers have a bug where NVENC can deadlock the encoder thread with hardware-accelerated
+       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
+       // The alternative is that Sunshine can never start another session until it's manually restarted.
+@@ -2300,6 +2302,7 @@
+ 
+       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+ 
++      video::bitrate_stream_start(&session);
+       session.audioThread = std::jthread {audioThread, &session};
+       session.videoThread = std::jthread {videoThread, &session};
+ 
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -8,6 +8,7 @@
+ #include <atomic>
+ #include <bitset>
+ #include <list>
++#include <map>
+ #include <functional>
+ #include <thread>
+ #include <utility>
+@@ -37,6 +38,8 @@
+ #include "platform/common.h"
+ #include "sync.h"
+ #include "video.h"
++#include "bitrate_ffmpeg.h"
++#include "uuid.h"
+ #ifdef SUNSHINE_BUILD_X11
+   #include "platform/linux/x11grab.h"
+ #endif
+@@ -55,10 +58,25 @@
+ using namespace std::literals;
+ 
+ namespace video {
+-  static std::atomic_int bitrate_percent {-1};
+-  static std::atomic_int encoder_kbps {0};
+-  int live_bitrate_percent() { return bitrate_percent.load(std::memory_order_acquire); }
+-  int live_encoder_kbps() { return encoder_kbps.load(std::memory_order_acquire); }
++  // Registry access never reads AVCodecContext from the HTTP/input threads.
++  static bitrate::registry_t bitrate_registry;
++  void bitrate_stream_start(void *owner) {
++    bitrate_registry.start(owner, uuid_util::uuid_t::generate().string());
++  }
++  void bitrate_stream_stop(void *owner) {
++    bitrate_registry.stop(owner);
++  }
++  bitrate::snapshot_t live_bitrate_snapshot() {
++    return bitrate_registry.snapshot();
++  }
++  int live_bitrate_percent() {
++    const auto s = live_bitrate_snapshot();
++    return s.running && s.supported && s.known ? s.applied_percent : -1;
++  }
++  int live_encoder_kbps() {
++    const auto s = live_bitrate_snapshot();
++    return s.running && s.known ? static_cast<int>((s.actual_bps + 999) / 1000) : 0;
++  }
+ 
+   namespace {
+     /**
+@@ -472,6 +490,9 @@
+   class avcodec_encode_session_t: public encode_session_t {
+   public:
+     avcodec_encode_session_t() = default;
++    std::shared_ptr<bitrate::state_t> bitrate_state; ///< Stream confirmation owner.
++    uint64_t bitrate_epoch = 0; ///< Codec instance fence.
++    bitrate::frame_rates_t bitrate_frames; ///< Delayed output uses its input receipt.
+ 
+     /**
+      * @brief Initialize an FFmpeg encode session and its hardware encode device.
+@@ -1938,7 +1959,19 @@
+     });
+ #endif
+     // send the frame to the encoder
++    if (session.bitrate_state) {
++      session.bitrate_frames.submit(frame_nr, session.bitrate_state->packet_rate(session.bitrate_epoch));
++    }
+     auto ret = avcodec_send_frame(ctx.get(), frame);
++    if (session.bitrate_state) {
++      const auto s = session.bitrate_state->snapshot();
++      const auto r = bitrate::read_backend(ctx.get());
++      if (!s.running || s.encoder_epoch != session.bitrate_epoch ||
++          (s.supported && (!r.known || r.revision != s.dependency_revision))) {
++        session.bitrate_state->stop_encoder(session.bitrate_epoch, "unmanaged_or_uncertain_backend_change");
++        return -1;
++      }
++    }
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+     if (stages) {
+       stages->codec.send_api.add(stage_clock::now() - send_begin);
+@@ -2028,8 +2061,14 @@
+ 
+       packet->replacements = &session.replacements;
+       packet->channel_data = channel_data;
+-      packet->encoder_bitrate_kbps = static_cast<int>(ctx->bit_rate / 1000);
+-      packets->raise(std::move(packet));
++      const auto rate = session.bitrate_frames.take(av_packet->pts);
++      packet->encoder_bitrate_kbps = rate.kbps;
++      packet->bitrate_encoder_epoch = rate.encoder_epoch;
++      packet->bitrate_revision = rate.revision;
++      packet->bitrate_command = rate.command;
++      if (session.bitrate_state) {
++        if (!session.bitrate_state->publish_current(session.bitrate_epoch, [&] { packets->raise(std::move(packet)); })) return -1;
++      } else packets->raise(std::move(packet));
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+       if (stages) {
+         stages->codec.publish_api.add(stage_clock::now() - received);
+@@ -2581,13 +2620,18 @@
+     const encoder_t &encoder,
+     void *channel_data,
+     int &requested_percent,
++    std::shared_ptr<bitrate::state_t> rate_state,
+     std::unique_ptr<encode_session_t> prepared_session = {}
+   ) {
+     auto shutdown_event = mail->event<bool>(mail::shutdown);
+     // A failed conversion/upload/codec operation is a terminal stream error.
+     // Signal before joining CPU work or destroying a potentially blocked driver
+     // object. Only the explicit capture reinit result permits another session.
+-    const auto fail_stream = [&shutdown_event] {
++    const auto rate_epoch = rate_state->begin_encoder();
++    if (!rate_epoch) return encode_e::error;
++    auto end_rate_epoch = util::fail_guard([&] { rate_state->stop_encoder(rate_epoch, "encoder_stopped_or_rebuilt"); });
++    const auto fail_stream = [&] {
++      rate_state->stop_encoder(rate_epoch, "stream_failed");
+       shutdown_event->raise(true);
+       return encode_e::error;
+     };
+@@ -2597,25 +2641,31 @@
+       return fail_stream();
+     }
+ 
+-    // FFmpeg NVENC reconfigures bitrate on the next frame without replacing
+-    // the capture, decoder or transport session. Other backends stay fixed.
++    // Only the versioned FFmpeg API may confirm a driver-accepted target.
++    // The encoder identity still controls unrelated NVENC-specific capture paths.
+     auto avcodec = dynamic_cast<avcodec_encode_session_t *>(session.get());
+     const bool live_rate = avcodec && encoder.name == "nvenc";
+     bool concurrent_encode = false;
+     auto rate_event = mail->event<int>(bitrate_mail);
+     const int64_t initial_rate = live_rate ? avcodec->avcodec_ctx->bit_rate : 0;
+     const int initial_buffer = live_rate ? avcodec->avcodec_ctx->rc_buffer_size : 0;
+-    const auto apply_rate = [&] {
+-      auto &codec = avcodec->avcodec_ctx;
+-      codec->bit_rate = initial_rate * requested_percent / 100;
+-      codec->rc_max_rate = codec->bit_rate;
+-      if (codec->rc_min_rate > 0) codec->rc_min_rate = codec->bit_rate;
+-      codec->rc_buffer_size = initial_buffer * requested_percent / 100;
+-      session->request_idr_frame();
+-      BOOST_LOG(info) << "FarLoom live bitrate: percent=" << requested_percent
+-                      << " encoder_kbps=" << codec->bit_rate / 1000;
++    if (avcodec) {
++      avcodec->bitrate_state = rate_state;
++      avcodec->bitrate_epoch = rate_epoch;
++    }
++    rate_state->initialize(rate_epoch, bitrate::read_backend(avcodec ? avcodec->avcodec_ctx.get() : nullptr), initial_rate);
++    if (live_rate && rate_state->snapshot().state == "unknown") return fail_stream();
++    const auto apply_rate = [&](int percent) {
++      if (!bitrate::apply_backend(*rate_state, rate_epoch, avcodec ? avcodec->avcodec_ctx.get() : nullptr,
++                                  percent, initial_rate, initial_buffer)) return false;
++      if (rate_state->snapshot().state == "applied") {
++        requested_percent = percent;
++        session->request_idr_frame();
++      }
++      return true;
+     };
+-    if (live_rate) apply_rate();
++    // 100% is an initialization receipt, not a fabricated dynamic reconfigure.
++    if (requested_percent != 100 && !apply_rate(requested_percent)) return fail_stream();
+ 
+     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
+     // we will complete the encoder teardown in a separate thread if supported.
+@@ -2701,7 +2751,6 @@
+     struct encode_job_t {
+       AVFrame *frame;  ///< One of two independently allocated NV12 surfaces.
+       int number;  ///< Stream frame number, in submission order.
+-      int percent;  ///< Target acknowledged only after this operation succeeds.
+       std::optional<std::chrono::steady_clock::time_point> timestamp;  ///< Source capture time.
+     };
+     using encode_worker_t = cuda::dri3_encode_worker_t<encode_job_t, std::function<bool(const encode_job_t &)>>;
+@@ -2731,8 +2780,6 @@
+             stage_clock::now().time_since_epoch()).count();
+           if (status) { shutdown_event->raise(true); return false; }
+           ++encode_completed;
+-          encoder_kbps.store(static_cast<int>(avcodec->avcodec_ctx->bit_rate / 1000), std::memory_order_release);
+-          bitrate_percent.store(job.percent, std::memory_order_release);
+           return true;
+         });
+       } catch (const std::exception &failure) {
+@@ -2743,6 +2790,7 @@
+       BOOST_LOG(info) << "FARLOOM_DRI3 encode_pipeline=1 surfaces=2";
+     }
+     auto stop_encode_worker = util::fail_guard([&] {
++      rate_state->stop_encoder(rate_epoch, "encoder_stopped_or_rebuilt");
+       if (!encode_worker) return;
+       encode_worker->stop();
+       const bool healthy = encode_worker->healthy();
+@@ -2769,14 +2817,12 @@
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+       if (encode_worker && !encode_worker->healthy()) return fail_stream();
+ #endif
+-      if (auto percent = rate_event->try_pop(); live_rate && percent &&
+-          *percent >= 1 && *percent <= 100 && *percent != requested_percent) {
++      if (auto percent = rate_event->try_pop(); percent) {
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+         if (encode_worker && !encode_worker->wait()) return fail_stream();
+ #endif
+-        requested_percent = *percent;
+-        apply_rate();
+-        requested_idr_frame = true;
++        if (!apply_rate(*percent)) return fail_stream();
++        requested_idr_frame = rate_state->snapshot().state == "applied";
+       }
+ 
+       while (invalidate_ref_frames_events->peek()) {
+@@ -2892,7 +2938,7 @@
+       if (encode_worker) {
+         if (!prepared_for_encode && !prepare_encode_frame(false, requested_idr_frame || frame_nr == 1)) return fail_stream();
+         auto *submitted = avcodec->device->frame;
+-        if (!encode_worker->submit({submitted, frame_nr++, requested_percent, frame_timestamp})) return fail_stream();
++        if (!encode_worker->submit({submitted, frame_nr++, frame_timestamp})) return fail_stream();
+         last_submitted_frame = submitted;
+       } else
+ #endif
+@@ -2913,11 +2959,6 @@
+         }
+       }
+ #endif
+-
+-      if (live_rate && !concurrent_encode) {
+-        encoder_kbps.store(static_cast<int>(avcodec->avcodec_ctx->bit_rate / 1000), std::memory_order_release);
+-        bitrate_percent.store(requested_percent, std::memory_order_release);
+-      }
+ 
+       if (!concurrent_encode) session->request_normal_frame();
+ 
+@@ -3339,9 +3380,10 @@
+ 
+     int frame_nr = 1;
+     int requested_percent = config.initial_bitrate_percent;
+-    auto clear_rate = util::fail_guard([] {
+-      bitrate_percent.store(-1, std::memory_order_release);
+-      encoder_kbps.store(0, std::memory_order_release);
++    auto rate_state = bitrate_registry.find(channel_data);
++    if (!rate_state) return;
++    auto clear_rate = util::fail_guard([&] {
++      rate_state->stop_encoder(rate_state->snapshot().encoder_epoch, "stream_stopped");
+     });
+ 
+     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+@@ -3402,6 +3444,7 @@
+         *ref->encoder_p,
+         channel_data,
+         requested_percent,
++        rate_state,
+         std::move(prepared.session)
+       );
+       if (result != encode_e::reinit) {
+--- a/src/video.h
++++ b/src/video.h
+@@ -21,7 +21,15 @@
+ 
+ struct AVPacket;
+ 
++#include "bitrate_confirmation.h"
++
+ namespace video {
++  /** @brief Read all confirmation fields under one lock. */
++  bitrate::snapshot_t live_bitrate_snapshot();
++  /** @brief Register an actual stream before its threads start. */
++  void bitrate_stream_start(void *owner);
++  /** @brief Remove exactly this stream and fence its pending results before shutdown. */
++  void bitrate_stream_stop(void *owner);
+   constexpr std::string_view bitrate_mail = "farloom_video_bitrate_percent";
+   int live_bitrate_percent();
+   int live_encoder_kbps();
+@@ -541,7 +549,8 @@
+ 
+     std::vector<replace_t> *replacements = nullptr;  ///< Optional encoded-byte substitutions applied before packetization.
+     void *channel_data = nullptr;  ///< Platform or protocol state carried with this packet.
+-    int encoder_bitrate_kbps = 0;
++    int encoder_bitrate_kbps = 0; ///< Only a confirmed target for this packet.
++    uint64_t bitrate_encoder_epoch = 0, bitrate_revision = 0, bitrate_command = 0;
+     bool after_ref_frame_invalidation = false;  ///< Whether the frame follows reference-frame invalidation.
+     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.
+   };

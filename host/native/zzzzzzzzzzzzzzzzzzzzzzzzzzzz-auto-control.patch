@@ -1,0 +1,295 @@
+--- a/src/bitrate_confirmation.h
++++ b/src/bitrate_confirmation.h
+@@ -7,6 +7,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <string>
+ 
+ namespace video::bitrate {
+@@ -44,6 +45,8 @@
+     int kbps = 0;
+     uint64_t encoder_epoch = 0, revision = 0, command = 0;
+   };
++  /** @brief One queued absolute target to be consumed on the codec owner thread. */
++  struct target_t { uint64_t epoch = 0, command = 0; int64_t bps = 0; };
+   /** @brief Legacy fields projected solely from one valid, confirmed snapshot. */
+   struct legacy_t { bool live = false; int percent = -1; int64_t kbps = 0; };
+   inline legacy_t legacy_view(const snapshot_t &s, bool keyboard) {
+@@ -73,6 +76,7 @@
+     uint64_t next_command_ = 0;
+     bool pending_ = false;
+     bool terminal_ = false; ///< The stream was stopped; no encoder may revive it.
++    std::optional<target_t> absolute_;
+ 
+     /** @brief Forget knowledge when the encoder's outcome cannot be proved. */
+     void forget() {
+@@ -85,6 +89,7 @@
+     void exhausted() {
+       terminal_ = true;
+       pending_ = false;
++      absolute_.reset();
+       value_.running = value_.supported = false;
+       value_.state = "unknown";
+       value_.reason = "counter_exhausted";
+@@ -102,6 +107,30 @@
+ 
+     /** @brief Publish one consistent snapshot. */
+     snapshot_t snapshot() const { std::lock_guard lock(mutex_); return value_; }
++    /** @brief Reserve a command for an exact current stream/revision via its authenticated owner. */
++    std::optional<target_t> queue_absolute(const std::string &stream, uint64_t epoch, uint64_t revision, int64_t bps) {
++      std::lock_guard lock(mutex_);
++      if (terminal_ || !value_.running || !value_.supported || !value_.known || pending_ ||
++          value_.stream_epoch != stream || value_.encoder_epoch != epoch || value_.revision != revision ||
++          bps < 1000 || bps > value_.ceiling_bps || !advance()) return {};
++      if (!advance_counter(next_command_)) { exhausted(); return {}; }
++      value_.command = next_command_;
++      value_.requested_bps = bps;
++      value_.requested_percent = static_cast<int>((bps * 100 + value_.ceiling_bps / 2) / value_.ceiling_bps);
++      value_.state = "queued";
++      value_.reason = "authorized_absolute_target";
++      pending_ = true;
++      absolute_ = target_t {epoch, value_.command, bps};
++      return absolute_;
++    }
++    /** @brief Pop once on the owner thread; the matching command remains pending until completion. */
++    std::optional<target_t> take_absolute(uint64_t epoch) {
++      std::lock_guard lock(mutex_);
++      if (!value_.running || value_.encoder_epoch != epoch || !absolute_) return {};
++      auto request = absolute_;
++      absolute_.reset();
++      return request;
++    }
+ 
+     /** @brief Invalidate prior results before constructing a replacement encoder. */
+     uint64_t begin_encoder() {
+@@ -117,6 +146,7 @@
+       value_.requested_bps = value_.ceiling_bps = 0;
+       value_.command = 0;
+       pending_ = false;
++      absolute_.reset();
+       forget();
+       return value_.encoder_epoch;
+     }
+@@ -210,6 +240,7 @@
+       value_.state = "unknown";
+       value_.reason = reason;
+       pending_ = false;
++      absolute_.reset();
+       forget();
+     }
+ 
+@@ -223,6 +254,7 @@
+       value_.state = "unknown";
+       value_.reason = "stream_stopped";
+       pending_ = false;
++      absolute_.reset();
+       forget();
+     }
+ 
+--- a/src/bitrate_ffmpeg.h
++++ b/src/bitrate_ffmpeg.h
+@@ -31,6 +31,25 @@
+ #endif
+     return {};
+   }
++  /** @brief Apply a command already reserved by the authorized HTTP owner. */
++  inline bool apply_absolute(state_t &state, const target_t &target, AVCodecContext *ctx,
++                             int64_t ceiling, int64_t initial_vbv) {
++    const auto before = state.snapshot();
++    if (!before.running || before.encoder_epoch != target.epoch || before.command != target.command) return false;
++    result_t result;
++    result.command = target.command;
++    result.revision = before.dependency_revision;
++    if (!advance_counter(result.revision)) return false;
++#if defined(AV_FARLOOM_BITRATE_API) && AV_FARLOOM_BITRATE_API == 1
++    AVFarLoomBitrateResult r {};
++    const int64_t vbv = ceiling > 0 ? initial_vbv * target.bps / ceiling : 0;
++    if (avcodec_farloom_bitrate_request(ctx, target.command, target.bps, target.bps, vbv, &r, sizeof(r)) == 0) {
++      result = translate(r);
++    } else { result.state = result_t::unknown; result.reason = 9; }
++#endif
++    if (!state.complete(target.epoch, target.command, result)) return false;
++    return state.snapshot().state != "unknown";
++  }
+   /** @brief Apply through an observable driver transaction, never through bit_rate assignment. */
+   inline bool apply_backend(state_t &state, uint64_t epoch, AVCodecContext *ctx,
+                             int percent, int64_t ceiling, int64_t initial_vbv) {
+--- /dev/null
++++ b/src/bitrate_protocol.h
+@@ -0,0 +1,54 @@
++/** @file src/bitrate_protocol.h
++ * @brief Small control route on the existing paired HTTPS server; no new listener.
++ */
++#pragma once
++#include "video.h"
++#include "filetransferprotocol.h"
++
++namespace farloom_bitrate {
++  using Json = nlohmann::json;
++  /** @brief Serialize one v1 receipt with exact decimal command counters. */
++  inline Json snapshot(const video::bitrate::snapshot_t &s) {
++    return {{"version",1},{"control_version",1},
++      {"kind",s.running && s.supported ? "encoder_applied" : "unsupported"},
++      {"stream_epoch",s.stream_epoch},{"encoder_epoch",std::to_string(s.encoder_epoch)},
++      {"revision",std::to_string(s.revision)},{"command",std::to_string(s.command)},
++      {"applied_command",std::to_string(s.applied_command)},
++      {"state",s.state},{"reason",s.reason},{"driver_status",s.driver_status},
++      {"actual_known",s.running && s.known},
++      {"actual_bps",s.running && s.known ? Json(s.actual_bps) : Json(nullptr)},
++      {"requested_bps",s.requested_bps},{"ceiling_bps",s.ceiling_bps}};
++  }
++  /** @brief Authorize using the same exact TLS leaf and current launch authority as files. */
++  template<class Server,class Peer,class Authorized>
++  void install_route(Server &server, Peer peer, Authorized authorized) {
++    server.resource["^/farloom/bitrate/v1$"]["POST"] = [peer,authorized](auto response, auto request) {
++      response->close_connection_after_response = true;
++      Json result;
++      try {
++        farloom_files::require(request->query_string.empty() && request->content.size() <= 8192, "invalid_request");
++        const auto input = Json::parse(request->content.string());
++        const auto op = input.at("op").template get<std::string>();
++        farloom_files::require(op == "status" || op == "set", "unsupported_operation");
++        const auto identity = peer(request);
++        authorized(identity, [&](void *owner) {
++          std::optional<video::bitrate::target_t> queued;
++          if (op == "set") {
++            queued = video::bitrate_owner_request(owner,
++              input.at("stream_epoch").template get<std::string>(),
++              std::stoull(input.at("encoder_epoch").template get<std::string>()),
++              std::stoull(input.at("expected_revision").template get<std::string>()),
++              input.at("target_bps").template get<int64_t>());
++          }
++          result = {{"ok", op == "status" || queued.has_value()}, {"snapshot",snapshot(video::bitrate_owner_snapshot(owner))}};
++          if (queued) result["queued_command"] = std::to_string(queued->command);
++          if (op == "set" && !queued) result["error"] = "state_changed_or_unavailable";
++        });
++      } catch (const farloom_files::Error &error) { result = {{"ok",false},{"error",error.what()}}; }
++        catch (const std::exception &) { result = {{"ok",false},{"error","invalid_request"}}; }
++      const auto body = result.dump();
++      response->write(body,{{"Content-Type","application/json"},{"Cache-Control","no-store"},
++        {"Content-Length",std::to_string(body.size())},{"Connection","close"}});
++    };
++  }
++}
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -43,6 +43,7 @@
+ #include "filetransferprotocol.h"
+ #ifdef SUNSHINE_BUILD_X11
+ #include "clipboard_protocol.h"
++#include "bitrate_protocol.h"
+ #endif
+ #endif
+ #ifdef SUNSHINE_BUILD_X11
+@@ -1930,6 +1931,16 @@
+     https_server.resource["^/cancel$"]["GET"] = cancel;
+ #ifdef __linux__
+     https_server.config.max_request_streambuf_size = farloom_files::request_limit;
++    farloom_bitrate::install_route(https_server,
++      [&https_server](auto request) { return https_server.file_identity(request); },
++      [](const auto &identity, const std::function<void(void *)> &run) {
++        std::lock_guard lock {client_auth_mutex()};
++        farloom_files::require(identity && identity->valid(), "unauthorized");
++        const auto &pem = identity->certificate;
++        auto leaf = crypto::x509(pem);
++        farloom_files::require(leaf && verify_client_certificate(leaf.get()) == nullptr && get_client_status(pem).first, "unauthorized");
++        rtsp_stream::with_bitrate_session(pem, run, identity->authorization);
++      });
+     farloom_files::install_route(https_server,
+       [&https_server](auto request) { return https_server.file_identity(request); },
+       [](const auto &identity, const std::function<void(const std::string &)> &run) {
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -674,6 +674,21 @@
+       }
+       return result;
+     }
++    /** @brief Select the actual authorized stream while its lifecycle is held. */
++    void with_bitrate_session(const std::string &certificate, const std::function<void(void *)> &run,
++                              const std::shared_ptr<const std::atomic_bool> &authorization) {
++      auto lock = _session_slots.lock();
++      stream::session_t *selected = nullptr;
++      unsigned active = 0;
++      for (auto &slot : *_session_slots) {
++        if (stream::session::state(*slot) != stream::session::state_e::RUNNING) continue;
++        ++active;
++        if (stream::session::client_authorized(*slot, authorization) &&
++            stream::session::client_cert(*slot) == certificate) selected = slot.get();
++      }
++      farloom_files::require(active == 1 && selected, "single_owned_stream_required");
++      run(selected);
++    }
+     void with_file_session(const std::string &certificate, const std::string &generation,
+                            const std::function<void(const std::string &)> &run,
+                            const std::shared_ptr<const std::atomic_bool> &authorization = {}) {
+@@ -809,6 +824,10 @@
+    */
+ #ifdef __linux__
+   nlohmann::json file_sessions() { return server.file_sessions(); }
++  void with_bitrate_session(const std::string &certificate, const std::function<void(void *)> &run,
++                            const std::shared_ptr<const std::atomic_bool> &authorization) {
++    server.with_bitrate_session(certificate, run, authorization);
++  }
+   void with_file_session(const std::string &certificate, const std::string &generation,
+                         const std::function<void(const std::string &)> &run,
+                         const std::shared_ptr<const std::atomic_bool> &authorization) {
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -16,6 +16,9 @@
+ namespace rtsp_stream {
+ #ifdef __linux__
+   nlohmann::json file_sessions();
++  /** @brief Run a bounded media control against the current certificate-owned stream. */
++  void with_bitrate_session(const std::string &certificate, const std::function<void(void *)> &run,
++                            const std::shared_ptr<const std::atomic_bool> &authorization);
+   void with_file_session(const std::string &certificate, const std::string &generation,
+                         const std::function<void(const std::string &)> &run,
+                         const std::shared_ptr<const std::atomic_bool> &authorization = {});
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -65,6 +65,14 @@
+   }
+   void bitrate_stream_stop(void *owner) {
+     bitrate_registry.stop(owner);
++  }
++  bitrate::snapshot_t bitrate_owner_snapshot(void *owner) {
++    const auto state = bitrate_registry.find(owner);
++    return state ? state->snapshot() : bitrate::snapshot_t {};
++  }
++  std::optional<bitrate::target_t> bitrate_owner_request(void *owner, const std::string &stream, uint64_t epoch, uint64_t revision, int64_t bps) {
++    const auto state = bitrate_registry.find(owner);
++    return state ? state->queue_absolute(stream, epoch, revision, bps) : std::nullopt;
+   }
+   bitrate::snapshot_t live_bitrate_snapshot() {
+     return bitrate_registry.snapshot();
+@@ -2817,6 +2825,15 @@
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+       if (encode_worker && !encode_worker->healthy()) return fail_stream();
+ #endif
++      if (auto target = rate_state->take_absolute(rate_epoch)) {
++#if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
++        if (encode_worker && !encode_worker->wait()) return fail_stream();
++#endif
++        if (!bitrate::apply_absolute(*rate_state, *target, avcodec ? avcodec->avcodec_ctx.get() : nullptr,
++                                    initial_rate, initial_buffer)) return fail_stream();
++        requested_idr_frame = rate_state->snapshot().state == "applied";
++        if (requested_idr_frame) requested_percent = rate_state->snapshot().applied_percent;
++      }
+       if (auto percent = rate_event->try_pop(); percent) {
+ #if defined(SUNSHINE_BUILD_X11) && defined(SUNSHINE_BUILD_CUDA)
+         if (encode_worker && !encode_worker->wait()) return fail_stream();
+--- a/src/video.h
++++ b/src/video.h
+@@ -30,6 +30,10 @@
+   void bitrate_stream_start(void *owner);
+   /** @brief Remove exactly this stream and fence its pending results before shutdown. */
+   void bitrate_stream_stop(void *owner);
++  /** @brief Read the confirmation belonging to an authorized stream owner. */
++  bitrate::snapshot_t bitrate_owner_snapshot(void *owner);
++  /** @brief Queue an exact target for an authorized owner without touching input. */
++  std::optional<bitrate::target_t> bitrate_owner_request(void *owner, const std::string &stream, uint64_t epoch, uint64_t revision, int64_t bps);
+   constexpr std::string_view bitrate_mail = "farloom_video_bitrate_percent";
+   int live_bitrate_percent();
+   int live_encoder_kbps();

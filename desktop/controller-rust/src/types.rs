@@ -141,6 +141,7 @@ pub struct PairResult {
 
 pub(crate) struct ViewerCaps {
     pub query: String,
+    pub decoder_modes: Vec<String>,
 }
 impl ViewerCaps {
     pub fn parse(value: &Value) -> Result<Self> {
@@ -176,6 +177,8 @@ impl ViewerCaps {
         check(keys.contains("corever"), "查看器未提供 common-C 核心版本")?;
         Ok(Self {
             query: query.into(),
+            decoder_modes: value["decoder_modes"].as_array().map(|a|a.iter().filter_map(Value::as_str)
+                .filter(|s|matches!(*s,"software"|"auto"|"vaapi"|"cuda")).map(String::from).collect()).unwrap_or_default(),
         })
     }
 }
@@ -188,6 +191,9 @@ pub(crate) struct StreamOptions {
     pub host_audio: bool,
     pub local_audio: bool,
     pub packet: u32,
+    pub decoder: String,
+    pub auto_bitrate: bool,
+    pub auto_bitrate_floor_kbps: u32,
 }
 impl StreamOptions {
     pub fn from_record(record: &Value, codec_modes: u32) -> Result<Self> {
@@ -202,6 +208,7 @@ impl StreamOptions {
         };
         let width = number("width", 1920, 2, 7680)?;
         let height = number("height", 1080, 2, 4320)?;
+        crate::validate_video_resolution(width, height)?;
         check(
             width % 2 == 0 && height % 2 == 0,
             "当前查看器要求偶数采集尺寸",
@@ -226,14 +233,14 @@ impl StreamOptions {
         check(
             matches!(
                 s.get("decoder").and_then(Value::as_str).unwrap_or("auto"),
-                "auto" | "software"
+                "auto" | "software" | "vaapi" | "cuda"
             ),
-            "当前查看器尚不支持请求的硬件解码器",
+            "旧的 hardware 选项未指定解码后端，请选择 auto、software、vaapi 或 cuda 后重试",
         )?;
-        for key in ["hdr", "yuv444", "auto_bitrate"] {
+        for key in ["hdr", "yuv444"] {
             check(
                 s.get(key).is_none_or(|v| v == false),
-                "请求的 HDR、4:4:4 或自动码率能力尚未迁移",
+                "请求的 HDR 或4:4:4能力尚未迁移",
             )?;
         }
         check(
@@ -255,10 +262,14 @@ impl StreamOptions {
             host_audio: boolean("audio_on_host", false)?,
             local_audio: boolean("local_audio", true)?,
             packet: number("packet_size", 1024, 512, 1024)?,
+            decoder: s.get("decoder").and_then(Value::as_str).unwrap_or("software").into(),
+            auto_bitrate: boolean("auto_bitrate", false)?,
+            auto_bitrate_floor_kbps: number("auto_bitrate_floor_kbps", 4000, 1, 150000)?.min(number("bitrate_kbps", 20000, 1000, 150000)?),
         })
     }
     pub fn public(&self) -> Value {
-        json!({"width":self.width,"height":self.height,"fps":self.fps,"bitrate_kbps":self.bitrate,"codec":self.codec,"decoder":"ffmpeg-software","local_audio":self.local_audio,"host_audio":self.host_audio})
+        json!({"width":self.width,"height":self.height,"fps":self.fps,"bitrate_kbps":self.bitrate,"codec":self.codec,"decoder":self.decoder,"local_audio":self.local_audio,"host_audio":self.host_audio,
+          "auto_bitrate":self.auto_bitrate,"auto_bitrate_floor_kbps":self.auto_bitrate_floor_kbps})
     }
 }
 pub(crate) fn bootstrap(
@@ -270,12 +281,13 @@ pub(crate) fn bootstrap(
     cancelled: Arc<AtomicBool>,
 ) -> Result<ViewerBootstrap> {
     check(!cancelled.load(Ordering::Acquire), "会话已取消")?;
-    let value = json!({"protocol":"farloom-noqt-viewer","protocol_version":1,"command":binding.command,
+    let mut value = json!({"protocol":"farloom-noqt-viewer","protocol_version":1,"command":binding.command,
         "request_id":binding.request.request_id,"generation":binding.request.generation,
         "authorization":{"host_uuid":binding.host_uuid,"app_id":binding.app_id,"consent_generation":binding.request.consent_generation,
             "paired":true,"tls_pin_verified":true},"server":server,
         "stream":{"width":stream.width,"height":stream.height,"fps":stream.fps,"bitrate_kbps":stream.bitrate,"codec":stream.codec,
-            "packet_size":stream.packet,"local_audio":stream.local_audio,"remote_input_key":crypto::hex(key),"remote_input_iv":crypto::hex(iv)}});
+            "packet_size":stream.packet,"local_audio":stream.local_audio,"decoder":stream.decoder,"remote_input_key":crypto::hex(key),"remote_input_iv":crypto::hex(iv)}});
+    if stream.decoder.is_empty() { value["stream"].as_object_mut().unwrap().remove("decoder"); }
     let mut bytes = serde_json::to_vec(&value).map_err(|_| "原生启动数据编码失败")?;
     check(bytes.len() <= 16384, "原生启动数据过大")?;
     bytes.push(b'\n');
@@ -284,4 +296,32 @@ pub(crate) fn bootstrap(
         binding,
         cancelled,
     })
+}
+
+#[cfg(test)]
+mod minimum_resolution_tests {
+    use super::*;
+    #[test]
+    fn automatic_bitrate_keeps_normal_launch_format_and_preferences() {
+        let s=StreamOptions::from_record(&json!({"settings":{"width":2560,"height":1440,"fps":90,
+            "bitrate_kbps":40000,"auto_bitrate":true,"auto_bitrate_floor_kbps":6000}}),257).unwrap();
+        assert_eq!((s.width,s.height,s.fps,s.bitrate),(2560,1440,90,40000));
+        assert_eq!(s.public()["auto_bitrate"],true);
+        assert_eq!(s.public()["auto_bitrate_floor_kbps"],6000);
+        assert_eq!(StreamOptions::from_record(&json!({"settings":{}}),257).unwrap().public()["auto_bitrate"],false);
+    }
+    #[test]
+    fn minimum_resolution_requires_an_explicit_supported_tier() {
+        for (w,h) in [(640,360),(1280,720),(1600,900),(1920,1200),(2560,1080),(7680,4320)] {
+            let r=json!({"settings":{"width":w,"height":h}});
+            assert!(StreamOptions::from_record(&r,257).err().unwrap().contains("1080P"));
+        }
+        for (w,h) in [(1920,1080),(2560,1440),(3840,2160)] {
+            let r=json!({"settings":{"width":w,"height":h,"fps":90,"bitrate_kbps":18500}});
+            let s=StreamOptions::from_record(&r,257).unwrap();
+            assert_eq!((s.width,s.height,s.fps,s.bitrate),(w,h,90,18500));
+        }
+        let s=StreamOptions::from_record(&json!({"settings":{}}),257).unwrap();
+        assert_eq!((s.width,s.height,s.fps,s.bitrate),(1920,1080,60,20000));
+    }
 }

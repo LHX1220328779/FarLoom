@@ -38,7 +38,7 @@ bool PipeReader::next(std::string& line, size_t limit, int waitMs) {
     const auto size=read(fd_,buf,sizeof(buf));
     if (size>0) {
         pending_.append(buf,size_t(size)); eraseSecret(buf,size_t(size));
-        if (pending_.size()>MaxStartBytes+4096) throw std::runtime_error("Viewer input buffer exceeded");
+        if (pending_.size()>limit+4096) throw std::runtime_error("Viewer input buffer exceeded");
         return take();
     }
     if (size==0) eof_=true;
@@ -55,7 +55,7 @@ void EventWriter::send(Json j) {
     auto line=j.dump(-1,' ',false,Json::error_handler_t::replace)+"\n";
     std::lock_guard<std::mutex> lock(mutex_);
     if (failed_ || closing_) return;
-    if (queue_.size()>=128 || bytes_+line.size()>128*1024 || line.size()>MaxStartBytes) { failed_=true; ready_.notify_one(); return; }
+    if (queue_.size()>=128 || bytes_+line.size()>1024*1024 || line.size()>MaxEventBytes) { failed_=true; ready_.notify_one(); return; }
     bytes_+=line.size(); queue_.push_back(std::move(line)); ready_.notify_one();
 }
 void EventWriter::finish() {

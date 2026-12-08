@@ -1,0 +1,670 @@
+--- a/app/src/main/java/com/limelight/FarLoomPreferences.java
++++ b/app/src/main/java/com/limelight/FarLoomPreferences.java
+@@ -46,6 +46,7 @@
+     private FarLoomUi.PageColumn root;
+     private LinearLayout content, group;
+     private int draft=-1;
++    private int formatWidth=-1, formatHeight=-1, formatRate=-1;
+     private boolean rendered;
+ 
+     @Override protected void onCreate(Bundle state) {
+@@ -60,17 +61,20 @@
+         if (state!=null) {
+             try { page=Page.valueOf(state.getString("flp.page",entry.name())); } catch(IllegalArgumentException ignored) { page=entry; }
+         }
+-        if (state!=null) draft=state.getInt("flp.draft",-1);
++        if (state!=null) {
++            draft=state.getInt("flp.draft",-1);
++            formatWidth=state.getInt("flp.width",-1);formatHeight=state.getInt("flp.height",-1);formatRate=state.getInt("flp.fps",-1);
++        }
+         root=new FarLoomUi.PageColumn(this,null);
+         root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundResource(R.drawable.fl_workspace);
+         setContentView(root); FarLoomUi.installPage(this,false);
+         if (Build.VERSION.SDK_INT >= 33) getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0,this::up);
+     }
+     @Override protected void onResume() { super.onResume(); render(0); }
+-    @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); b.putString("flp.page",page.name()); b.putInt("flp.draft",draft); }
++    @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); b.putString("flp.page",page.name()); b.putInt("flp.draft",draft); b.putInt("flp.width",formatWidth); b.putInt("flp.height",formatHeight); b.putInt("flp.fps",formatRate); }
+     @Override public void onBackPressed() { up(); }
+     private void up() { if (page==entry||page.parent==null) finish(); else go(page.parent,-1); }
+-    private void go(Page next,int direction) { page=next; draft=-1; render(direction); }
++    private void go(Page next,int direction) { page=next; draft=-1; formatWidth=formatHeight=formatRate=-1; render(direction); }
+     private int dp(float n) { return Math.round(getResources().getDisplayMetrics().density*n); }
+     private int color(int id) { return getResources().getColor(id); }
+     private GradientDrawable fill(int id,float radius) {
+@@ -183,26 +187,46 @@
+     private void footer(String value) {TextView t=text(value,13,R.color.fl_muted,false);t.setPaddingRelative(dp(4),dp(9),0,0);content.addView(t);}
+     private void setInput(boolean value){PreferenceConfiguration.saveTouchscreenTrackpad(this,value);up();}
+     private void formats() {
+-        final String current=resolution(config);boolean included=false;
++        if(formatWidth<0) {formatWidth=config.width;formatHeight=config.height;formatRate=config.fps;}
++        final Display display=getWindowManager().getDefaultDisplay();
+         if(page==Page.RESOLUTION) {
+-            Display display=getWindowManager().getDefaultDisplay();
+             for(FarLoomVideoMode mode:FarLoomVideoMode.values()) {
+-                int w=mode.width,h=mode.height;String res=w+"x"+h;boolean selected=res.equals(current);
+-                FarLoomResolutionChoice availability=options.resolutionChoice(display,w,h,config.fps,config.videoFormat,config.enableHdr,selected);
+-                boolean enabled=availability!=FarLoomResolutionChoice.UNAVAILABLE;
+-                included|=selected;choice(mode.title,dimensions(w,h)+(enabled?"":" · "+getString(R.string.flp_resolution_unavailable)),
+-                        selected,enabled,()->{if(!selected)options.setFormat(res,config.fps);up();});
+-            }
+-            if(!included)footer(getString(R.string.flp_saved_value,dimensions(config.width,config.height)));
++                final int w=mode.width,h=mode.height;
++                boolean selected=w==formatWidth&&h==formatHeight;
++                boolean enabled=options.resolutionChoice(display,w,h,formatRate,config.videoFormat,config.enableHdr,selected)
++                        !=FarLoomResolutionChoice.UNAVAILABLE;
++                choice(mode.title,dimensions(w,h)+(enabled?"":" · "+getString(R.string.flp_resolution_unavailable)),selected,enabled,
++                        ()->{formatWidth=w;formatHeight=h;render(0);});
++            }
+         } else {
+             for(int fps:FarLoomVideoMode.rates()) {
+-                boolean selected=config.fps==fps;
+-                boolean enabled=selected||options.offersRate(getWindowManager().getDefaultDisplay(),fps,config.unlockFps);
+-                included|=selected;choice(rate(fps),enabled?null:getString(R.string.flp_rate_unavailable),selected,enabled,
+-                        ()->{if(!selected)options.setFormat(current,fps);up();});
+-            }
+-            if(!included)footer(getString(R.string.flp_saved_value,rate(config.fps)));
+-        }
++                boolean selected=formatRate==fps;
++                boolean enabled=selected||options.offersRate(display,fps,config.unlockFps);
++                choice(rate(fps),enabled?null:getString(R.string.flp_rate_unavailable),selected,enabled,
++                        ()->{formatRate=fps;render(0);});
++            }
++        }
++        if(FarLoomVideoMode.match(formatWidth,formatHeight)==null) {
++            footer(getString(R.string.flp_saved_value,dimensions(config.width,config.height)));
++            footer(R.string.fls_resolution_selection_required);
++            if(page==Page.FPS) {
++                section(0);row(R.id.flpResolution,0,R.string.flp_resolution,null,()->go(Page.RESOLUTION,1));
++            }
++        }
++        LinearLayout actions=column();actions.setBackgroundResource(R.drawable.fl_glass_nav);pad(actions,8,6);
++        TextView summary=text(dimensions(formatWidth,formatHeight)+" · "+rate(formatRate)+" · "+mbps(config.bitrate)+" Mbps",14,R.color.fl_muted,false);
++        summary.setGravity(Gravity.CENTER);summary.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
++        actions.addView(summary,lp(MATCH,WRAP));
++        Button apply=new Button(this,null,0,R.style.FlPrimary);apply.setId(R.id.flpSave);apply.setText(R.string.flp_save);
++        apply.setEnabled(FarLoomVideoMode.match(formatWidth,formatHeight)!=null);
++        apply.setOnClickListener(view->{
++            if(options.resolutionChoice(display,formatWidth,formatHeight,formatRate,config.videoFormat,config.enableHdr,false)
++                    ==FarLoomResolutionChoice.UNAVAILABLE) {
++                Toast.makeText(this,R.string.fls_resolution_device,Toast.LENGTH_LONG).show();return;
++            }
++            options.setFormat(formatWidth+"x"+formatHeight,formatRate);up();
++        });
++        actions.addView(apply,lp(MATCH,WRAP));root.addView(actions,lp(MATCH,WRAP));
+     }
+     private void stats() {
+         rule(16);Switch toggle=new Switch(this);toggle.setId(R.id.flpStats);toggle.setText(R.string.flp_stats);toggle.setTextSize(16);toggle.setTextColor(color(R.color.fl_text));
+--- a/app/src/main/java/com/limelight/Game.java
++++ b/app/src/main/java/com/limelight/Game.java
+@@ -467,6 +467,12 @@
+             });
+         }
+ 
++        // Keep historical selections visible, but never start their media session.
++        if (com.limelight.preferences.FarLoomVideoMode.match(prefConfig.width, prefConfig.height) == null) {
++            rejectStreamRequest(getString(R.string.fls_resolution_selection_required));
++            return;
++        }
++
+         // Warn the user if they're on a metered connection
+         ConnectivityManager connMgr = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+         if (connMgr.isActiveNetworkMetered()) {
+@@ -562,6 +568,12 @@
+         // Check if the user has enabled performance stats overlay
+         if (prefConfig.enablePerfOverlay) {
+             performanceOverlayView.setVisibility(View.VISIBLE);
++        }
++
++        if (!MediaCodecDecoderRenderer.supportsRequestedResolution(prefConfig.videoFormat, willStreamHdr,
++                prefConfig.width, prefConfig.height, prefConfig.fps)) {
++            rejectStreamRequest(getString(R.string.fls_resolution_device));
++            return;
+         }
+ 
+         decoderRenderer = new MediaCodecDecoderRenderer(
+@@ -4330,6 +4342,13 @@
+         FarLoomEventLog.record("stream", "video_size", "width_" + width + "_height_" + height);
+         runOnUiThread(() -> {
+             if (stopRequested || isFinishing() || isDestroyed()) return;
++            if (!com.limelight.nvstream.FarLoomVideoContract.matchesRequestedSize(
++                    prefConfig.width, prefConfig.height, width, height)) {
++                displayedFailureDialog = true;
++                stopConnection();
++                rejectStreamRequest(getString(R.string.fls_resolution_mismatch));
++                return;
++            }
+             if (streamView.setVideoSize(width, height)) {
+                 hideSessionKeyboard();
+                 inputViewport.forgetTarget();
+--- a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
++++ b/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
+@@ -736,6 +736,10 @@
+ 
+     @Override
+     public int setup(int format, int width, int height, int redrawRate) {
++        if (!FarLoomVideoContract.matchesRequestedSize(prefs.width, prefs.height, width, height)) {
++            outputListener.onVideoSizeChanged(width, height);
++            return -1;
++        }
+         this.initialWidth = width;
+         this.initialHeight = height;
+         this.videoFormat = format;
+@@ -751,6 +755,17 @@
+         return FarLoomVideoContract.visibleExtent(format.getInteger(key),
+                 format.containsKey(start) ? format.getInteger(start) : -1,
+                 format.containsKey(end) ? format.getInteger(end) : -1, fallback);
++    }
++
++    private boolean acceptOutputFormat() {
++        outputFormat = videoDecoder.getOutputFormat();
++        LimeLog.info("New output format: " + outputFormat);
++        int width = outputExtent(outputFormat, MediaFormat.KEY_WIDTH, "crop-left", "crop-right", initialWidth);
++        int height = outputExtent(outputFormat, MediaFormat.KEY_HEIGHT, "crop-top", "crop-bottom", initialHeight);
++        boolean accepted = FarLoomVideoContract.matchesRequestedSize(prefs.width, prefs.height, width, height);
++        if (!accepted) stopping = true;
++        outputListener.onVideoSizeChanged(width, height);
++        return accepted;
+     }
+ 
+     // All threads that interact with the MediaCodec instance must call this function regularly!
+@@ -1109,6 +1124,13 @@
+                                     lastIndex = outIndex;
+                                     presentationTimeUs = info.presentationTimeUs;
+                                     outputFlags = info.flags;
++                                }
++
++                                // The draining dequeue also consumes format-change events.
++                                // Check it before submitting the held frame for presentation.
++                                if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !acceptOutputFormat()) {
++                                    videoDecoder.releaseOutputBuffer(lastIndex, false);
++                                    return;
+                                 }
+ 
+                                 if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
+@@ -1170,12 +1192,7 @@
+                                 case MediaCodec.INFO_TRY_AGAIN_LATER:
+                                     break;
+                                 case MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
+-                                    LimeLog.info("Output format changed");
+-                                    outputFormat = videoDecoder.getOutputFormat();
+-                                    LimeLog.info("New output format: " + outputFormat);
+-                                    outputListener.onVideoSizeChanged(
+-                                            outputExtent(outputFormat, MediaFormat.KEY_WIDTH, "crop-left", "crop-right", initialWidth),
+-                                            outputExtent(outputFormat, MediaFormat.KEY_HEIGHT, "crop-top", "crop-bottom", initialHeight));
++                                    if (!acceptOutputFormat()) return;
+                                     break;
+                                 default:
+                                     break;
+--- a/app/src/main/java/com/limelight/nvstream/FarLoomVideoContract.java
++++ b/app/src/main/java/com/limelight/nvstream/FarLoomVideoContract.java
+@@ -2,6 +2,10 @@
+ 
+ /** Preflight capability checks. Missing declarations remain unknown; RTSP must enforce the request. */
+ public final class FarLoomVideoContract {
++    public static boolean matchesRequestedSize(int requestedWidth, int requestedHeight, int width, int height) {
++        return com.limelight.preferences.FarLoomVideoMode.match(requestedWidth, requestedHeight) != null
++                && width == requestedWidth && height == requestedHeight;
++    }
+     public static int visibleExtent(int coded, int first, int last, int fallback) {
+         if (coded <= 0) return fallback;
+         if (first == -1 && last == -1) return coded;
+--- a/app/src/main/java/com/limelight/nvstream/StreamConfiguration.java
++++ b/app/src/main/java/com/limelight/nvstream/StreamConfiguration.java
+@@ -2,6 +2,7 @@
+ 
+ import com.limelight.nvstream.http.NvApp;
+ import com.limelight.nvstream.jni.MoonBridge;
++import com.limelight.preferences.FarLoomVideoMode;
+ 
+ public class StreamConfiguration {
+     public static final int INVALID_APP_ID = 0;
+@@ -158,6 +159,8 @@
+         }
+ 
+         public StreamConfiguration build() {
++            FarLoomVideoMode.requireSupported(config.width, config.height);
++            if (config.enableAdaptiveResolution) throw new IllegalArgumentException("Adaptive resolution is not supported");
+             return config;
+         }
+     }
+@@ -165,8 +168,8 @@
+     private StreamConfiguration() {
+         // Set default attributes
+         this.app = new NvApp("Steam");
+-        this.width = 1280;
+-        this.height = 720;
++        this.width = 1920;
++        this.height = 1080;
+         this.refreshRate = 60;
+         this.launchRefreshRate = 60;
+         this.bitrate = 10000;
+--- a/app/src/main/java/com/limelight/preferences/FarLoomResolutionChoice.java
++++ b/app/src/main/java/com/limelight/preferences/FarLoomResolutionChoice.java
+@@ -9,10 +9,10 @@
+ 
+     static FarLoomResolutionChoice classify(boolean fitsDisplay, boolean selected, PreferenceConfiguration.FormatOption format,
+                                            boolean hdr, int width, int height, int fps, DecoderSupport decoder) {
+-        if (fitsDisplay) return DISPLAY;
+-        if (selected) return ABOVE_DISPLAY;
++        if (FarLoomVideoMode.match(width, height) == null) return UNAVAILABLE;
+         try {
+-            return decoder.supports(format, hdr, width, height, fps) ? ABOVE_DISPLAY : UNAVAILABLE;
++            return decoder.supports(format, hdr, width, height, fps)
++                    ? (fitsDisplay ? DISPLAY : ABOVE_DISPLAY) : UNAVAILABLE;
+         } catch (RuntimeException unavailable) {
+             return UNAVAILABLE;
+         }
+--- /dev/null
++++ b/app/src/main/java/com/limelight/preferences/FarLoomStoredVideo.java
+@@ -0,0 +1,42 @@
++package com.limelight.preferences;
++
++/** Read historical video selections without rewriting preferences or choosing a replacement. */
++public final class FarLoomStoredVideo {
++    public final int width, height, fps;
++    private FarLoomStoredVideo(int width, int height, int fps) {
++        this.width = width; this.height = height; this.fps = fps;
++    }
++
++    public static int[] parseResolution(String value) {
++        if (value == null) return new int[]{0, 0};
++        switch (value.toLowerCase(java.util.Locale.ROOT)) {
++            // These aliases are read-only migration inputs, never offered stream modes.
++            case "360p": return new int[]{640, 360};
++            case "480p": return new int[]{854, 480};
++            case "720p": return new int[]{1280, 720};
++            case "1080p": return new int[]{1920, 1080};
++            case "1440p": return new int[]{2560, 1440};
++            case "4k": return new int[]{3840, 2160};
++            default:
++                if (!value.matches("[0-9]{1,5}x[0-9]{1,5}")) return new int[]{0, 0};
++                String[] parts = value.split("x");
++                return new int[]{Integer.parseInt(parts[0]), Integer.parseInt(parts[1])};
++        }
++    }
++
++    public static FarLoomStoredVideo read(String legacy, String resolution, String rate) {
++        if (legacy != null) {
++            for (String suffix : new String[]{"30", "60"}) {
++                if (legacy.endsWith(suffix)) {
++                    int[] size = parseResolution(legacy.substring(0, legacy.length() - suffix.length()));
++                    return new FarLoomStoredVideo(size[0], size[1], Integer.parseInt(suffix));
++                }
++            }
++            return new FarLoomStoredVideo(0, 0, 60);
++        }
++        int[] size = parseResolution(resolution);
++        int fps;
++        try { fps = Integer.parseInt(rate); } catch (RuntimeException invalid) { fps = 0; }
++        return new FarLoomStoredVideo(size[0], size[1], fps);
++    }
++}
+--- a/app/src/main/java/com/limelight/preferences/FarLoomStreamDraft.java
++++ b/app/src/main/java/com/limelight/preferences/FarLoomStreamDraft.java
+@@ -10,6 +10,7 @@
+     }
+ 
+     public void validate() {
++        FarLoomVideoMode.requireSupported(width, height);
+         if (width <= 0 || height <= 0 || width > 16384 || height > 16384 || fps <= 0 || fps > 1000
+                 || bitrate < 500 || bitrate > 150000 || !("auto".equals(codec) || "neverh265".equals(codec)
+                 || "forceh265".equals(codec) || "forceav1".equals(codec))) throw new IllegalArgumentException("stream request");
+--- a/app/src/main/java/com/limelight/preferences/FarLoomVideoMode.java
++++ b/app/src/main/java/com/limelight/preferences/FarLoomVideoMode.java
+@@ -2,7 +2,6 @@
+ 
+ /** Resolution, frame rate and bitrate are independent requests in every video picker. */
+ public enum FarLoomVideoMode {
+-    HD("720P", 1280, 720),
+     FULL_HD("1080P", 1920, 1080),
+     QHD("2K", 2560, 1440),
+     UHD("4K", 3840, 2160);
+@@ -30,6 +29,11 @@
+         return mode == null ? width + " × " + height : mode.title;
+     }
+ 
++    public static void requireSupported(int width, int height) {
++        if (match(width, height) == null) throw new IllegalArgumentException(
++                "此分辨率不再支持。请在画质设置选择 1080P、2K 或 4K，确认应用后重新连接。");
++    }
++
+     public static int[] rates() { return RATES.clone(); }
+     public static int[] bitrates() { return BITRATES.clone(); }
+ 
+--- a/app/src/main/java/com/limelight/preferences/FarLoomVideoOptions.java
++++ b/app/src/main/java/com/limelight/preferences/FarLoomVideoOptions.java
+@@ -37,13 +37,13 @@
+     private boolean supportsRequestedResolution(PreferenceConfiguration.FormatOption format, boolean hdr,
+                                                 int width, int height, int fps) {
+         GlPreferences gl = GlPreferences.readPreferences(context);
+-        if (!Build.FINGERPRINT.equals(gl.savedFingerprint) || gl.glRenderer.isEmpty()) return false;
+-        MediaCodecHelper.initialize(context, gl.glRenderer);
++        // Tauri can reach settings without the legacy GL cache. Codec size/rate
++        // capability is queried directly; absent GL metadata is not a size limit.
++        MediaCodecHelper.initialize(context, Build.FINGERPRINT.equals(gl.savedFingerprint) ? gl.glRenderer : "");
+         return MediaCodecDecoderRenderer.supportsRequestedResolution(format, hdr, width, height, fps);
+     }
+ 
+     private static boolean fitsDisplay(Display display, int w, int h) {
+-        if (w <= 1280) return true;
+         if (Build.VERSION.SDK_INT >= 23) {
+             for (Display.Mode mode : display.getSupportedModes()) {
+                 int a=mode.getPhysicalWidth(), b=mode.getPhysicalHeight();
+@@ -68,13 +68,15 @@
+     }
+ 
+     public void setFormat(String resolution, int rate) {
++        int[] size = FarLoomStoredVideo.parseResolution(resolution);
++        FarLoomVideoMode.requireSupported(size[0], size[1]);
+         int bitrate = current().bitrate;
+-        prefs.edit().putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, resolution)
+-                .putString(PreferenceConfiguration.FPS_PREF_STRING, Integer.toString(rate))
+-                .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, bitrate).apply();
++        setQuality(size[0], size[1], rate, bitrate);
+     }
+     void setQuality(int width, int height, int fps, int bitrate) {
+-        prefs.edit().putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, width + "x" + height)
++        FarLoomVideoMode.requireSupported(width, height);
++        prefs.edit().remove(PreferenceConfiguration.LEGACY_RES_FPS_PREF_STRING)
++                .putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, width + "x" + height)
+                 .putString(PreferenceConfiguration.FPS_PREF_STRING, Integer.toString(fps))
+                 .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, bitrate).apply();
+     }
+@@ -90,7 +92,8 @@
+ 
+     public void applyStream(FarLoomStreamDraft draft) {
+         draft.validate();
+-        prefs.edit().putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, draft.width + "x" + draft.height)
++        prefs.edit().remove(PreferenceConfiguration.LEGACY_RES_FPS_PREF_STRING)
++                .putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, draft.width + "x" + draft.height)
+                 .putString(PreferenceConfiguration.FPS_PREF_STRING, Integer.toString(draft.fps))
+                 .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, draft.bitrate)
+                 .putString("video_format", draft.codec).apply();
+--- a/app/src/main/java/com/limelight/preferences/FarLoomWorkbenchVideo.java
++++ b/app/src/main/java/com/limelight/preferences/FarLoomWorkbenchVideo.java
+@@ -61,18 +61,11 @@
+     private void refreshChoices(int fps) {
+         Display display = activity.getWindowManager().getDefaultDisplay();
+         JSONArray resolutions = new JSONArray(), rates = new JSONArray(), bitrates = new JSONArray();
+-        boolean knownMode = false, knownRate = false, knownBitrate = false;
++        boolean knownRate = false, knownBitrate = false;
+         for (FarLoomVideoMode mode : FarLoomVideoMode.values()) {
+-            boolean selected = mode.width == original.width && mode.height == original.height;
+-            knownMode |= selected;
+             boolean available = resolutionAvailable(display, mode.width, mode.height, fps);
+             resolutions.put(json("value", mode.width + "x" + mode.height, "label", mode.title,
+                     "note", mode.width + " × " + mode.height + (available ? "" : " · " + activity.getString(R.string.flp_resolution_unavailable)), "disabled", !available));
+-        }
+-        if (!knownMode) {
+-            JSONObject saved = legacy(original.width + "x" + original.height, original.width + " × " + original.height);
+-            put(saved, "disabled", !resolutionAvailable(display, original.width, original.height, fps));
+-            resolutions.put(saved);
+         }
+         for (int rate : FarLoomVideoMode.rates()) {
+             knownRate |= rate == original.fps;
+@@ -93,7 +86,7 @@
+ 
+     private boolean resolutionAvailable(Display display, int width, int height, int fps) {
+         boolean savedResolution = width == original.width && height == original.height;
+-        if (!savedResolution && FarLoomVideoMode.match(width, height) == null) return false;
++        if (FarLoomVideoMode.match(width, height) == null) return false;
+         return options.resolutionChoice(display, width, height, fps, original.videoFormat, original.enableHdr,
+                 savedResolution && fps == original.fps)
+                 != FarLoomResolutionChoice.UNAVAILABLE;
+@@ -129,6 +122,7 @@
+         if (!currentEdit()) return false;
+         if (draft == null) return fail("画质选项不完整。请重新打开画质设置。");
+         int width = integer(draft, "width"), height = integer(draft, "height"), fps = integer(draft, "fps"), bitrate = integer(draft, "bitrateKbps");
++        if (FarLoomVideoMode.match(width, height) == null) return fail(activity.getString(R.string.fls_resolution_selection_required));
+         Display display = activity.getWindowManager().getDefaultDisplay();
+         if (!rateAvailable(display, fps)) return fail("此帧率当前不可用。请选择可用帧率后重试。");
+         if (!resolutionAvailable(display, width, height, fps)) {
+--- a/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
++++ b/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
+@@ -36,7 +36,7 @@
+         LEFT
+     }
+ 
+-    private static final String LEGACY_RES_FPS_PREF_STRING = "list_resolution_fps";
++    static final String LEGACY_RES_FPS_PREF_STRING = "list_resolution_fps";
+     private static final String LEGACY_ENABLE_51_SURROUND_PREF_STRING = "checkbox_51_surround";
+ 
+     static final String RESOLUTION_PREF_STRING = "list_resolution";
+@@ -95,7 +95,8 @@
+     private static final String GAMEPAD_MOTION_SENSORS_PREF_STRING = "checkbox_gamepad_motion_sensors";
+     private static final String GAMEPAD_MOTION_FALLBACK_PREF_STRING = "checkbox_gamepad_motion_fallback";
+ 
+-    static final String DEFAULT_RESOLUTION = "1280x720";
++    static final String DEFAULT_RESOLUTION = "1920x1080";
++    static final int DEFAULT_BITRATE_KBPS = 10000;
+     static final String DEFAULT_FPS = "60";
+     private static final boolean DEFAULT_SOPS = true;
+     private static final boolean DEFAULT_DISABLE_TOASTS = false;
+@@ -139,9 +140,6 @@
+     public static final int FRAME_PACING_CAP_FPS = 2;
+     public static final int FRAME_PACING_MAX_SMOOTHNESS = 3;
+ 
+-    public static final String RES_360P = "640x360";
+-    public static final String RES_480P = "854x480";
+-    public static final String RES_720P = "1280x720";
+     public static final String RES_1080P = "1920x1080";
+     public static final String RES_1440P = "2560x1440";
+     public static final String RES_4K = "3840x2160";
+@@ -183,27 +181,7 @@
+     public boolean gamepadMotionSensorsFallbackToDevice;
+ 
+     public static boolean isNativeResolution(int width, int height) {
+-        // It's not a native resolution if it matches an existing resolution option
+-        if (width == 640 && height == 360) {
+-            return false;
+-        }
+-        else if (width == 854 && height == 480) {
+-            return false;
+-        }
+-        else if (width == 1280 && height == 720) {
+-            return false;
+-        }
+-        else if (width == 1920 && height == 1080) {
+-            return false;
+-        }
+-        else if (width == 2560 && height == 1440) {
+-            return false;
+-        }
+-        else if (width == 3840 && height == 2160) {
+-            return false;
+-        }
+-
+-        return true;
++        return FarLoomVideoMode.match(width, height) == null;
+     }
+ 
+     // If we have a screen that has semi-square dimensions, we may want to change our behavior
+@@ -231,61 +209,10 @@
+         return isSquarishScreen(width, height);
+     }
+ 
+-    private static String convertFromLegacyResolutionString(String resString) {
+-        if (resString.equalsIgnoreCase("360p")) {
+-            return RES_360P;
+-        }
+-        else if (resString.equalsIgnoreCase("480p")) {
+-            return RES_480P;
+-        }
+-        else if (resString.equalsIgnoreCase("720p")) {
+-            return RES_720P;
+-        }
+-        else if (resString.equalsIgnoreCase("1080p")) {
+-            return RES_1080P;
+-        }
+-        else if (resString.equalsIgnoreCase("1440p")) {
+-            return RES_1440P;
+-        }
+-        else if (resString.equalsIgnoreCase("4K")) {
+-            return RES_4K;
+-        }
+-        else {
+-            // Should be unreachable
+-            return RES_720P;
+-        }
+-    }
+-
+-    private static int getWidthFromResolutionString(String resString) {
+-        return Integer.parseInt(resString.split("x")[0]);
+-    }
+-
+-    private static int getHeightFromResolutionString(String resString) {
+-        return Integer.parseInt(resString.split("x")[1]);
+-    }
+-
+-    private static String getResolutionString(int width, int height) {
+-        switch (height) {
+-            case 360:
+-                return RES_360P;
+-            case 480:
+-                return RES_480P;
+-            default:
+-            case 720:
+-                return RES_720P;
+-            case 1080:
+-                return RES_1080P;
+-            case 1440:
+-                return RES_1440P;
+-            case 2160:
+-                return RES_4K;
+-        }
+-    }
+-
+     public static int getDefaultBitrate(String resString, String fpsString) {
+-        int width = getWidthFromResolutionString(resString);
+-        int height = getHeightFromResolutionString(resString);
+-        int fps = Integer.parseInt(fpsString);
++        FarLoomStoredVideo video = FarLoomStoredVideo.read(null, resString, fpsString);
++        int width = video.width, height = video.height, fps = video.fps;
++        if (width <= 0 || height <= 0 || fps <= 0) return DEFAULT_BITRATE_KBPS;
+ 
+         // This logic is shamelessly stolen from Moonlight Qt:
+         // https://github.com/moonlight-stream/moonlight-qt/blob/master/app/settings/streamingpreferences.cpp
+@@ -367,9 +294,14 @@
+ 
+     public static int getDefaultBitrate(Context context) {
+         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+-        return getDefaultBitrate(
++        // New-install bitrate is independent of the new 1080p default.
++        if (!prefs.contains(RESOLUTION_PREF_STRING) && !prefs.contains(LEGACY_RES_FPS_PREF_STRING))
++            return DEFAULT_BITRATE_KBPS;
++        FarLoomStoredVideo video = FarLoomStoredVideo.read(
++                prefs.getString(LEGACY_RES_FPS_PREF_STRING, null),
+                 prefs.getString(RESOLUTION_PREF_STRING, DEFAULT_RESOLUTION),
+                 prefs.getString(FPS_PREF_STRING, DEFAULT_FPS));
++        return getDefaultBitrate(video.width + "x" + video.height, Integer.toString(video.fps));
+     }
+ 
+     private static FormatOption getVideoFormatValue(Context context) {
+@@ -467,75 +399,12 @@
+             }
+         }
+ 
+-        String str = prefs.getString(LEGACY_RES_FPS_PREF_STRING, null);
+-        if (str != null) {
+-            if (str.equals("360p30")) {
+-                config.width = 640;
+-                config.height = 360;
+-                config.fps = 30;
+-            }
+-            else if (str.equals("360p60")) {
+-                config.width = 640;
+-                config.height = 360;
+-                config.fps = 60;
+-            }
+-            else if (str.equals("720p30")) {
+-                config.width = 1280;
+-                config.height = 720;
+-                config.fps = 30;
+-            }
+-            else if (str.equals("720p60")) {
+-                config.width = 1280;
+-                config.height = 720;
+-                config.fps = 60;
+-            }
+-            else if (str.equals("1080p30")) {
+-                config.width = 1920;
+-                config.height = 1080;
+-                config.fps = 30;
+-            }
+-            else if (str.equals("1080p60")) {
+-                config.width = 1920;
+-                config.height = 1080;
+-                config.fps = 60;
+-            }
+-            else if (str.equals("4K30")) {
+-                config.width = 3840;
+-                config.height = 2160;
+-                config.fps = 30;
+-            }
+-            else if (str.equals("4K60")) {
+-                config.width = 3840;
+-                config.height = 2160;
+-                config.fps = 60;
+-            }
+-            else {
+-                // Should never get here
+-                config.width = 1280;
+-                config.height = 720;
+-                config.fps = 60;
+-            }
+-
+-            prefs.edit()
+-                    .remove(LEGACY_RES_FPS_PREF_STRING)
+-                    .putString(RESOLUTION_PREF_STRING, getResolutionString(config.width, config.height))
+-                    .putString(FPS_PREF_STRING, ""+config.fps)
+-                    .apply();
+-        }
+-        else {
+-            // Use the new preference location
+-            String resStr = prefs.getString(RESOLUTION_PREF_STRING, PreferenceConfiguration.DEFAULT_RESOLUTION);
+-
+-            // Convert legacy resolution strings to the new style
+-            if (!resStr.contains("x")) {
+-                resStr = PreferenceConfiguration.convertFromLegacyResolutionString(resStr);
+-                prefs.edit().putString(RESOLUTION_PREF_STRING, resStr).apply();
+-            }
+-
+-            config.width = PreferenceConfiguration.getWidthFromResolutionString(resStr);
+-            config.height = PreferenceConfiguration.getHeightFromResolutionString(resStr);
+-            config.fps = Integer.parseInt(prefs.getString(FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS));
+-        }
++        // Reading old/unsupported video settings must not silently migrate or replace them.
++        FarLoomStoredVideo video = FarLoomStoredVideo.read(
++                prefs.getString(LEGACY_RES_FPS_PREF_STRING, null),
++                prefs.getString(RESOLUTION_PREF_STRING, DEFAULT_RESOLUTION),
++                prefs.getString(FPS_PREF_STRING, DEFAULT_FPS));
++        config.width = video.width; config.height = video.height; config.fps = video.fps;
+ 
+         if (!prefs.contains(SMALL_ICONS_PREF_STRING)) {
+             // We need to write small icon mode's default to disk for the settings page to display
+--- a/app/src/main/res/values/farloom.xml
++++ b/app/src/main/res/values/farloom.xml
+@@ -72,7 +72,7 @@
+     <string name="fl_guide_pin">4. 批准配对</string>
+     <string name="fl_guide_pin_body">在远岚选中设备并点「PIN 配对」，将手机显示的 PIN 填入主机上的 Sunshine 管理界面。只批准你发起的配对。</string>
+     <string name="fl_guide_quality">5. 处理连接和画质</string>
+-    <string name="fl_guide_quality_body">不稳定时，可在「画质与设置」把分辨率设为 720p、帧数设为 30，再把码率降到 4–6 Mbps；设置在下次连接时生效。断开只结束手机上的串流，不会退出电脑应用。</string>
++    <string name="fl_guide_quality_body">画质仅提供 1080P、2K 和 4K。网络不稳定时，可在「画质与设置」独立调整帧率或码率，确认应用后在下次连接生效，不会自动降低分辨率。旧低档设置需改选合规分辨率并应用后才能连接。断开只结束手机上的串流，不会退出电脑应用。</string>
+     <string name="fl_pair_done">配对完成。点按设备即可连接。</string>
+     <string name="fl_current_session">当前会话</string>
+     <string name="fl_ready">在线</string>
+--- a/app/src/main/res/values/fl_session_controls.xml
++++ b/app/src/main/res/values/fl_session_controls.xml
+@@ -20,7 +20,10 @@
+     <string name="fls_hdr_display">当前手机屏幕不支持 HDR10。请返回设备主页关闭 HDR 后再连接。</string>
+     <string name="fls_hdr_decoder">当前选择无法播放 HDR10。请返回设备主页选择受支持的编码，或关闭 HDR 后再连接。</string>
+     <string name="fls_hdr_host">被控电脑不支持所选的 HDR 画面。请返回设备主页调整画质后再连接。</string>
+-    <string name="fls_resolution_host">被控电脑不支持所选的分辨率。请返回设备主页调整分辨率后再连接。</string>
++    <string name="fls_resolution_host">被控电脑不支持所选的分辨率。请返回画质设置改选受支持的 1080P、2K 或 4K 并应用后再连接，不会自动降档。</string>
++    <string name="fls_resolution_selection_required">此分辨率不再支持。请返回「画质与设置」，选择 1080P、2K 或 4K 并确认应用后重新连接；帧率和码率保持原值。</string>
++    <string name="fls_resolution_device">当前设备未确认支持所选分辨率与帧率。请返回画质设置选择受支持的 1080P、2K 或 4K 并应用；设备无法支持 1080P 时不能连接，不会自动降档。</string>
++    <string name="fls_resolution_mismatch">实际视频尺寸与所选分辨率不一致，已停止连接。请核对被控端能力后重试，不会拉伸或降档继续。</string>
+     <string name="fls_pip_unavailable">系统暂时无法打开小窗，请检查这款应用的小窗权限后重试。</string>
+     <string name="fls_key_left">向左移动光标</string>
+     <string name="fls_key_up">向上移动光标</string>

@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Activity, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardPaste, Laptop, LoaderCircle, LogOut, Maximize2, Minimize2, Monitor, PanelsTopLeft, RefreshCw, ShieldCheck, SlidersHorizontal, Volume2, Wrench, X } from 'lucide-react';
 import type { Appearance, Quality, RemoteDisplay, Session, SessionTuning } from './host';
-import { autoBitrateFloor, formatBitrate, resolutionName } from './host';
+import { autoBitrateFloor, formatBitrate, resolutionName, supportedResolution } from './host';
 import { FileTransfer, type FileTransferState } from './FileTransfer';
 
 const clipboardMessages = {
@@ -27,13 +27,13 @@ type SessionViewport = { width: number; height: number; revision: number };
 type ViewerOptions = { display?: string; value?: number; quality?: VideoFormat; overlays?: OverlayRect[] };
 const command = <T,>(action: string, args: ViewerOptions = {}) => invoke<T>('viewer', { action, ...args });
 const resolutions: Resolution[] = [
-  { width: 1280, height: 720 }, { width: 1920, height: 1080 },
+  { width: 1920, height: 1080 },
   { width: 2560, height: 1440 }, { width: 3840, height: 2160 },
 ];
 const frameRates = [30, 60, 90, 120];
 const resolutionKey = ({ width, height }: Resolution) => `${width}x${height}`;
 const validFormat = (quality?: VideoFormat): quality is VideoFormat =>
-  !!quality && [quality.width, quality.height, quality.fps].every(value => Number.isSafeInteger(value) && value > 0);
+  !!quality && supportedResolution(quality) && Number.isSafeInteger(quality.fps) && quality.fps > 0;
 const screenName = (s: RemoteDisplay) => s.name || `屏幕 ${s.index + 1}`;
 const number = (n?: number, places = 0) => typeof n === 'number' ? n.toFixed(places) : '—';
 
@@ -317,8 +317,7 @@ export function RemoteTabs() {
     tuning?.pending === 'auto_rate_on' || tuning?.pending === 'auto_rate_off' ? '正在确认自动码率…' : '';
   const error = failure || view?.displays?.error || (panel === 'center' &&
     ((group === 'quality' && view?.qualityError) || tuning?.error));
-  const qualityPresets = liveFormat && !resolutions.some(option => resolutionKey(option) === resolutionKey(liveFormat))
-    ? [...resolutions, liveFormat] : resolutions;
+  const qualityPresets = resolutions;
   const fpsPresets = liveFormat && !frameRates.includes(liveFormat.fps) ? [...frameRates, liveFormat.fps] : frameRates;
   const groupNames = { quality: '画质', sound: '声音', stats: '连接状态', safety: '安全', tools: '工具', screens: '屏幕' };
   const screenInventory = <>

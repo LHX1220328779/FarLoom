@@ -1,0 +1,10 @@
+{
+  "tests/unit/test_confighttp.cpp": {
+    "reason": "Non-product upstream unit test embeds TLS private-key fixtures; omitted from public source, BUILD_TESTS=OFF.",
+    "sha256": "bdaf629544aed73625370b5516c92d0a8279fa02f2f6fbe870b1c444f79f784d"
+  },
+  "tests/unit/test_http_pairing.cpp": {
+    "reason": "Non-product upstream unit test embeds TLS private-key fixtures; omitted from public source, BUILD_TESTS=OFF.",
+    "sha256": "f3e104353fff0bc66d58d37c3e71e15a84ed8cfdb4fe2323f5666e2e7a02848d"
+  }
+}

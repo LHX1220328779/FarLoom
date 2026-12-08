@@ -4,6 +4,7 @@
 #include <Limelight.h>
 #include <array>
 #include <cstdint>
+#include <string_view>
 
 namespace viewer {
 struct InputSink {
@@ -12,12 +13,14 @@ struct InputSink {
     virtual int button(char, int) = 0;
     virtual int position(short, short, short, short) = 0;
     virtual int scroll(short, bool horizontal) = 0;
+    virtual int text(std::string_view) = 0;
 };
 struct MoonlightInputSink final : InputSink {
     int key(short k, char a, char m, char f) override { return LiSendKeyboardEvent2(k, a, m, f); }
     int button(char a, int b) override { return LiSendMouseButtonEvent(a, b); }
     int position(short x, short y, short w, short h) override { return LiSendMousePositionEvent(x, y, w, h); }
     int scroll(short n, bool h) override { return h ? LiSendHighResHScrollEvent(n) : LiSendHighResScrollEvent(n); }
+    int text(std::string_view s) override {return LiSendUtf8TextEvent(s.data(),static_cast<unsigned>(s.size()));}
 };
 struct Key { short code = 0; char extended = 0, flags = 0; };
 Key mapKey(SDL_Scancode);
@@ -37,6 +40,10 @@ public:
     bool releaseAll();
     void quarantine(const Uint8* keyboard, int count, Uint32 buttons);
     bool key(const SDL_KeyboardEvent&);
+    void setTextMode(bool);
+    bool textMode() const {return textMode_;}
+    void setComposing(bool v) {composing_=v;}
+    bool text(std::string_view);
     bool button(const SDL_MouseButtonEvent&, Viewport);
     bool motion(const SDL_MouseMotionEvent&, Viewport);
     bool wheel(const SDL_MouseWheelEvent&);
@@ -49,6 +56,7 @@ private:
     int width_, height_;
     bool connected_ = false, ready_ = false, focused_ = false, inhibited_ = false;
     bool releaseFailed_ = false;
+    bool textMode_=false, composing_=false;
     std::array<Key, SDL_NUM_SCANCODES> held_{};
     std::array<bool, SDL_NUM_SCANCODES> quarantineKeys_{};
     std::array<bool, 6> buttons_{}, quarantineButtons_{};

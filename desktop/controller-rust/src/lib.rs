@@ -1,5 +1,7 @@
 //! Native controller identity, pairing and authenticated HTTPS session launch.
 //! Linux/OpenSSL 3; one worker owns bounded I/O. It starts no viewer or Qt process.
+mod account;
+pub use account::{AccountIdentity, AccountGrant};
 mod crypto;
 mod files;
 pub use files::FileChannel;
@@ -23,6 +25,14 @@ pub use types::{
 };
 
 type Result<T> = std::result::Result<T, String>;
+/// Product stream sizes. Window/viewport dimensions are independent of this contract.
+pub fn supported_video_resolution(width: u32, height: u32) -> bool {
+    matches!((width, height), (1920, 1080) | (2560, 1440) | (3840, 2160))
+}
+pub fn validate_video_resolution(width: u32, height: u32) -> Result<()> {
+    check(supported_video_resolution(width, height),
+        "此分辨率不再支持。请在画质设置选择 1080P、2K 或 4K，确认应用后重新连接；帧率和码率保持原值。")
+}
 fn check(condition: bool, message: &str) -> Result<()> {
     if condition {
         Ok(())
@@ -33,6 +43,8 @@ fn check(condition: bool, message: &str) -> Result<()> {
 
 enum Operation {
     Inspect,
+    AccountInspect(AccountGrant),
+    AccountConnect(AccountGrant, ConnectConsent, Value),
     Pair(PairingCode),
     Connect(ConnectConsent, Value),
 }
@@ -83,7 +95,7 @@ impl State {
         "consent_generation":self.request.as_ref().map(|r|r.consent_generation),"host":self.host,"requested":self.requested,
         "authenticated":!self.host.is_null(),"paired":self.host["paired"]==true,"rendered":false,
         "bootstrap_available":self.bootstrap.is_some(),"capabilities":{"inspect":true,"manualPairing":true,"launch":true,"resume":true,
-            "discovery":false,"account":false,"files":false,"dns":false}})
+            "discovery":false,"account":true,"files":false,"dns":false}})
     }
 }
 struct Shared {
@@ -169,6 +181,14 @@ impl Controller {
         types::ViewerCaps::parse(&caps)?;
         self.submit(record, request, Operation::Connect(consent, caps))
     }
+    pub fn inspect_account(&self, record: Value, request: RequestIdentity, grant: AccountGrant) -> Result<()> {
+        check(grant.current(), "连接授权已失效")?;
+        self.submit(record, request, Operation::AccountInspect(grant))
+    }
+    pub fn connect_account(&self, record: Value, request: RequestIdentity, consent: ConnectConsent, caps: Value, grant: AccountGrant) -> Result<()> {
+        check(grant.current(), "连接授权已失效")?; consent.validate(&request)?; types::ViewerCaps::parse(&caps)?;
+        self.submit(record, request, Operation::AccountConnect(grant, consent, caps))
+    }
     fn submit(&self, record: Value, request: RequestIdentity, operation: Operation) -> Result<()> {
         check(!self.closed, "主控认证模块已关闭")?;
         request.validate()?;
@@ -197,9 +217,9 @@ impl Controller {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         state.phase = match operation {
-            Operation::Inspect => "inspecting",
+            Operation::Inspect | Operation::AccountInspect(_) => "inspecting",
             Operation::Pair(_) => "pairing",
-            Operation::Connect(..) => "authenticating",
+            Operation::Connect(..) | Operation::AccountConnect(..) => "authenticating",
         };
         state.busy = true;
         state.error = false;
@@ -338,6 +358,10 @@ fn run(root: PathBuf, shared: Arc<Shared>, receiver: Receiver<Message>) {
             &'static str,
             Option<files::Credentials>,
         )> = match job.operation {
+            Operation::AccountInspect(grant) => protocol::inspect_account(&grant, &job.cancelled, &mut network)
+                .map(|r| (r.public, Value::Null, None, None, "inspected", None)),
+            Operation::AccountConnect(grant, consent, caps) => protocol::connect_account(&grant, &job.record, &job.request, &consent, &caps, job.cancelled.clone(), &mut network, &mut stage)
+                .map(|r| (r.public["host"].clone(), r.public["requested"].clone(), Some(r.bootstrap), None, "launch_ready", Some(r.files))),
             Operation::Inspect => {
                 protocol::inspect(&root, &job.record, &job.cancelled, &mut network)
                     .map(|r| (r.public, Value::Null, None, None, "inspected", None))

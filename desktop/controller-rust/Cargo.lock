@@ -6,10 +6,19 @@ version = 4
 name = "farloom-controller"
 version = "0.1.0"
 dependencies = [
+ "farloom-files",
  "libc",
  "quick-xml",
  "serde_json",
  "socket2",
+]
+
+[[package]]
+name = "farloom-files"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

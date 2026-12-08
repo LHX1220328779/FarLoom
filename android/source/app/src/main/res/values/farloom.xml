@@ -72,7 +72,7 @@
     <string name="fl_guide_pin">4. 批准配对</string>
     <string name="fl_guide_pin_body">在远岚选中设备并点「PIN 配对」，将手机显示的 PIN 填入主机上的 Sunshine 管理界面。只批准你发起的配对。</string>
     <string name="fl_guide_quality">5. 处理连接和画质</string>
-    <string name="fl_guide_quality_body">不稳定时，可在「画质与设置」把分辨率设为 720p、帧数设为 30，再把码率降到 4–6 Mbps；设置在下次连接时生效。断开只结束手机上的串流，不会退出电脑应用。</string>
+    <string name="fl_guide_quality_body">画质仅提供 1080P、2K 和 4K。网络不稳定时，可在「画质与设置」独立调整帧率或码率，确认应用后在下次连接生效，不会自动降低分辨率。旧低档设置需改选合规分辨率并应用后才能连接。断开只结束手机上的串流，不会退出电脑应用。</string>
     <string name="fl_pair_done">配对完成。点按设备即可连接。</string>
     <string name="fl_current_session">当前会话</string>
     <string name="fl_ready">在线</string>

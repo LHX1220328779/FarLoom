@@ -1,4 +1,4 @@
-import { attachPreview, baseAppearance } from './host';
+import { attachPreview, baseAppearance, supportedResolution, resolutionCorrection } from './host';
 import type { Choice, Quality, State } from './host';
 
 // Used by Vite's browser workspace only. Product previews use their native hosts.
@@ -10,7 +10,7 @@ export function startBrowserPreview() {
     platform: 'desktop', demo: true, selected: '0', quality: settings[0], devices: [
       { id: '0', name: '设计工作站', status: '已保存' }, { id: '1', name: '书房电脑', status: '已保存' },
     ], appearance: { ...baseAppearance }, darkSystem: false, reduceSystem: false, qualityChoices: {
-      resolution: [{ label: '720p', value: '1280x720' }, { label: '1080p', value: '1920x1080' },
+      resolution: [{ label: '1080p', value: '1920x1080' },
         { label: '2K', value: '2560x1440' }, { label: '4K', value: '3840x2160' }],
       fps: choices([30, 60, 90, 120], n => `${n} fps`),
       bitrate: choices([4, 6, 10, 15, 20, 30, 40, 60, 80].map(n => n * 1000), n => `${n / 1000} Mbps`),
@@ -32,7 +32,10 @@ export function startBrowserPreview() {
         }
       }
     }
-    if (frame.action === 'quality.apply') settings[Number(state.selected)] = state.quality = frame.draft;
+    if (frame.action === 'quality.apply') {
+      if (supportedResolution(frame.draft)) settings[Number(state.selected)] = state.quality = frame.draft;
+      else state.error = resolutionCorrection;
+    }
     if (frame.action === 'appearance.set') state.appearance = frame.prefs;
     return { state: { ...state }, id: frame.id, ok: !state.error };
   });

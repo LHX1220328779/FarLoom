@@ -42,7 +42,7 @@ impl Endpoint {
     pub fn authority(&self, tls: bool) -> String {
         SocketAddr::new(self.ip, if tls { self.https } else { self.http }).to_string()
     }
-    pub fn validate_rtsp(&self, text: &str) -> Result<()> {
+    pub fn routed_rtsp(&self, text: &str) -> Result<String> {
         let suffix = text
             .strip_prefix("rtspenc://")
             .or_else(|| text.strip_prefix("rtsp://"))
@@ -54,10 +54,14 @@ impl Endpoint {
             "RTSP 地址包含不支持的附加内容",
         )?;
         let socket = SocketAddr::from_str(suffix).map_err(|_| "主机返回的 RTSP 地址或端口无效")?;
-        check(
-            socket.ip() == self.ip && socket.port() != 0,
-            "RTSP 地址与本次已认证设备不一致，未交付启动数据",
-        )
+        check(socket.port() != 0 && !socket.ip().is_unspecified() && !socket.ip().is_multicast(),
+            "主机 RTSP 地址无效，未交付启动数据")?;
+        // Sunshine reports its local listener address. Behind NAT that address
+        // is not the authenticated route selected by this client. Keep scheme
+        // and returned port, but ALWAYS connect through the pinned endpoint;
+        // never follow a peer-provided redirect to a different host.
+        let scheme = if text.starts_with("rtspenc://") { "rtspenc" } else { "rtsp" };
+        Ok(format!("{scheme}://{}", SocketAddr::new(self.ip, socket.port())))
     }
 }
 #[derive(Clone, Debug)]
@@ -198,6 +202,82 @@ fn parse_i32(value: &str) -> Result<i32> {
     value
         .parse()
         .map_err(|_| "应用 ID 超出有符号32位范围".into())
+}
+pub(crate) fn media_state(bytes: &[u8]) -> Result<Value> {
+    let root = document(bytes)?;
+    root.success()?;
+    let flag = |name| -> Result<bool> { Ok(root.optional(name)? == Some("1")) };
+    let mut outputs = Vec::new();
+    let inventories: Vec<_> = root.children.iter().filter(|n| n.name == "FarLoomDisplays").collect();
+    check(inventories.len() <= 1, "显示目录重复")?;
+    let mut switchable = false;
+    if let Some(list) = inventories.first() {
+        check(list.attrs.get("version").map(String::as_str) == Some("1"), "显示目录版本不支持")?;
+        switchable = list.attrs.get("selector").map(String::as_str) == Some("stable-slot");
+        let mut ids = HashSet::new();
+        let mut slots = HashSet::new();
+        for d in &list.children {
+            check(d.name == "Display" && outputs.len() < 12, "显示目录无效")?;
+            let id = d.one("id")?;
+            let name = d.one("name")?;
+            let index = d.one("index")?.parse::<u32>().map_err(|_| "显示编号无效")?;
+            let width = d.one("width")?.parse::<u32>().map_err(|_| "显示尺寸无效")?;
+            let height = d.one("height")?.parse::<u32>().map_err(|_| "显示尺寸无效")?;
+            let current = d.one("current")?;
+            check(!id.is_empty() && id.len() <= 128 && name.len() <= 128 && !id.chars().chain(name.chars()).any(char::is_control)
+                && index < 12 && width > 0 && height > 0 && width <= 32768 && height <= 32768
+                && matches!(current, "0" | "1") && ids.insert(id) && slots.insert(index), "显示目录字段无效")?;
+            outputs.push(json!({"id":id,"index":index,"name":name,"width":width,"height":height,"current":current=="1"}));
+        }
+        check(outputs.iter().filter(|d| d["current"] == true).count() <= 1, "当前显示身份不唯一")?;
+    }
+    let host_audio = flag("FarLoomAudioLive")?;
+    let bitrate = flag("FarLoomBitrateLive")?;
+    let mut values = json!({});
+    let mut settling = false;
+    if host_audio {
+        let v = root.one("FarLoomHostAudio")?;
+        // The host advertises the action before asynchronous audio capture has
+        // initialized. -1 means unconfirmed, not muted and not bad identity.
+        check(matches!(v, "-1" | "0" | "1"), "主机声音状态无效")?;
+        settling = v == "-1";
+        if !settling { values["hostAudio"] = (v == "1").into(); }
+    }
+    if bitrate {
+        let percent = root.one("FarLoomBitratePercent")?.parse::<u32>().map_err(|_| "主机码率比例无效")?;
+        let kbps = root.one("FarLoomEncoderKbps")?.parse::<u32>().map_err(|_| "主机码率无效")?;
+        check((1..=100).contains(&percent) && kbps <= 1_000_000, "主机码率状态无效")?;
+        values["percent"] = percent.into(); values["encoderKbps"] = kbps.into();
+    }
+    let slots: Vec<Value> = if switchable { outputs.iter().map(|d| d["index"].clone()).collect() } else { vec![] };
+    let confirmation = if root.optional("FarLoomBitrateConfirmationVersion")? == Some("1") {
+        let known = flag("FarLoomBitrateActualKnown")?;
+        let number = |key| -> Result<u64> { root.one(key)?.parse().map_err(|_| "主机码率确认数值无效".into()) };
+        bitrate_confirmation(&json!({"version":1,"control_version":0,
+          "kind":root.one("FarLoomBitrateConfirmationKind")?,"stream_epoch":root.one("FarLoomBitrateStreamEpoch")?,
+          "encoder_epoch":root.one("FarLoomBitrateEncoderEpoch")?,"revision":root.one("FarLoomBitrateRevision")?,
+          "command":root.one("FarLoomBitrateCommand")?,"applied_command":root.one("FarLoomBitrateAppliedCommand")?,
+          "state":root.one("FarLoomBitrateState")?,"actual_known":known,
+          "actual_bps":if known {Some(number("FarLoomBitrateActualBps")?)} else {None},
+          "ceiling_bps":number("FarLoomBitrateEncoderCeilingBps")?}))?
+    } else { Value::Null };
+    Ok(json!({"outputs":outputs,"values":values,"settling":settling,"bitrate_confirmation":confirmation,"capabilities":{"display_slots":slots,"host_audio":host_audio,"bitrate":bitrate}}))
+}
+/// Normalize exact Host receipt counters without JavaScript number rounding.
+pub(crate) fn bitrate_confirmation(value: &Value) -> Result<Value> {
+    check(value["version"] == 1, "主机码率确认版本不支持")?;
+    check(matches!(value["kind"].as_str(),Some("encoder_applied" | "unsupported")),"主机码率能力无效")?;
+    check(value["stream_epoch"].as_str().is_some_and(|s| s.len()<=128),"主机码率会话无效")?;
+    for key in ["encoder_epoch","revision","command","applied_command"] {
+        check(value[key].as_str().and_then(|s|s.parse::<u64>().ok()).is_some(),"主机码率确认序号无效")?;
+    }
+    check(matches!(value["state"].as_str(),Some("requested"|"queued"|"applied"|"rejected"|"unsupported"|"unknown")),"主机码率状态无效")?;
+    let known=value["actual_known"].as_bool().ok_or("主机码率确认缺失")?;
+    check(value["ceiling_bps"].as_u64().is_some(),"主机码率上限无效")?;
+    if known { check(value["actual_bps"].as_u64().is_some_and(|v|v>0),"主机实际目标无效")?; }
+    let mut out=value.clone();
+    if !known { out["actual_bps"]=Value::Null; }
+    Ok(out)
 }
 pub(crate) fn apps(bytes: &[u8]) -> Result<Vec<App>> {
     let root = document(bytes)?;
@@ -382,6 +462,34 @@ pub(crate) fn query(fields: &[(&str, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn authenticated_nat_launch_uses_selected_route_not_host_private_address() {
+        let endpoint = Endpoint::parse("172.29.77.12").unwrap();
+        assert_eq!(endpoint.routed_rtsp("rtspenc://10.77.2.2:48010").unwrap(), "rtspenc://172.29.77.12:48010");
+        assert_eq!(endpoint.routed_rtsp("rtsp://203.0.113.1:48010").unwrap(), "rtsp://172.29.77.12:48010");
+        for bad in ["rtsp://0.0.0.0:48010", "rtsp://10.77.2.2:0", "rtsp://10.77.2.2:48010/redirect", "https://10.77.2.2:48010"] {
+            assert!(endpoint.routed_rtsp(bad).is_err());
+        }
+    }
+    #[test]
+    fn media_controls_only_expose_valid_host_confirmed_values() {
+        let xml = b"<root status_code=\"200\"><FarLoomAudioLive>1</FarLoomAudioLive><FarLoomHostAudio>0</FarLoomHostAudio><FarLoomBitrateLive>1</FarLoomBitrateLive><FarLoomBitratePercent>75</FarLoomBitratePercent><FarLoomEncoderKbps>15000</FarLoomEncoderKbps><FarLoomDisplays version=\"1\" selector=\"stable-slot\"><Display><id>screen</id><name>screen</name><index>0</index><width>1920</width><height>1080</height><current>1</current></Display></FarLoomDisplays></root>";
+        let state = media_state(xml).unwrap();
+        assert_eq!(state["values"]["hostAudio"], false);
+        assert_eq!(state["values"]["percent"], 75);
+        assert_eq!(state["capabilities"]["display_slots"], json!([0]));
+        assert_eq!(state["outputs"][0]["current"], true);
+        let text = std::str::from_utf8(xml).unwrap();
+        assert!(media_state(text.replace("<index>0", "<index>12").as_bytes()).is_err());
+        let starting=media_state(text.replace("<FarLoomHostAudio>0", "<FarLoomHostAudio>-1").as_bytes()).unwrap();
+        assert_eq!(starting["settling"],true);
+        assert!(starting["values"].get("hostAudio").is_none());
+        assert_eq!(starting["outputs"].as_array().unwrap().len(),1);
+        assert!(media_state(text.replace("<FarLoomHostAudio>0", "<FarLoomHostAudio>2").as_bytes()).is_err());
+        let absent = media_state(b"<root status_code=\"200\"/>").unwrap();
+        assert_eq!(absent["capabilities"]["host_audio"],false);
+        assert_eq!(absent["capabilities"]["display_slots"],json!([]));
+    }
     #[test]
     fn strict_server_identity_signed_apps_and_xml_entities() {
         let info=b"<root status_code=\"200\"><uniqueid>host-id</uniqueid><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_BUSY</state><currentgame>-7</currentgame><appversion>7.1.431.-1</appversion><HttpsPort>47984</HttpsPort></root>";
