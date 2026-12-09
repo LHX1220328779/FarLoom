@@ -43,6 +43,7 @@ pub struct Session {
     saved: bool,
     quality: Value,
     last_exit: Value,
+    diagnostic_media: Value,
     controls: controls::Controls,
     automatic: auto_bitrate::Automatic,
     software_override: bool,
@@ -74,6 +75,7 @@ impl Session {
             saved: false,
             quality: Value::Null,
             last_exit: Value::Null,
+            diagnostic_media: Value::Null,
             controls: controls::Controls::new(),
             automatic: auto_bitrate::Automatic::new(),
             software_override: false,
@@ -111,6 +113,15 @@ impl Session {
     }
     pub fn record(&self) -> Option<&Value> {
         self.record.as_ref()
+    }
+    pub(crate) fn diagnostic_snapshot(&self) -> Value {
+        let phase = if self.failed {"failed"} else if self.stopping {"stopping"}
+            else if self.rendered {"streaming"} else if self.busy() {"connecting"} else {"idle"};
+        json!({"session_id":self.request.as_ref().filter(|_| self.record.is_some()).map(|r| &r.request_id),"phase":phase,
+            "failed":self.failed,"rendered":self.rendered,
+            "error_code":if self.failed {crate::diagnostics::error_code(&self.detail)} else {""},
+            "media":self.diagnostic_media,"input":{"text_mode":self.controls.text_input,
+                "sent_count":Value::Null,"host_received_count":Value::Null,"system_injected_count":Value::Null}})
     }
     pub fn snapshot(&self) -> Value {
         let apps = self.host["application_catalog"]
@@ -151,6 +162,7 @@ impl Session {
         self.pending_pair = None;
         self.quality = Value::Null;
         self.last_exit = Value::Null;
+        self.diagnostic_media = Value::Null;
         self.controls.reset();
         self.automatic.reset();
         self.title = "正在核实设备".into();
@@ -562,6 +574,16 @@ impl Session {
             for event in viewer.poll() {
                 changed = true;
                 match event["event"].as_str().unwrap_or("") {
+                    "statistics" => {
+                        let mut sample = json!({});
+                        for key in ["sample_sequence","sample_duration_ms","render_fps","decoded_fps",
+                            "submitted_decode_units","rendered_frames","mailbox_dropped_frames",
+                            "network_drop_pct","physical_scanout_fps","unique_content_fps",
+                            "last_decoded_age_ms","paint_calls","texture_redraws"] {
+                            if event[key].is_number() || event[key].is_null() { sample[key] = event[key].clone(); }
+                        }
+                        self.diagnostic_media = sample;
+                    }
                     "streaming" | "resumed" => {
                         self.rendered = true;
                         self.title = "已连接远程桌面".into();

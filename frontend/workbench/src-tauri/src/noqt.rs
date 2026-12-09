@@ -183,6 +183,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     workbench.enable_updates(cache)?;
+    workbench.resume_diagnostics();
     let core = Arc::new(Mutex::new(workbench));
     app.manage(Core {
         state: core.clone(),
@@ -216,6 +217,50 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 thread_local! { static FILE_CHOOSER_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[tauri::command]
+pub async fn diagnostics_config(window: WebviewWindow, channel: u64) -> Result<(), String> {
+    if window.label() != "main" { return Err("无效窗口".into()); }
+    let state = window.state::<Core>().state.clone();
+    state.lock().map_err(|_| "工作台状态不可用")?.diagnostics_channel(channel)?;
+    let (completed, done) = std::sync::mpsc::sync_channel(1);
+    let app = window.app_handle().clone();
+    let gui = window.clone();
+    window.run_on_main_thread(move || {
+        if FILE_CHOOSER_ACTIVE.with(|flag| flag.replace(true)) {
+            let _ = completed.send(Err("请先完成已打开的文件选择".to_string()));
+            return;
+        }
+        let parent = gui.gtk_window().ok();
+        let dialog = gtk::FileChooserDialog::new(Some("选择已有诊断配置"), parent.as_ref(), gtk::FileChooserAction::Open);
+        dialog.add_buttons(&[("取消", gtk::ResponseType::Cancel), ("使用此配置", gtk::ResponseType::Accept)]);
+        dialog.set_modal(true); dialog.set_select_multiple(false);
+        let filter = gtk::FileFilter::new(); filter.set_name(Some("诊断配置 JSON")); filter.add_pattern("*.json"); dialog.add_filter(filter);
+        let completed = std::cell::RefCell::new(Some(completed));
+        dialog.connect_response(move |dialog, response| {
+            FILE_CHOOSER_ACTIVE.with(|flag| flag.set(false));
+            let sender = completed.borrow_mut().take();
+            let path = (response == gtk::ResponseType::Accept).then(|| dialog.filename()).flatten();
+            dialog.close();
+            if let (Some(path), Some(sender)) = (path, sender.as_ref()) {
+                let state = state.clone(); let app = app.clone(); let sender = sender.clone();
+                tauri::async_runtime::spawn(async move {
+                    let result = tauri::async_runtime::spawn_blocking(move ||
+                        state.lock().map_err(|_| "工作台状态不可用".to_string())?.import_diagnostics_config(channel, path)).await;
+                    let result = match result {
+                        Ok(Ok(update)) => { let _ = app.emit_to("main", "workbench-state", update); monitor(&app); Ok(()) },
+                        Ok(Err(error)) => Err(error), Err(_) => Err("诊断配置未读取".into()),
+                    };
+                    let _ = sender.send(result);
+                });
+            } else if let Some(sender) = sender { let _ = sender.send(Ok(())); }
+        });
+        dialog.show_all();
+    }).map_err(|_| "无法打开诊断配置选择窗口")?;
+    tauri::async_runtime::spawn_blocking(move || done.recv()).await
+        .map_err(|_| "诊断配置选择未完成".to_string())?
+        .map_err(|_| "诊断配置选择未完成".to_string())?
+}
 
 #[tauri::command]
 pub async fn file_transfer(

@@ -9,6 +9,7 @@ import {
 import { IconButton, Row, Section, Sheet, TileIcon, Toggle } from './controls';
 import { HostSheet } from './HostSheet';
 import { DesktopDesk } from './DesktopDesk';
+import { DiagnosticsSheet } from './DiagnosticsSheet';
 import { RemoteTabs } from './RemoteTabs';
 import './utilities.css';
 import { autoBitrateFloor, defaultAccountQuality, formatBitrate, mbps, native, qualityLabel, resolutionName, resolutionCorrection, supportedResolution, send, snapshot, subscribe, trace } from './host';
@@ -29,7 +30,7 @@ const qualityFields = [
 ] as const;
 
 type Tab = 'devices' | 'settings';
-type Panel = 'quality' | 'connect' | 'pair' | 'appearance' | 'input' | 'device' | 'update' | 'host';
+type Panel = 'quality' | 'connect' | 'pair' | 'appearance' | 'input' | 'device' | 'update' | 'host' | 'diagnostics';
 type AccountQualityScope = { kind:'saved'; target:string } | { kind:'assistance' };
 const compactQuery = matchMedia('(max-width: 760px)');
 const motionQuery = matchMedia('(prefers-reduced-motion: reduce)');
@@ -214,8 +215,8 @@ function DevicePage({ device, state, tools, back, connect, quality, act }: {
   </Page>;
 }
 
-function SettingPage({ state, quality, appearance, input, update, host, act }: {
-  state: State; quality: () => void; appearance: () => void; input: () => void; update: () => void; host: () => void; act: (command: Command) => void;
+function SettingPage({ state, quality, appearance, input, update, host, diagnostics, act }: {
+  state: State; quality: () => void; appearance: () => void; input: () => void; update: () => void; host: () => void; diagnostics:()=>void; act: (command: Command) => void;
 }) {
   const theme = { system: '跟随系统', light: '浅色', dark: '深色' }[state.appearance.theme];
   const updateStatus = state.update?.phase === 'available' ? '发现新版本' :
@@ -239,6 +240,8 @@ function SettingPage({ state, quality, appearance, input, update, host, act }: {
       </>}
       {(state.platform === 'android' || state.update) && <Row title="检查更新" icon={Download} tone="neutral"
         value={updateStatus} onClick={update} />}
+      {state.diagnostics && <Row title="诊断与日志" icon={Activity} tone="neutral"
+        detail="连接过程、上报状态与中文输入检查" value={state.diagnostics.active?'正在采集':'未采集'} onClick={diagnostics} />}
     </Section>}
   </Page>;
 }
@@ -774,7 +777,7 @@ function Workbench({ state }: { state: State }) {
   function back() {
     if (qualityWork.current || selecting.current) return;
     if (panel === 'quality') { if (dimension) setDimension(null); else void cancelQuality(); }
-    else if (panel === 'appearance' || panel === 'input' || panel === 'update') {
+    else if (panel === 'appearance' || panel === 'input' || panel === 'update' || panel === 'diagnostics') {
       if (state.update?.phase !== 'installing') setPanel(null);
     }
     else if (panel === 'connect' || panel === 'pair') {
@@ -828,6 +831,7 @@ function Workbench({ state }: { state: State }) {
     }
   }
   const settingsPage = <SettingPage state={state} quality={() => void openQuality()} host={() => setPanel('host')}
+            diagnostics={()=>setPanel('diagnostics')}
             update={openUpdate}
             appearance={() => { if (!qualityWork.current) { trace('appearance.open'); setPanel('appearance'); } }}
             input={() => { if (!qualityWork.current) { trace('input.open'); setPanel('input'); } }} act={act} />;
@@ -859,6 +863,7 @@ function Workbench({ state }: { state: State }) {
     {!state.localHost?.confirmExit && <>
     {panel === 'device' && editDevice && <DeviceSheet device={editDevice} close={closeDeviceMenu} compact={compact && !desktop} reduced={reduced} />}
     {panel === 'update' && state.update && <UpdateSheet state={state} close={() => setPanel(null)} compact={compact && !desktop} reduced={reduced} />}
+    {panel === 'diagnostics' && state.diagnostics && <DiagnosticsSheet state={state} close={()=>setPanel(null)} reduced={reduced} />}
     {panel === 'quality' && draft && <QualitySheet state={accountQualityScope?{...state,qualityChoices:state.account?.choices}:state} draft={draft} setDraft={next => void changeQuality(next)} dimension={dimension}
       setDimension={page => {
         if (qualityWork.current) return;

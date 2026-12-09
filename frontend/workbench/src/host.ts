@@ -61,6 +61,21 @@ export type Session = {
   tuning?: SessionTuning;
 };
 
+export type DiagnosticEvent = {kind:string; observed_at_ms?:number; action?:string; stage?:string;
+  session_id?:string; operation_id?:string; error_code?:string; account_phase?:string; session_phase?:string; rendered?:boolean};
+export type Diagnostics = {
+  available:boolean; phase:string; active:boolean; busy:boolean; enabled:boolean; configured:boolean;
+  mode:'summary'|'detail'; error?:string; message?:string; observedAt?:number; lastAckAt?:number;
+  batches?:number; detailUntil?:number; lifecycle:string;
+  notificationConfigured:boolean; notification?:{configured?:boolean;phase?:string;sent?:number;last_sent_at_ms?:number;last_error?:string};
+  roles?:Record<'host'|'controller',{known:boolean;last_received_at_ms?:number;version?:string}>;
+  summary?:Record<string,unknown>; coverage?:Record<string,unknown>;
+  current?:DiagnosticEvent & {host_ready?:boolean;media?:Record<string,number|null>;input?:{text_mode?:boolean;sent_count?:number;host_received_count?:number;system_injected_count?:number}};
+  events:DiagnosticEvent[]; imeBusy:boolean;
+  ime?:{observed_utc?:string;workbench_environment?:Record<string,string>;processes?:{process:string;pid:number;startup_environment?:Record<string,string>}[];
+    queries?:Record<string,{value?:string;available?:boolean;exit?:number;timed_out?:boolean}>;preferences?:Record<string,Record<string,string>>;limitations?:string[]};
+};
+
 export type State = {
   capabilities?: { deviceLibrary: boolean; connect: boolean; host: boolean; account: boolean;
     files: boolean; appearance: boolean; update: boolean; note: string };
@@ -71,6 +86,7 @@ export type State = {
   account?: Account;
   update?: { phase: string; message: string; current?: string; version?: string; notes?: string;
     received: number; bytes?: number; path?: string; canInstall?: boolean; blockedReason?: string };
+  diagnostics?: Diagnostics;
   demo?: boolean;
   nearbyEnabled?: boolean;
   nearby?: Nearby;
@@ -94,6 +110,9 @@ export type State = {
 };
 
 export type Command =
+  | { action:'diagnostics.start';mode:'summary'|'detail' }
+  | { action:'diagnostics.stop'|'diagnostics.refresh'|'diagnostics.ime' }
+  | { action:'diagnostics.notification';url:string }
   | { action: 'account.login' | 'account.cancelLogin' | 'account.refresh' | 'account.logout' | 'account.code' | 'account.disconnect' }
   | { action: 'account.connect'; target: string; password?: string; mode?: 'temporary' | 'permanent' }
   | { action: 'account.password'; password: string }
@@ -162,6 +181,10 @@ let confirmationReady: ((ok: boolean) => void) | undefined;
 let confirmationFallback = false;
 export function subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn); }; }
 export const snapshot = () => current;
+export async function chooseDiagnosticConfig() {
+  if (currentChannel === undefined) throw new Error('工作台未就绪');
+  await invoke('diagnostics_config', {channel:currentChannel});
+}
 export async function fileCommand(options: {action:string; generation?:string; grant?:string; conflict?:string}) {
   if (currentChannel === undefined) throw new Error('工作台未就绪');
   await invoke('file_transfer', {...options, channel:currentChannel});

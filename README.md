@@ -1,12 +1,10 @@
 # 远岚 FarLoom
 
-**dev416 个人设备码测试版**提供设备 ID＋临时/永久授权码入口及更新发现修复。它依赖部署者已准备的个人私网 HTTPS 目录和一次公共 provider 配置；正式微信未配置，11档持续性能与4K120未据此宣称全部通过。[本版说明](docs/DESKTOP-UPDATES.md)
-
-从 Android 手机或另一台 Ubuntu 电脑控制已登录的 Ubuntu 22.04 桌面。当前产品方向只保留设备 ID＋临时/永久授权码及微信账号登录，正在修复 dev415 的设备服务未配置和表单不可编辑问题，并移除地址/PIN入口。新流程尚未完成独立验证，不能当作已可用声明。手机会话使用当前系统输入法，并提供鼠标、办公快捷键和画质工具。 [电脑端连接](docs/PAIR-AND-CONNECT.md) [Android 使用说明](android/README.md) [交互规范](docs/INTERACTION.md)
+从 Android 手机或另一台 Ubuntu 电脑控制已登录的 Ubuntu 22.04 桌面。电脑端使用设备 ID＋临时或永久授权码连接，依赖已配置的个人设备服务；正式微信登录尚未配置。dev417 集成重连、光标与查看器打包修复，以及软件内诊断与只读输入法检查。手机会话使用当前系统输入法，并提供鼠标、办公快捷键和画质工具。 [电脑端连接](docs/PAIR-AND-CONNECT.md) [Android 使用说明](android/README.md) [交互规范](docs/INTERACTION.md)
 
 两端共用 Tauri 2、React、TypeScript 和 Tailwind CSS 工作台。Ubuntu 被控端原生采集和编码。主控端原生解码、绘制远程画面并处理音频和输入。 [架构与目录](docs/ARCHITECTURE.md)
 
-后续产品开发禁止 Qt，范围包括 Widgets、QML、QtCore、QtNetwork 和 PyQt/PySide，也包括后台服务、媒体桥及外壳内嵌组件。当前 Ubuntu amd64 dev415 个人测试包采用非 Qt 的 Tauri/React/Rust、SDL/FFmpeg Viewer 和 Sunshine Host；历史桌面实现、旧构建入口及冻结包中的 Qt 记录保留，不作为当前产品路线或验收成绩。 [当前开发约束](AGENTS.md#开发原则)
+后续产品开发禁止 Qt，范围包括 Widgets、QML、QtCore、QtNetwork 和 PyQt/PySide，也包括后台服务、媒体桥及外壳内嵌组件。当前 Ubuntu amd64 dev417 个人测试包采用非 Qt 的 Tauri/React/Rust、SDL/FFmpeg Viewer 和 Sunshine Host；历史桌面实现、旧构建入口及冻结包中的 Qt 记录保留，不作为当前产品路线或验收成绩。 [当前开发约束](AGENTS.md#开发原则)
 
 **后续性能目标（2026-12-08）：** 1080p（1920×1080）与 2K（2560×1440）的 30/60/90/120 FPS、4K（3840×2160）的 30/60/90 FPS 为必达项；4K120 持续极限优化。允许实时自适应码率，保持所选分辨率/FPS并同时验证高画质、输入响应及恢复。完整约束见[性能目标矩阵](docs/ACCEPTANCE.md#性能目标矩阵)和[开发规则](docs/DEVELOPMENT-RULES.md#验证与性能)。这是开发与交付要求，不是当前候选已通过的声明。
 
@@ -15,6 +13,10 @@
 **个人自用开发范围（2026-12-08）：** 只围绕高画质、高帧率、低延迟及核心操作正常可用推进；不做边界、安全或专项审计，不以完整竞品/平台矩阵阻塞交付。普通流程通过即可集中提供个人测试包，性能未达项如实保留并继续优化。缩减验证范围不降低11档性能和常用鼠标操作要求；测试包不代表全部目标完成。[开发计划](docs/DEVELOPMENT-PLAN.md) [正常验收](docs/ACCEPTANCE.md) [鼠标操作](docs/ACCEPTANCE.md#鼠标操作验收)
 
 ## 当前验证状态
+
+**dev417 的准确最终 Debian 包已通过本机普通入口连接、首帧、点击键入、同一进程断开后新码重连和正常退出。** 设置中的「诊断与日志」已通过界面启用、实际上报确认、只读输入法结果展示、停止再启用和退出停止采集；诊断组件随软件更新交付。使用软件内「设置 → 检查更新」下载并正常授权安装，重开后进入「设置 → 诊断与日志」。[dev417 发行页](https://github.com/LHX1220328779/FarLoom/releases/tag/desktop-dev417) [版本说明](docs/DESKTOP-UPDATES.md)
+
+这些是本机正常功能证据，不能替代真实两机验证。普通拼音、拖动响应、Host 逐操作执行与关联返图、实际内容帧率和 11 档性能目标仍待验证；未观测值保留「未采集」。本版保持原 Host 与 SDL，不混入性能实验 Host；软件内可选的自动分析通知尚需用户自己的 Orca 通知地址，未配置时仍可正常采集。以下 dev415 及更早记录保留原候选和验证范围。
 
 **dev415 个人非 Qt 测试版已于 2026-12-08 16:54:33 UTC 公开**，发行状态为 development prerelease，13件实际匿名下载及签名核验通过。它包含最低1080p、鼠标顺序/焦点与新SDL修复、真实Viewer/Core反馈和自动码率接线。[dev415发行页](https://github.com/LHX1220328779/FarLoom/releases/tag/desktop-dev415) [准确结果与升级说明](reports/DESKTOP-415.md)
 

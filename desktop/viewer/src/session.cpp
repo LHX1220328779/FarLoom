@@ -81,11 +81,26 @@ void Session::fenceInput() {
     else ++inputBoundary_;
 }
 void Session::updateTextInput() {
+    updateCursor();
     const bool active=input_.enabled() && input_.textMode();
     if(active==textInputEnabled_) return;
     if(active) {SDL_StartTextInput(); SDL_Rect rect{0,0,1,24}; SDL_SetTextInputRect(&rect);}
     else {SDL_StopTextInput(); input_.setComposing(false);}
     textInputEnabled_=active;
+}
+void Session::updateCursor() {
+    if (!sdlInitialized_) return;
+    bool hide=false;
+    if (window_ && rendered_ && input_.enabled() && SDL_GetMouseFocus()==window_) {
+        int x=0,y=0; SDL_GetMouseState(&x,&y);
+        const auto v=viewport();
+        hide=x>=v.x && y>=v.y && x<v.x+v.w && y<v.y+v.h;
+    }
+    // The Host composites its cursor into the video. Hide only this extra
+    // local pointer over active video; menus, letterboxing and blur retain it.
+    // This changes cursor ownership, not network or video response latency.
+    if (hide!=localCursorHidden_ && SDL_ShowCursor(hide?SDL_DISABLE:SDL_ENABLE)>=0)
+        localCursorHidden_=hide;
 }
 void Session::control(const Control& c) {
     sequence_=c.sequence;
@@ -256,6 +271,7 @@ void Session::sdlEvent(const SDL_Event& e) {
         SDL_CaptureMouse(input_.pointerHeld() ? SDL_TRUE : SDL_FALSE);
     } else if (e.type==SDL_MOUSEMOTION) sent=input_.motion(e.motion,viewport());
     else if (e.type==SDL_MOUSEWHEEL) sent=input_.wheel(e.wheel);
+    updateCursor();
     if (!sent || input_.releaseFailed()) stop("Remote input queue rejected an event",true);
 }
 Json Session::negotiated() const {
@@ -384,6 +400,7 @@ void Session::cleanup() {
     clipboard_.stop();
     if(clipboardResult_.valid()) {clipboardResult_.wait();clipboardResult_.get();}
     decoder_.cleanup(); audio_.cleanup();
+    if (sdlInitialized_ && localCursorHidden_) {SDL_ShowCursor(SDL_ENABLE);localCursorHidden_=false;}
     if (texture_) {SDL_DestroyTexture(texture_); texture_=nullptr;}
     if (renderer_) {SDL_DestroyRenderer(renderer_); renderer_=nullptr;}
     if (window_) {SDL_DestroyWindow(window_); window_=nullptr;}

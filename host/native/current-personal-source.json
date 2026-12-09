@@ -1,6 +1,6 @@
 {
-  "version": "0.1.0-4~dev416",
-  "source_archive": "farloom-desktop-dev416-source.tar.xz",
+  "version": "0.1.0-4~dev417",
+  "source_archive": "farloom-desktop-dev417-source.tar.xz",
   "source": "sunshine/",
   "sunshine_sha256": "96cafb7dcf06fd77e60a5b1d77192f99d70d17830b9740ebbc7d21dddc241dcb",
   "ffmpeg_source_record": "FFMPEG-HOST-SOURCE.json",

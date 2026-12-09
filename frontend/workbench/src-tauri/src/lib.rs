@@ -18,6 +18,7 @@ pub fn run() {
         .setup(noqt::setup)
         .invoke_handler(tauri::generate_handler![
             noqt::workbench,
+            noqt::diagnostics_config,
             noqt::file_transfer
         ]);
     builder.run(tauri::generate_context!()).expect("FarLoom");

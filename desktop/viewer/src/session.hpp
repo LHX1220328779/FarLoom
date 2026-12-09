@@ -30,6 +30,7 @@ private:
     void sdlEvent(const SDL_Event&);
     void fenceInput();
     void updateTextInput();
+    void updateCursor();
     void collectClipboard();
     bool paint(uint64_t decodedSequence=0,int64_t pts=AV_NOPTS_VALUE);
     void statistics(int64_t nowMs,bool final=false);
@@ -77,6 +78,7 @@ private:
     std::atomic<bool> clipboardAllowed_{true};
     std::string lastAudioState_,lastDecoderState_;
     bool textInputEnabled_=false;
+    bool localCursorHidden_=false;
     bool sdlInitialized_=false, connectedEvent_=false, rendered_=false, closePending_=false;
     bool failed_=false, cleaned_=false;
     std::string reason_, rendererName_;

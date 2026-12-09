@@ -2,6 +2,7 @@
 pub mod account;
 pub mod account_provider;
 mod account_store;
+mod diagnostics;
 mod files;
 mod files_channel;
 mod json;
@@ -45,6 +46,7 @@ pub struct Workbench {
     files: Option<farloom_files::Files>,
     updater: Option<farloom_updater::Updater>,
     restart_requested: bool,
+    diagnostics: Option<diagnostics::Diagnostics>,
 }
 impl Workbench {
     /// Only the native adapter selects a directory. IPC never accepts paths.
@@ -75,6 +77,7 @@ impl Workbench {
             files: None,
             updater: None,
             restart_requested: false,
+            diagnostics: None,
         }
     }
     /// Runtime is derived by the native adapter from its own installed binary.
@@ -96,7 +99,9 @@ impl Workbench {
             .and_then(|b| json::object(&b).ok())
             .is_some_and(|m| m["runtime_kind"] == "farloom-noqt-v1")
             && runtime.join("bin/farloom-noqt-viewer").is_file();
+        let diagnostics = diagnostics::Diagnostics::new(&config, &runtime)?;
         let mut core = Self::new(config, dark, reduced);
+        core.diagnostics = Some(diagnostics);
         core.files = Some(farloom_files::Files::new().map_err(|e| e.to_string())?);
         core.host = Some(host);
         core.session = Some(session);
@@ -116,6 +121,27 @@ impl Workbench {
     }
     pub fn account_configuration_error(&mut self, error: String) { self.error = error; }
     pub fn account_copy(&self, field: &str) -> Result<String,String> { self.account.copy_value(field) }
+    pub fn resume_diagnostics(&mut self) {
+        if let Some(diagnostics) = &mut self.diagnostics { diagnostics.resume(); }
+    }
+    pub fn diagnostics_channel(&self, channel: u64) -> Result<(), String> {
+        if !self.ready || self.closed || channel != self.channel { return Err("工作台已变化，请重新打开诊断设置".into()); }
+        Ok(())
+    }
+    pub fn import_diagnostics_config(&mut self, channel: u64, path: PathBuf) -> Result<Value, String> {
+        self.diagnostics_channel(channel)?;
+        self.diagnostics.as_mut().ok_or("诊断组件不可用")?.inspect(Some(path), true)?;
+        Ok(self.update())
+    }
+    fn observe_diagnostics(&mut self) {
+        if let Some(diagnostics) = &mut self.diagnostics {
+            let account = self.account.snapshot();
+            let session = self.session.as_ref().map(|s| s.diagnostic_snapshot()).unwrap_or(Value::Null);
+            let host = self.host.as_ref().map(|h| h.snapshot()).unwrap_or(Value::Null);
+            let error = if self.error.is_empty() {account["error"].as_str().unwrap_or("")} else {&self.error};
+            diagnostics.observe(&account, &session, &host, error);
+        }
+    }
     pub fn enable_updates(&mut self, cache: PathBuf) -> Result<(), String> {
         self.updater = Some(farloom_updater::Updater::new(
             self.runtime.clone().ok_or("运行目录缺失")?,
@@ -197,6 +223,7 @@ impl Workbench {
             && (self.close_requested
                 || self.account.needs_monitor()
                 || self.updater.as_ref().is_some_and(|u| u.busy())
+                || self.diagnostics.as_ref().is_some_and(|d| d.busy())
                 || self.session.as_ref().is_some_and(|s| s.busy())
                 || self.host.as_ref().is_some_and(|h| {
                     let state = h.snapshot();
@@ -207,7 +234,8 @@ impl Workbench {
         if !self.ready || self.closed {
             return None;
         }
-        let mut changed = self.host.as_ref().is_some_and(|host| host.poll());
+        let mut changed = self.diagnostics.as_mut().is_some_and(|d| d.poll());
+        changed |= self.host.as_ref().is_some_and(|host| host.poll());
         changed |= self.account.poll();
         if let Some(connection) = self.account.take_connection() {
             changed = true;
@@ -247,6 +275,7 @@ impl Workbench {
             changed = true;
         }
         changed |= self.sync_files();
+        self.observe_diagnostics();
         changed.then(|| self.update())
     }
     fn update(&mut self) -> Value {
@@ -292,6 +321,7 @@ impl Workbench {
             }
         }
         self.account.shutdown()?;
+        if let Some(diagnostics) = &mut self.diagnostics { diagnostics.shutdown()?; }
         self.closed = true;
         self.draft = false;
         Ok(())
@@ -344,6 +374,8 @@ impl Workbench {
         if let Err(error) = &result {
             self.error = error.clone();
         }
+        if let Some(diagnostics) = &mut self.diagnostics { diagnostics.action(action, &self.error); }
+        self.observe_diagnostics();
         self.revision += 1;
         Ok(
             json!({"id":id,"ok":result.is_ok(),"channel":self.channel,"revision":self.revision,"state":self.state()}),
@@ -456,6 +488,24 @@ impl Workbench {
         self.runtime_available
     }
     fn command(&mut self, action: &str, frame: &Value) -> Result<(), String> {
+        if action.starts_with("diagnostics.") {
+            let fields: &[&str] = match action {
+                "diagnostics.start" => &["mode"],
+                "diagnostics.notification" => &["url"],
+                "diagnostics.stop" | "diagnostics.refresh" | "diagnostics.ime" => &[],
+                _ => return Err("诊断动作无效".into()),
+            };
+            Self::only(frame, fields)?;
+            let diagnostics = self.diagnostics.as_mut().ok_or("诊断组件不可用")?;
+            return match action {
+                "diagnostics.start" => diagnostics.start(frame["mode"].as_str().unwrap_or("summary")),
+                "diagnostics.stop" => diagnostics.stop(true),
+                "diagnostics.refresh" => diagnostics.inspect(None, false),
+                "diagnostics.notification" => diagnostics.set_notification(frame["url"].as_str().ok_or("请输入通知URL")?),
+                "diagnostics.ime" => diagnostics.check_ime(),
+                _ => unreachable!(),
+            };
+        }
         if action.starts_with("update.") {
             Self::only(frame, &[])?;
             if matches!(action, "update.install" | "update.restart") {
@@ -494,6 +544,14 @@ impl Workbench {
             Self::only(frame, fields)?;
             if action == "account.connect" && (self.draft || !self.runtime_ready() || self.session.as_ref().is_some_and(|s|s.busy()) || self.close_requested) {
                 return Err("请先结束当前操作并确认连接组件可用".into());
+            }
+            if action == "account.connect" {
+                // A completed account Session belongs to the previous attempt.
+                // Retire it before the next authorization starts, so poll() cannot
+                // mistake the new pending request for that old session's cleanup.
+                if let Some(session) = &mut self.session {
+                    if session.is_account() { session.reset()?; }
+                }
             }
             if matches!(action, "account.disconnect" | "account.logout") {
                 if let Some(session) = &mut self.session { if session.is_account() && session.busy() { session.cancel()?; } }
@@ -765,6 +823,7 @@ impl Workbench {
             "nearbyEnabled":false,"localHost":{"available":false},
             "darkSystem":self.dark,"reduceSystem":self.reduced,"appearance":self.appearance,"error":self.error});
         state["account"] = self.account.snapshot();
+        if let Some(diagnostics) = &self.diagnostics { state["diagnostics"] = diagnostics.snapshot(); }
         state["account"]["choices"] = model::choices(&model::new_record("账号设备","127.0.0.1").unwrap()["settings"]);
         if let Some(session) = &self.session { if session.is_account() && session.rendered() { state["account"]["connectionPhase"] = "connected".into(); } }
         if let Some(host) = &self.host {

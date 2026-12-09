@@ -1,0 +1,14 @@
+.diagnostics-panel{display:flex;flex-direction:column;gap:20px;min-width:0}
+.diagnostics-panel p{margin:6px 0;line-height:1.55}
+.diagnostics-panel h3{font-size:16px;font-weight:600;margin:0 0 12px}
+.diagnostics-status{display:flex;align-items:flex-start;gap:12px}
+.diagnostics-status p{font-size:14px}
+.diagnostics-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
+.diagnostics-grid{display:grid;grid-template-columns:minmax(115px,.8fr) minmax(0,1.2fr);gap:9px 16px;font-size:14px;margin:0}
+.diagnostics-grid dt{opacity:.75}.diagnostics-grid dd{margin:0;overflow-wrap:anywhere}.diagnostics-pair{display:contents}
+.diagnostics-panel section{padding-top:16px;border-top:1px solid var(--border,rgba(128,128,128,.22))}
+.diagnostics-panel summary{cursor:pointer;display:flex;gap:8px;align-items:center;padding:10px 0}
+.diagnostics-panel details{margin-top:10px}.diagnostics-panel pre{font:12px/1.6 monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto}
+.diagnostics-events{padding:0;list-style:none;font-size:13px;display:flex;flex-direction:column;gap:12px}
+.diagnostics-events li{display:flex;flex-direction:column;gap:4px}.diagnostics-events time,.diagnostics-events small{opacity:.75;overflow-wrap:anywhere}
+.diagnostics-panel form{display:flex;flex-direction:column;gap:8px}.diagnostics-panel input{width:100%;box-sizing:border-box;min-height:42px}
