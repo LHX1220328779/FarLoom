@@ -1,17 +1,33 @@
 import type { Account, State } from './host';
 
-export type PairingMode = 'temporary' | 'permanent' | 'account' | 'address';
+export type PairingMode = 'temporary' | 'permanent';
 export type CodeMode = Extract<PairingMode, 'temporary' | 'permanent'>;
 export type AuthorizationRecovery = { attempt: number; message: string; codeRejected: boolean };
 export const pairingModes: { id: PairingMode; title: string; detail: string }[] = [
   { id: 'temporary', title: '临时授权码', detail: '设备 ID + 临时授权码' },
   { id: 'permanent', title: '永久授权码', detail: '设备 ID + 永久授权码' },
-  { id: 'account', title: '同账号设备', detail: '登录后从设备目录选择' },
-  { id: 'address', title: '地址 + PIN', detail: '通过设备地址手动配对' },
 ];
 export const codeLabel = (mode: CodeMode) => mode === 'temporary' ? '临时授权码' : '永久授权码';
 export const codeFieldName = (mode: CodeMode) => mode === 'temporary' ? 'temporaryAuthorizationCode' : 'permanentAuthorizationCode';
 export const normalizeTarget = (target: string) => target.replace(/\s/g, '');
+
+// Keep legacy native recovery guidance from exposing a removed desktop flow.
+// This does not change stored identities or the native certificate checks.
+export function desktopMessage(message: string | undefined): string {
+  return message && /\bPIN\b|地址\s*[+＋]\s*PIN/i.test(message)
+    ? '连接授权需要更新。请使用对方的设备 ID 与授权码重新连接。' : message ?? '';
+}
+
+export function pairingCapability(state: Pick<State, 'capabilities' | 'account'>) {
+  const a = state.account;
+  const supported = state.capabilities?.account === true;
+  const ready = supported && a?.pairingReady === true;
+  const registered = supported && a?.deviceRegistered === true;
+  const message = ready ? '' : desktopMessage(a?.pairingMessage) || (supported
+    ? '设备连接服务尚未就绪。可先填写信息，配置服务并重新检查后连接。'
+    : '此版本尚未提供设备码连接服务。可先填写信息，更新客户端后连接。');
+  return { ready, registered, message, canRefresh: supported && !a?.working };
+}
 
 // Fail closed on older cores. A local file, signed flag or QR string cannot
 // substitute for the native capability handshake.
@@ -20,19 +36,19 @@ export function accountCapability(state: Pick<State, 'capabilities' | 'account'>
   const supported = state.capabilities?.account === true;
   const configured = supported && a?.configured === true;
   const ready = configured && a?.available === true;
-  const signed = supported && a?.signed === true;
+  const signed = supported && a?.signed === true && a?.providerKind === 'wechat';
   const wechat = ready && a?.providerKind === 'wechat' && a.wechatAvailable === true;
-  const message = !supported ? '当前版本尚不支持设备 ID 与账号配对。地址 + PIN 配对仍可独立使用。' :
-    !configured ? '设备 ID 与账号服务尚未配置。请先配置服务，或使用地址 + PIN。' :
-    !ready ? '账号服务尚未就绪，暂时无法验证设备授权。请重试服务检查。' :
+  const message = !supported ? '此版本尚不支持微信账号登录。' :
+    !wechat ? '微信登录暂不可用，尚未配置正式微信服务。设备码连接无需微信登录。' :
+    !ready ? '微信账号服务尚未就绪，请重新检查。' :
     !signed ? '账号服务已就绪；登录后可查看同账号设备和管理本机授权。' :
     !a?.fresh ? '账号已登录，设备目录尚未更新。离线记录仍保留，请刷新后连接。' :
     '账号已登录，可选择在线且允许远控的同账号设备。';
   return { supported, configured, ready, signed, wechat, message,
     canRefresh: configured && !a?.working,
-    canLogin: ready && (wechat || a?.providerKind === 'private'),
+    canLogin: wechat,
     canConnectDirectory: ready && signed && a?.fresh === true,
-    providerLabel: a?.providerKind === 'private' ? '私有账号服务' : wechat ? '微信账号服务' : '账号服务',
+    providerLabel: '微信账号',
     officialMessage: wechat ? '微信官方服务已配置；登录结果以服务确认状态为准。' : '微信官方登录不可用：尚未配置并验证正式微信提供方。',
   };
 }
@@ -73,7 +89,7 @@ export function permanentCodeError(password: string): string {
 }
 
 export function currentTemporaryCode(a: Account | undefined, now: number) {
-  return a?.signed && a.access && a.code && Number.isFinite(a.codeExpiresAt) && a.codeExpiresAt! > now ? a.code : '';
+  return a?.pairingReady && a.deviceRegistered && a.access && a.code && Number.isFinite(a.codeExpiresAt) && a.codeExpiresAt! > now ? a.code : '';
 }
 
 export function connectionMessage(a: Account | undefined): string {
@@ -83,7 +99,7 @@ export function connectionMessage(a: Account | undefined): string {
     case 'authorized': return '设备授权已确认，正在准备远程桌面…';
     case 'connected': return '连接已建立，等待远程画面…';
     case 'cancelled': return '连接已取消。';
-    case 'failed': return a.error || '连接未完成，请核对设备和授权后重试。';
+    case 'failed': return desktopMessage(a.error) || '连接未完成，请核对设备和授权后重试。';
     default: return a?.connecting ? '正在连接电脑…' : '连接已结束。';
   }
 }

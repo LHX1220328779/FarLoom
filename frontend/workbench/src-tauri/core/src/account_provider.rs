@@ -73,10 +73,10 @@ impl HttpsProvider {
         if !meta.is_file()
             || meta.nlink() != 1
             || ![0, unsafe { libc::getuid() }].contains(&meta.uid())
-            || meta.mode() & 0o077 != 0
+            || meta.mode() & (if meta.uid() == 0 { 0o022 } else { 0o077 }) != 0
             || meta.len() > 32768
         {
-            return Err("账号服务配置必须为所属用户的私有普通文件".into());
+            return Err("设备服务配置须为用户私有文件或 root 所有且不可由其他用户修改的普通文件".into());
         }
         let mut bytes = Vec::new();
         file.by_ref()
@@ -108,7 +108,7 @@ impl HttpsProvider {
         }
         let kind = value["providerKind"]
             .as_str()
-            .filter(|s| ["private", "wechat"].contains(s))
+            .filter(|s| ["device", "private", "wechat"].contains(s))
             .ok_or("必须明确配置账号身份提供者")?;
         let ca = match value.get("caCertificate") {
             None => None,
@@ -157,6 +157,7 @@ impl Provider for HttpsProvider {
             "connect",
             "grant",
             "disconnect",
+            "offline",
         ]
         .contains(&route)
         {

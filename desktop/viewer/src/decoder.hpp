@@ -12,6 +12,7 @@ extern "C" {
 
 namespace viewer {
 int64_t monotonicMs();
+int64_t monotonicUs();
 enum class DecodeFailure { None, SizeMismatch, PixelFormat, Allocation };
 
 // The common-C decoder thread owns AVCodecContext. The SDL thread owns rendering.
@@ -22,7 +23,7 @@ public:
     ~Decoder();
     int setup(int format, int width, int height);
     int submit(PDECODE_UNIT);
-    AVFrame* take(); // caller must av_frame_free()
+    AVFrame* take(uint64_t* decodedSequence=nullptr); // caller must av_frame_free()
     bool hasPending(); // readiness only; the SDL thread still owns take()
     // Configure before the decoder thread starts; clear only after it joins.
     // Called outside the mailbox lock on an empty -> pending transition.
@@ -36,6 +37,9 @@ public:
     bool fellBack() const {return fellBack_;}
     std::atomic<uint64_t> submitted{0}, decoded{0}, superseded{0};
     std::atomic<int64_t> lastDecodedMs{0};
+    // Last DU accepted for submission, independently sampled from decode output.
+    // This stream number is not an independent capture/content frame ID.
+    std::atomic<uint32_t> lastSubmittedStreamFrame{0};
     std::atomic<DecodeFailure> failure{DecodeFailure::None};
 private:
     int receive();
@@ -53,6 +57,7 @@ private:
     std::atomic<bool> accepting_{false};
     std::mutex mutex_;
     AVFrame* pending_ = nullptr;
+    uint64_t pendingSequence_=0;
     void (*frameReady_)(void*) = nullptr;
     void* frameReadyContext_ = nullptr;
 };

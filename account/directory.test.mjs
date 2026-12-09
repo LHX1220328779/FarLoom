@@ -80,7 +80,7 @@ test('临时授权码在成功受理时单次消耗，未就绪或冲突时可�
     assert.notEqual(old.generation,generation);
     assert.deepEqual((await beat(home,host)).temporaryCode,{generation,expiresAt});
     assert.equal((await beat(pc,null)).temporaryCode,null);
-    await assert.rejects(call(guest,'presence',{host:null,applied:[]}),{code:401});
+    assert.deepEqual((await call(guest,'presence',{host:null,applied:[]})).devices, []);
     await assert.rejects(call(guest,'connect',{...request,password:old.code}),{code:403});
 
     await beat(home,null);

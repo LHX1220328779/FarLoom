@@ -265,13 +265,19 @@ Json Session::negotiated() const {
             {"width",config_.stream.width},{"height",config_.stream.height},{"dimensions_source","decoded_avframe"},
             {"fps",nullptr},{"fps_source","not_reported_by_protocol"},{"hdr",false},{"chroma","420"}};
 }
-bool Session::present(AVFrame* frame) {
+bool Session::present(AVFrame* frame,uint64_t decodedSequence) {
     if(!uploadFrame(renderer_,texture_,textureFormat_,frame))return false;
+    if(writer_.videoTraceEnabled()) {
+        const auto begin=monotonicUs();
+        currentMarker_=sampleContentMarker(frame);
+        currentMarker_.beginUs=begin;
+        currentMarker_.endUs=monotonicUs();
+    }
     if (!rendered_) {
         event("video_ready",{{"negotiated",negotiated()},{"decoded_frames",decoder_.decoded.load()}});
         SDL_ShowWindow(window_);
     }
-    if(!paint()) return false;
+    if(!paint(decodedSequence,frame->pts)) return false;
     ++renderedFrames_;
     if (!rendered_) {
         rendered_=true; input_.setReady(true);
@@ -282,7 +288,68 @@ bool Session::present(AVFrame* frame) {
     }
     return true;
 }
-bool Session::paint() {return paintFrame(renderer_,texture_,config_.stream.width,config_.stream.height);}
+bool Session::paint(uint64_t decodedSequence,int64_t pts) {
+    const bool trace=writer_.videoTraceEnabled();
+    const auto begin=trace?monotonicUs():0;
+    if(!paintFrame(renderer_,texture_,config_.stream.width,config_.stream.height))return false;
+    ++paintCalls_;
+    if(decodedSequence) {currentDecodedSequence_=decodedSequence;currentPts_=pts;}
+    if(trace) {
+        const auto end=monotonicUs();
+        if(decodedSequence)lastPresentUs_=end;
+        if(presentCount_<presents_.size())
+            presents_[presentCount_++]={currentDecodedSequence_,currentPts_,begin,end,!decodedSequence,currentMarker_};
+        else ++traceOmitted_;
+    }
+    return true;
+}
+void Session::statistics(int64_t now,bool final) {
+    if(!rendered_ || (!final && now<=lastStatsMs_))return;
+    const auto lastDecodedMs=decoder_.lastDecodedMs.load();
+    const auto ageObservedMs=monotonicMs();
+    const auto endUs=monotonicUs();
+    const double seconds=double(now-lastStatsMs_)/1000.0;
+    const auto decoded=decoder_.decoded.load(),submitted=decoder_.submitted.load(),superseded=decoder_.superseded.load();
+    Json fields={{"sample_sequence",++sampleSequence_},{"sample_duration_ms",now-lastStatsMs_},
+        {"render_fps",seconds>0?Json(double(renderedFrames_-lastRendered_)/seconds):Json(nullptr)},
+        {"decoded_fps",seconds>0?Json(double(decoded-lastDecoded_)/seconds):Json(nullptr)},
+        {"submitted_decode_units",submitted-lastSubmitted_},{"rendered_frames",renderedFrames_-lastRendered_},
+        {"mailbox_dropped_frames",superseded-lastSuperseded_},{"network_drop_pct",nullptr},{"negotiated",negotiated()},
+        {"sample_final",final},{"sample_start_us",std::to_string(lastStatsUs_)},{"sample_end_us",std::to_string(endUs)},
+        {"clock","CLOCK_MONOTONIC_us"},{"presentation_evidence","SDL_RenderPresent_returned"},
+        {"physical_scanout_fps",nullptr},{"unique_content_fps",nullptr},{"capture_frame_id",nullptr},
+        {"last_decoded_age_ms",lastDecodedMs && ageObservedMs>=lastDecodedMs?Json(ageObservedMs-lastDecodedMs):Json(nullptr)},
+        {"paint_calls",paintCalls_-lastPaintCalls_},{"texture_redraws",(paintCalls_-lastPaintCalls_)-(renderedFrames_-lastRendered_)},
+        {"total",{{"submitted",std::to_string(submitted)},{"decoded",std::to_string(decoded)},
+                  {"new_frame_present_returns",std::to_string(renderedFrames_)},{"mailbox_superseded",std::to_string(superseded)}}},
+        {"counter_snapshot","independently_sampled_atomics_not_a_frame_conservation_snapshot"},
+        {"last_submitted_stream_frame_number",submitted?Json(decoder_.lastSubmittedStreamFrame.load()):Json(nullptr)}};
+    if(writer_.videoTraceEnabled()) {
+        Json points=Json::array(),markers=Json::array();
+        for(size_t i=0;i<presentCount_;++i) {
+            const auto& p=presents_[i];
+            points.push_back(Json::array({std::to_string(p.decodedSequence),p.pts==AV_NOPTS_VALUE?Json(nullptr):Json(std::to_string(p.pts)),
+                std::to_string(p.beginUs),std::to_string(p.endUs),p.redraw}));
+            markers.push_back(Json::array({std::to_string(p.decodedSequence),p.pts==AV_NOPTS_VALUE?Json(nullptr):Json(std::to_string(p.pts)),
+                std::to_string(p.marker.beginUs),std::to_string(p.marker.endUs),p.marker.valid,p.marker.error,
+                p.marker.valid?Json(p.marker.id):Json(nullptr)}));
+        }
+        fields["video_trace"]={{"version",1},{"points",std::move(points)},{"omitted",traceOmitted_},
+            {"write_failed",writer_.videoTraceWriteFailed()},{"last_new_present_return_us",lastPresentUs_?Json(std::to_string(lastPresentUs_)):Json(nullptr)},
+            {"renderer",rendererName_},{"pts_domain","common_c_presentation_time_us_rtp_or_receive_synthesized"},
+            {"pts_origin",nullptr},
+            {"content_marker",{{"version",1},{"points",std::move(markers)},
+                {"columns",{"decoded_sequence","pts","sample_begin_us","sample_end_us","valid","error","marker_id"}},
+                {"alignment","same_index_as_video_trace_points_redraw_reuses_texture_marker"},
+                {"roi",{32,32,content_counter::width,content_counter::height}},
+                {"sampling","60_cell_centers_4x4_CPU_luma_960_bytes"},{"clock","CLOCK_MONOTONIC_us"},
+                {"scope","known_marker_in_presented_AVFrame_not_physical_scanout_or_window_observation"}}}};
+    }
+    event("statistics",std::move(fields));
+    lastStatsMs_=now;lastStatsUs_=endUs;lastRendered_=renderedFrames_;lastDecoded_=decoded;
+    lastSubmitted_=submitted;lastSuperseded_=superseded;lastPaintCalls_=paintCalls_;
+    presentCount_=0;traceOmitted_=0;
+}
 void Session::stop(std::string reason,bool failure) {
     if (stopping_.exchange(true)) return;
     reason_=std::move(reason); failed_=failure;
@@ -380,7 +447,7 @@ int Session::run() {
             if (startDone_ && startResult_!=0) {stop("Media connection failed",true); break;}
             if (terminated_) {stop(terminationCode_==0?"host_ended_session":"Media connection terminated",terminationCode_!=0); break;}
             if (startDone_ && connected_ && !connectedEvent_) {
-                connectedEvent_=true; connectedAtMs_=lastStatsMs_=monotonicMs(); input_.setConnected(true);
+                connectedEvent_=true; connectedAtMs_=lastStatsMs_=monotonicMs();lastStatsUs_=monotonicUs(); input_.setConnected(true);
                 event("connected",{{"rendered",false}});
             }
             std::string line;
@@ -407,8 +474,9 @@ int Session::run() {
             const auto audioState=audio_.state();
             if(audioState!=lastAudioState_) {lastAudioState_=audioState; event("audio_state",{{"state",audioState},{"local_audio",audioState!="muted"},{"host_audio_changed",false}});}
             if (connectedEvent_) {
-                auto* frame=decoder_.take();
-                if (frame) {const bool ok=present(frame); av_frame_free(&frame); if(!ok) {stop("Video presentation failed",true); break;}}
+                uint64_t decodedSequence=0;
+                auto* frame=decoder_.take(&decodedSequence);
+                if (frame) {const bool ok=present(frame,decodedSequence); av_frame_free(&frame); if(!ok) {stop("Video presentation failed",true); break;}}
                 if(rendered_ && lastDecoderState_!=decoder_.backend()) {
                     lastDecoderState_=decoder_.backend();
                     event("decoder_state",{{"decoder",lastDecoderState_},{"hardware_decoder",decoder_.hardware()},{"zero_copy",false},{"software_fallback",decoder_.fellBack()}});
@@ -420,18 +488,13 @@ int Session::run() {
             if (transportFeedback_.poll(now,feedback)) event("transport_feedback",{{"feedback",std::move(feedback)}});
             if ((!connectedEvent_ && now-startedAt>30000) || (connectedEvent_ && !rendered_ && now-connectedAtMs_>15000) ||
                 (rendered_ && now-last>5000)) {stop("Video progress timed out",true); break;}
-            // Statistics are emitted only when actual decoder samples advance.
-            if (rendered_ && now-lastStatsMs_>=1000 && decoder_.decoded.load()!=lastDecoded_) {
-                const double seconds=double(now-lastStatsMs_)/1000.0;
-                const auto decoded=decoder_.decoded.load(), submitted=decoder_.submitted.load(), superseded=decoder_.superseded.load();
-                event("statistics",{{"sample_sequence",++sampleSequence_},{"sample_duration_ms",now-lastStatsMs_},
-                      {"render_fps",double(renderedFrames_-lastRendered_)/seconds},{"decoded_fps",double(decoded-lastDecoded_)/seconds},
-                      {"submitted_decode_units",submitted-lastSubmitted_},{"rendered_frames",renderedFrames_-lastRendered_},
-                      {"mailbox_dropped_frames",superseded-lastSuperseded_},{"network_drop_pct",nullptr},{"negotiated",negotiated()}});
-                lastStatsMs_=now; lastRendered_=renderedFrames_; lastDecoded_=decoded; lastSubmitted_=submitted; lastSuperseded_=superseded;
-            }
+            // Diagnostic heartbeat retains observed zero-progress windows.
+            // Default cadence is unchanged; auto consumes transport, not this.
+            if (rendered_ && now-lastStatsMs_>=1000 && (writer_.videoTraceEnabled() || decoder_.decoded.load()!=lastDecoded_))
+                statistics(now);
         }
     } catch (const std::exception&) {stop("Viewer initialization or control transport failed",true);}
+    if(writer_.videoTraceEnabled())statistics(monotonicMs(),true);
     cleanup();
     const bool cancelled=!failed_ && (!rendered_ || reason_=="cancelled");
     event(failed_?"failed":cancelled?"cancelled":"disconnected",{{"reason",reason_},{"code",failed_?3:cancelled?4:0},

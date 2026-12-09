@@ -153,6 +153,52 @@ fn fixture_identity() -> Value {
     json!({"uuid":"11223344-5566-7788-99aa-bbccddeeff00","address":"192.0.2.42","pem":identity.certificate().unwrap(),"generation":1})
 }
 #[test]
+fn normal_device_pairing_without_login_persists_and_reconnects() {
+    let pipe = Arc::new(Mutex::new(Pipe::new()));
+    let root = std::env::temp_dir().join(format!("device-pairing-{}", std::process::id()));
+    let applied = Arc::new(Mutex::new(Applied::default()));
+    let identity = fixture_identity();
+    let mut host = actor(&pipe, Some(Box::new(FixtureHost {
+        identity: identity.clone(), applied: applied.clone(),
+    })), Some(IdentityStore::new(root.clone(), "normal-device-service".into())));
+    let mut controller = actor(&pipe, None, None);
+    let h = cancel(&host); let c = cancel(&controller);
+    host.action("refresh", json!({}), &h).unwrap();
+    controller.action("refresh", json!({}), &c).unwrap();
+    assert_eq!(host.view()["signed"], false);
+    assert_eq!(host.view()["deviceRegistered"], true);
+    assert_eq!(host.view()["pairingReady"], true);
+    assert!(root.join("account-identity.json").is_file());
+    host.action("access", json!({"value":true}), &h).unwrap();
+    let first = host.view()["code"].clone();
+    assert_eq!(first.as_str().unwrap().len(), 6);
+    host.action("code", json!({}), &h).unwrap();
+    assert_ne!(first, host.view()["code"]);
+    controller.action("connect", json!({"target":host.device,"password":host.view()["code"],"mode":"temporary"}), &c).unwrap();
+    host.presence(&h).unwrap(); controller.renew(&c).unwrap();
+    assert_eq!(controller.view()["connectionPhase"], "authorized");
+    assert!(controller.remote.as_ref().unwrap().current());
+    assert_eq!(applied.lock().unwrap().certificates.len(), 1);
+    controller.action("disconnect", json!({}), &c).unwrap(); host.presence(&h).unwrap();
+    assert!(applied.lock().unwrap().certificates.is_empty());
+    host.action("password", json!({"password":"ordinary-device-code"}), &h).unwrap();
+    host.action("access", json!({"value":false}), &h).unwrap();
+    let host_id = host.device.clone();
+    let mut reopened = actor(&pipe, Some(Box::new(FixtureHost { identity, applied })),
+        Some(IdentityStore::new(root.clone(), "normal-device-service".into())));
+    let h = cancel(&reopened);
+    reopened.action("refresh", json!({}), &h).unwrap();
+    assert_eq!(reopened.device, host_id);
+    assert_eq!(reopened.view()["permanent"], true);
+    assert_eq!(reopened.view()["signed"], false);
+    reopened.action("access", json!({"value":true}), &h).unwrap();
+    controller.action("connect", json!({"target":host_id,"password":"ordinary-device-code","mode":"permanent"}), &c).unwrap();
+    reopened.presence(&h).unwrap(); controller.renew(&c).unwrap();
+    assert!(controller.remote.as_ref().unwrap().current());
+    controller.disconnect(); reopened.action("access", json!({"value":false}), &h).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn account_identity_persists_only_after_login_and_preserves_manual_pairing() {
     use std::os::unix::fs::PermissionsExt;
     let pipe = Arc::new(Mutex::new(Pipe::new()));

@@ -1,11 +1,9 @@
 {
-  "clean_rebuild_validated": false,
-  "confirmation_patch_sha256": "7eeb1eebc740be47165abc915178f45b139e9e43d4451b45cd5d7cd357581967",
-  "ffmpeg_source_record": "FFMPEG-HOST-SOURCE.json",
-  "host_auto_patch_sha256": "fc740e951bb0ddefa50f3a827d2626c9b101a8e3d78abbf053eab5b27db956ff",
-  "physical_validated": false,
+  "version": "0.1.0-4~dev416",
+  "source_archive": "farloom-desktop-dev416-source.tar.xz",
   "source": "sunshine/",
-  "source_archive": "farloom-desktop-dev415-source.tar.xz",
-  "sunshine_sha256": "05144ff836fcf0621d1e10194d895682e9e2208f317e2254115e6abb5da89805",
-  "version": "0.1.0-4~dev415"
+  "sunshine_sha256": "96cafb7dcf06fd77e60a5b1d77192f99d70d17830b9740ebbc7d21dddc241dcb",
+  "ffmpeg_source_record": "FFMPEG-HOST-SOURCE.json",
+  "clean_rebuild_validated": false,
+  "physical_validated": false
 }

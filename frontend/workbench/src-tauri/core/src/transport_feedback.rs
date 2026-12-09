@@ -57,7 +57,13 @@ impl TransportObservation {
         // No account/authorization or input content is included. The ordinary
         // path has no log IO; a diagnostic consumer must keep stderr drained.
         if self.trace {
-            let _ = writeln!(std::io::stderr().lock(), "FARLOOM_TRANSPORT_OBSERVATION {}", self.snapshot());
+            let mut value = self.snapshot();
+            let mut stamp = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp) } == 0 {
+                value["observed_clock"] = "CLOCK_MONOTONIC_us".into();
+                value["observed_us"] = (stamp.tv_sec as u64 * 1_000_000 + stamp.tv_nsec as u64 / 1000).to_string().into();
+            }
+            let _ = writeln!(std::io::stderr().lock(), "FARLOOM_TRANSPORT_OBSERVATION {}", value);
         }
     }
 }

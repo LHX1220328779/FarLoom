@@ -32,7 +32,8 @@ export type SessionTuning = { read: boolean; pending: string; error: string; loc
   sample: {width?:number; height?:number; codec?:string; hardware?:boolean; fps?:number; received?:number; loss?:number} };
 export type AuthorizedDevice = { uuid: string; name: string; enabled?: boolean; canChange: boolean };
 export type AccountDevice = { id: string; name: string; self: boolean; online: boolean; access: boolean; last: number };
-export type Account = { configured: boolean; available?: boolean; providerKind?: 'unconfigured' | 'private' | 'wechat';
+export type Account = { configured: boolean; available?: boolean; providerKind?: 'unconfigured' | 'private' | 'device' | 'wechat';
+  pairingReady?: boolean; pairingMessage?: string; deviceRegistered?: boolean;
   wechatAvailable?: boolean; phase?: 'unconfigured' | 'idle' | 'registering' | 'login_pending' | 'signed_in' | 'error';
   loginPhase?: 'idle' | 'requesting' | 'pending' | 'signed_in' | 'cancelled' | 'expired' | 'failed'; loginMessage?: string;
   connectionPhase?: 'idle' | 'authorizing' | 'waiting_host' | 'authorized' | 'connected' | 'cancelled' | 'failed';
@@ -94,7 +95,7 @@ export type State = {
 
 export type Command =
   | { action: 'account.login' | 'account.cancelLogin' | 'account.refresh' | 'account.logout' | 'account.code' | 'account.disconnect' }
-  | { action: 'account.connect'; target: string; password?: string }
+  | { action: 'account.connect'; target: string; password?: string; mode?: 'temporary' | 'permanent' }
   | { action: 'account.password'; password: string }
   | { action: 'account.forget'; target: string }
   | { action: 'account.access'; value: boolean }

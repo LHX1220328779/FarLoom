@@ -14,6 +14,34 @@ pub struct AccountHost {
     pub(crate) commands: SyncSender<Action>,
 }
 impl AccountHost {
+    /// Prepare the same native Host used by the existing local-control lifecycle.
+    /// Completion means a verified host identity exists, or the owned child stopped.
+    pub fn access(&self, enabled: bool, cancel: Arc<AtomicBool>) -> Result<()> {
+        if enabled {
+            if self.identity().is_some() { return Ok(()); }
+            let starting = self.shared.view().phase == "starting";
+            if !starting { crate::start_shared(&self.shared, &self.commands, "")?; }
+        } else {
+            crate::stop_shared(&self.shared, &self.commands);
+        }
+        let until = Instant::now() + Duration::from_secs(if enabled { 45 } else { 12 });
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                if enabled { crate::stop_shared(&self.shared, &self.commands); }
+                return Err("本机远控操作已取消".into());
+            }
+            let state = self.shared.view();
+            if enabled && state.phase == "running" && state.account_identity.is_some() { return Ok(()); }
+            if !enabled && !state.owned { return Ok(()); }
+            if enabled && state.phase == "failed" { return Err(state.detail.clone()); }
+            drop(state);
+            if Instant::now() >= until {
+                if enabled { crate::stop_shared(&self.shared, &self.commands); }
+                return Err("本机远控准备或退出尚未完成".into());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
     pub fn identity(&self) -> Option<Value> {
         let state = self.shared.view();
         if state.phase != "running" || self.shared.cancel.load(Ordering::Acquire) {

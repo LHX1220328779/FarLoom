@@ -192,6 +192,9 @@ impl Host {
     pub fn dispatch(&self, action: &str, packet: &Value) -> Result<()> {
         ensure(packet.is_object(), "主机动作参数必须为对象")?;
         ensure(!self.shared.quit.load(Ordering::Acquire), "主机管理已关闭")?;
+        if action == "host.start" {
+            return start_shared(&self.shared, &self.commands, packet.get("network").and_then(Value::as_str).unwrap_or(""));
+        }
         match action {
             "host.stop" => {
                 self.stop();
@@ -228,24 +231,6 @@ impl Host {
         let mut view = self.shared.view();
         ensure(!view.busy, "上一主机动作尚未完成")?;
         let command = match action {
-            "host.start" => {
-                let network = packet.get("network").and_then(Value::as_str).unwrap_or("");
-                ensure(matches!(network, "" | "lan" | "tailnet"), "接入网络无效")?;
-                ensure(
-                    !view.owned && matches!(view.phase, "stopped" | "failed"),
-                    "本机资源尚未退出",
-                )?;
-                self.shared.cancel.store(false, Ordering::Release);
-                view.phase = "starting";
-                view.owned = true;
-                view.error = false;
-                view.exiting = false;
-                view.generation += 1;
-                view.epoch += 1;
-                view.last_exit = Value::Null;
-                view.detail = "正在准备本机服务…".into();
-                Action::Start(network.into())
-            }
             _ => {
                 ensure(view.phase == "running", "本机服务尚未就绪")?;
                 match action {
@@ -364,24 +349,7 @@ impl Host {
     }
     /// Cancels outstanding management I/O and asks the sole owner to stop only its own child.
     pub fn stop(&self) {
-        let mut state = self.shared.view();
-        if !state.owned {
-            return;
-        }
-        self.shared.cancel.store(true, Ordering::Release);
-        state.phase = "stopping";
-        state.account_identity = None;
-        state.files = json!({"busy":false,"sessions":[]});
-        state.busy = true;
-        state.page.clear();
-        state.requests.clear();
-        state.clients.clear();
-        state.approving = false;
-        state.epoch += 1;
-        state.revision += 1;
-        drop(state);
-        let _ = self.commands.try_send(Action::Wake);
-        let _ = self.shared.updates.try_send(());
+        stop_shared(&self.shared, &self.commands);
     }
     /// Call off the UI thread before allowing the application to exit. A timeout is an error:
     /// ownership stays with the worker and a later call can finish collecting its real exit.
@@ -402,6 +370,54 @@ impl Host {
         }
         ensure(!self.shared.view().owned, "本机资源仍由退出中的线程持有")
     }
+}
+/// One start transition shared by local lifecycle and device-code authorization.
+fn start_shared(shared: &Shared, commands: &SyncSender<Action>, network: &str) -> Result<()> {
+    ensure(matches!(network, "" | "lan" | "tailnet"), "接入网络无效")?;
+    ensure(!shared.quit.load(Ordering::Acquire), "主机管理已关闭")?;
+    let mut view = shared.view();
+    ensure(!view.busy, "上一主机动作尚未完成")?;
+    ensure(!view.owned && matches!(view.phase, "stopped" | "failed"), "本机资源尚未退出")?;
+    shared.cancel.store(false, Ordering::Release);
+    view.phase = "starting";
+    view.owned = true;
+    view.busy = true;
+    view.error = false;
+    view.exiting = false;
+    view.generation += 1;
+    view.epoch += 1;
+    view.revision += 1;
+    view.last_exit = Value::Null;
+    view.detail = "正在准备本机服务…".into();
+    if commands.try_send(Action::Start(network.into())).is_err() {
+        view.phase = "failed"; view.owned = false; view.busy = false; view.error = true;
+        view.detail = "主机管理任务未接受".into();
+        return Err(view.detail.clone());
+    }
+    drop(view);
+    let _ = shared.updates.try_send(());
+    Ok(())
+}
+/// Stop only the child owned by this native host lifecycle.
+fn stop_shared(shared: &Shared, commands: &SyncSender<Action>) {
+        let mut state = shared.view();
+        if !state.owned {
+            return;
+        }
+        shared.cancel.store(true, Ordering::Release);
+        state.phase = "stopping";
+        state.account_identity = None;
+        state.files = json!({"busy":false,"sessions":[]});
+        state.busy = true;
+        state.page.clear();
+        state.requests.clear();
+        state.clients.clear();
+        state.approving = false;
+        state.epoch += 1;
+        state.revision += 1;
+        drop(state);
+        let _ = commands.try_send(Action::Wake);
+        let _ = shared.updates.try_send(());
 }
 impl Drop for Host {
     fn drop(&mut self) {

@@ -5,6 +5,7 @@ pub mod install;
 mod json;
 mod manifest;
 mod network;
+mod release_feed;
 mod storage;
 mod system;
 use manifest::{Config, Release};
@@ -27,6 +28,8 @@ const REPOSITORY: &str = "LHX1220328779/FarLoom";
 const PUBLIC_KEY: &[u8] = include_bytes!("../desktop-update.pub.pem");
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod discovery_tests;
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
 struct Shared {
@@ -192,22 +195,51 @@ impl Drop for Updater {
     }
 }
 
-fn discover(config: &Config, cancel: &AtomicBool) -> Result<Option<Release>> {
+fn discover(
+    config: &Config,
+    cancel: &AtomicBool,
+    api_retry_at: &mut Option<Instant>,
+) -> Result<Option<Release>> {
+    discover_with(config, cancel, api_retry_at, network::bytes)
+}
+
+fn discover_with(
+    config: &Config,
+    cancel: &AtomicBool,
+    api_retry_at: &mut Option<Instant>,
+    mut fetch: impl FnMut(&str, u64, &AtomicBool) -> Result<(u16, Vec<u8>)>,
+) -> Result<Option<Release>> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消更新检查".into());
+    }
+    // Manual rechecks during an API restriction use the public feed, without
+    // repeatedly hitting the same 403/429 endpoint. Never change channels.
+    if config.channel == "development" && api_retry_at.is_some_and(|t| Instant::now() < t) {
+        return release_feed::discover(config, cancel, &mut fetch);
+    }
     let url = if config.channel == "stable" {
         format!("https://api.github.com/repos/{REPOSITORY}/releases/latest")
     } else {
         format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=100")
     };
-    let (status, bytes) = network::bytes(&url, 2 * 1024 * 1024, cancel)?;
+    let (status, bytes) = fetch(&url, 2 * 1024 * 1024, cancel)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消更新检查".into());
+    }
     if status == 404 {
         return Ok(None);
     }
     if status == 403 || status == 429 {
+        if config.channel == "development" {
+            *api_retry_at = Some(Instant::now() + Duration::from_secs(5 * 60));
+            return release_feed::discover(config, cancel, &mut fetch);
+        }
         return Err("GitHub检查请求受限，请稍后重试".into());
     }
     if status != 200 {
         return Err("暂时无法读取GitHub发行列表".into());
     }
+    *api_retry_at = None;
     let data: Value = serde_json::from_slice(&bytes).map_err(|_| "GitHub发行列表无效")?;
     let rows = if config.channel == "stable" {
         vec![data]
@@ -244,12 +276,12 @@ fn discover(config: &Config, cancel: &AtomicBool) -> Result<Option<Release>> {
         if !exists("desktop-update.json") || !exists("desktop-update.json.sig") {
             continue;
         }
-        let (mstatus, m) = network::bytes(
+        let (mstatus, m) = fetch(
             &manifest::asset_url(tag, "desktop-update.json"),
             65536,
             cancel,
         )?;
-        let (sstatus, s) = network::bytes(
+        let (sstatus, s) = fetch(
             &manifest::asset_url(tag, "desktop-update.json.sig"),
             64,
             cancel,
@@ -380,6 +412,7 @@ fn install_bundle(config: &Config, bundle: &storage::Bundle, shared: &Shared) ->
 fn run(shared: Arc<Shared>, rx: Receiver<Action>, config: Result<Config>, cache: PathBuf) {
     let mut candidate: Option<Release> = None;
     let mut bundle: Option<storage::Bundle> = None;
+    let mut api_retry_at = None;
     let mut next = Instant::now() + Duration::from_secs(10);
     loop {
         if shared.quit.load(Ordering::Acquire) {
@@ -421,7 +454,7 @@ fn run(shared: Arc<Shared>, rx: Receiver<Action>, config: Result<Config>, cache:
                         v["notes"] = Value::Null;
                         v["bytes"] = Value::Null;
                     });
-                    let found = discover(config, &shared.cancel)?;
+                    let found = discover(config, &shared.cancel, &mut api_retry_at)?;
                     if shared.cancel.load(Ordering::Acquire) {
                         return Err("已取消更新检查".into());
                     }

@@ -1,5 +1,5 @@
 //! Device registration only. Login tokens, authorization codes and TLS keys
-//! are never written. Registration is committed only after confirmed login.
+//! are never written. Registration is persisted independently of account login.
 use super::account_provider::token;
 use serde_json::json;
 use std::{

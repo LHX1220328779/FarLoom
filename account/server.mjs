@@ -38,15 +38,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   process.umask(0o077);
   const { WECHAT_APP_ID: appId, WECHAT_APP_SECRET: secret, FARLOOM_ACCOUNT_ORIGIN: origin,
     FARLOOM_ACCOUNT_DB: path, PORT = '8789' } = process.env;
-  if (!appId || !secret || !path || !origin || new URL(origin).protocol !== 'https:' || new URL(origin).origin !== origin)
-    throw new Error('Configure WECHAT_APP_ID, WECHAT_APP_SECRET, FARLOOM_ACCOUNT_DB and an HTTPS FARLOOM_ACCOUNT_ORIGIN');
-  const registry = directory({ path, appId, callback: origin + '/oauth/wechat/callback', exchange: async code => {
+  if (!path || !origin || new URL(origin).protocol !== 'https:' || new URL(origin).origin !== origin)
+    throw new Error('Configure FARLOOM_ACCOUNT_DB and an HTTPS FARLOOM_ACCOUNT_ORIGIN');
+  if (!!appId !== !!secret) throw new Error('WeChat requires both WECHAT_APP_ID and WECHAT_APP_SECRET');
+  const registry = directory({ path, appId, loginProvider: appId ? 'wechat' : 'device', callback: origin + '/oauth/wechat/callback', exchange: appId ? async code => {
     const url = new URL('https://api.weixin.qq.com/sns/oauth2/access_token');
     url.search = new URLSearchParams({ appid: appId, secret, code, grant_type: 'authorization_code' });
     const reply = await fetch(url, { signal: AbortSignal.timeout(8000), redirect: 'error' });
     if (!reply.ok) return null;
     const data = await reply.json();
     return !data.errcode && data.access_token && data.scope?.split(',').includes('snsapi_login') ? data.openid : null;
-  } });
-  createServer(handler(registry)).listen(Number(PORT), '127.0.0.1');
+  } : undefined });
+  const server = createServer(handler(registry));
+  server.listen(Number(PORT), '127.0.0.1');
+  function close() { server.close(() => registry.close()); server.closeIdleConnections(); }
+  process.once('SIGTERM', close); process.once('SIGINT', close);
 }

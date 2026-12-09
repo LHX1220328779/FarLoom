@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "transport_feedback.hpp"
+#include <cstdlib>
 #include <string>
+#include <time.h>
 
 namespace viewer {
 namespace {
@@ -37,6 +39,19 @@ const char* status(int result) {
     case LI_TFB_NOT_READY: return "not_ready";
     default: return "unavailable";
     }
+}
+int64_t monotonicUs() {
+    timespec stamp{};
+    if(clock_gettime(CLOCK_MONOTONIC,&stamp)!=0) return 0;
+    return int64_t(stamp.tv_sec)*1000000+stamp.tv_nsec/1000;
+}
+bool samePublication(const LI_TRANSPORT_FEEDBACK_V1& a,const LI_TRANSPORT_FEEDBACK_V1& b) {
+    // Native sequences identify actual publications. Ages/query timestamps are
+    // refreshed by LiGet; they are not new ACKs or newly settled video windows.
+    return a.counter_epoch==b.counter_epoch && a.video_sequence==b.video_sequence &&
+        a.rtt_sequence==b.rtt_sequence && a.supported==b.supported && a.valid==b.valid &&
+        a.flags==b.flags && a.rtt_flags==b.rtt_flags &&
+        a.video_publish_misses==b.video_publish_misses && a.rtt_publish_misses==b.rtt_publish_misses;
 }
 }
 
@@ -101,12 +116,31 @@ Json transportFeedbackJson(int result, const LI_TRANSPORT_FEEDBACK_V1& s) {
     return out;
 }
 
+TransportFeedback::TransportFeedback() {
+    const auto* trace=std::getenv("FARLOOM_TRANSPORT_TRACE");
+    trace_=trace && std::string_view(trace)=="1";
+}
+
 bool TransportFeedback::poll(int64_t schedulingMs, Json& feedback) {
-    if (schedulingMs-lastReportMs_<1000) return false;
-    lastReportMs_=schedulingMs;
+    // Match the existing Core monitor's 250ms cadence. This only reads the
+    // native snapshot: no extra network probes, ACKs, or video windows.
+    if (schedulingMs-lastQueryMs_<250) return false;
+    lastQueryMs_=schedulingMs;
     LI_TRANSPORT_FEEDBACK_V1 snapshot{};
+    const auto queryBegin=trace_?monotonicUs():0;
     const int result=LiGetTransportFeedback(LI_TRANSPORT_FEEDBACK_VERSION,&snapshot,sizeof(snapshot));
+    const auto queryEnd=trace_?monotonicUs():0;
+    const bool changed=!published_ || result!=lastResult_ ||
+        (result==LI_TFB_OK && !samePublication(snapshot,lastPublished_));
+    // No-change/error heartbeats remain at 1Hz. Always serialize this fresh
+    // read's ages, never reuse an old snapshot as a newly received sample.
+    if (!changed && schedulingMs-lastReportMs_<1000) return false;
+    lastReportMs_=schedulingMs;lastResult_=result;published_=true;
+    if(result==LI_TFB_OK)lastPublished_=snapshot;
     feedback=transportFeedbackJson(result,snapshot);
+    if(trace_) feedback["bridge_observation"]={{"clock","CLOCK_MONOTONIC_us"},
+        {"query_begin_us",exact(queryBegin)},{"query_end_us",exact(queryEnd)},
+        {"local_query_period_ms",250},{"reason",changed?"native_publication_or_state_change":"unchanged_heartbeat"}};
     return true;
 }
 } // namespace viewer

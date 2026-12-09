@@ -2,10 +2,16 @@
 #include "decoder.hpp"
 #include <chrono>
 #include <cstring>
+#include <time.h>
 
 namespace viewer {
 int64_t monotonicMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+int64_t monotonicUs() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    return int64_t(now.tv_sec)*1000000+now.tv_nsec/1000;
 }
 Decoder::~Decoder() { cleanup(); }
 bool Decoder::open(AVHWDeviceType type) {
@@ -92,7 +98,7 @@ int Decoder::receive() {
         auto* frame=av_frame_clone(scratch_);
         av_frame_unref(scratch_);
         if (!frame) { failure=DecodeFailure::Allocation; return DR_NEED_IDR; }
-        ++decoded;
+        const auto decodedSequence=++decoded;
         actualHardware_=hardware; actualType_=hardware?deviceType_:AV_HWDEVICE_TYPE_NONE;
         lastDecodedMs=monotonicMs();
         bool notify=false;
@@ -101,6 +107,7 @@ int Decoder::receive() {
             notify=pending_==nullptr;
             if (pending_) { av_frame_free(&pending_); ++superseded; }
             pending_=frame;
+            pendingSequence_=decodedSequence;
         }
         if (notify && frameReady_) frameReady_(frameReadyContext_);
     }
@@ -120,6 +127,7 @@ int Decoder::submit(PDECODE_UNIT du) {
     }
     if (offset!=size_t(du->fullLength)) { av_packet_unref(packet_); return DR_NEED_IDR; }
     ++submitted;
+    lastSubmittedStreamFrame=static_cast<uint32_t>(du->frameNumber);
     packet_->pts=int64_t(du->presentationTimeUs);
     int result=avcodec_send_packet(context_,packet_);
     if (result==AVERROR(EAGAIN)) {
@@ -132,8 +140,9 @@ int Decoder::submit(PDECODE_UNIT du) {
     if (result!=DR_OK && !softwareFallback()) avcodec_flush_buffers(context_);
     return result;
 }
-AVFrame* Decoder::take() {
+AVFrame* Decoder::take(uint64_t* decodedSequence) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if(decodedSequence) *decodedSequence=pending_?pendingSequence_:0;
     auto* frame=pending_; pending_=nullptr; return frame;
 }
 bool Decoder::hasPending() {

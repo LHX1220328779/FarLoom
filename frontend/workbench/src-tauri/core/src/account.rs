@@ -37,6 +37,10 @@ fn id(value: &str) -> bool {
 }
 pub trait LeaseHost: Send {
     fn identity(&self) -> Option<Value>;
+    /// Prepare/stop the existing native host, without any user pairing PIN.
+    fn access(&self, _enabled: bool, _cancel: Arc<AtomicBool>) -> Result<(), String> {
+        Ok(())
+    }
     fn replace(
         &self,
         identity: &Value,
@@ -47,6 +51,9 @@ pub trait LeaseHost: Send {
 impl LeaseHost for farloom_host::AccountHost {
     fn identity(&self) -> Option<Value> {
         self.identity()
+    }
+    fn access(&self, enabled: bool, cancel: Arc<AtomicBool>) -> Result<(), String> {
+        self.access(enabled, cancel)
     }
     fn replace(
         &self,
@@ -111,8 +118,9 @@ pub struct Account {
 }
 fn empty(configured: bool, kind: &str) -> Value {
     json!({"configured":configured,"available":false,"providerKind":kind,"wechatAvailable":false,
+        "pairingReady":false,"deviceRegistered":false,"pairingMessage":if configured{"正在连接设备服务"}else{"设备服务尚未配置，请等待可用的服务配置"},
         "phase":if configured{"idle"}else{"unconfigured"},"loginPhase":"idle","loginMessage":if kind=="private"{"私有身份服务；不代表微信登录"}else{"账号服务尚未验证"},
-        "id":"","signed":false,"qr":"","working":false,"connecting":false,"connectionPhase":"idle","target":"",
+        "id":"","signed":false,"qr":"","working":configured,"connecting":false,"connectionPhase":"idle","target":"",
         "access":false,"fresh":false,"devices":[],"profiles":{},"assistanceQuality":{"width":1920,"height":1080,"fps":60,"bitrateKbps":20000,"hostAudio":false},
         "permanent":false,"code":"","codeExpiresAt":0,"codeGeneration":"","error":"","completed":"","revision":0})
 }
@@ -187,6 +195,7 @@ impl Account {
     pub fn needs_monitor(&self) -> bool {
         let s = self.snapshot();
         s["working"] == true
+            || s["deviceRegistered"] == true
             || s["signed"] == true
             || s["connecting"] == true
             || s["loginPhase"] == "pending"
@@ -278,7 +287,7 @@ impl Account {
         let commands = self
             .commands
             .as_ref()
-            .ok_or("账号服务尚未配置；可使用地址与 PIN")?;
+            .ok_or("设备服务尚未配置，暂时无法查找设备；请等待可用的服务配置")?;
         let op = action.strip_prefix("account.").ok_or("账号动作无效")?;
         if ![
             "login",
@@ -305,6 +314,10 @@ impl Account {
         }
         match op {
             "connect" => {
+                let mode = frame.get("mode").and_then(Value::as_str);
+                if frame.get("mode").is_some() && !matches!(mode, Some("temporary" | "permanent")) {
+                    return Err("请选择临时或永久授权码".into());
+                }
                 let target = frame["target"]
                     .as_str()
                     .filter(|s| id(s))
@@ -320,6 +333,15 @@ impl Account {
                     }) {
                         return Err("授权码无效".into());
                     }
+                    let password = password.as_str().unwrap();
+                    if mode == Some("temporary") && !(password.len() == 6 && password.bytes().all(|b| b.is_ascii_digit())) {
+                        return Err("请输入六位临时授权码".into());
+                    }
+                    if mode == Some("permanent") && !(8..=128).contains(&password.chars().count()) {
+                        return Err("永久授权码需为 8 至 128 个字符".into());
+                    }
+                } else if mode.is_some() {
+                    return Err("请输入所选类型的授权码".into());
                 } else if state["signed"] != true
                     || state["fresh"] != true
                     || !state["devices"].as_array().is_some_and(|rows| {
@@ -353,13 +375,13 @@ impl Account {
             "login" if state["signed"] == true => return Err("账号已经登录".into()),
             _ => {}
         }
-        if ["password", "forget", "access", "code", "logout"].contains(&op)
+        if ["forget", "logout"].contains(&op)
             && state["signed"] != true
         {
             return Err("请先登录账号".into());
         }
         if op == "code" && (state["access"] != true || state["fresh"] != true) {
-            return Err("请先开启本机账号远控".into());
+            return Err("请先允许控制本机".into());
         }
         let mut current = self
             .shared
@@ -511,14 +533,18 @@ impl Actor {
             let response = self.call("capabilities", json!({}), cancel)?;
             require(
                 response["protocol"] == "farloom-account-v1"
-                    && response["loginProvider"] == self.provider.kind(),
+                    && (response["loginProvider"] == self.provider.kind()
+                        || self.provider.kind() == "device" && response["loginProvider"] == "wechat"),
                 "账号服务协议或身份提供者不匹配",
             )?;
             self.check(cancel)?;
             self.verified = true;
             self.shared.edit(|s| {
                 s["available"] = true.into();
-                s["wechatAvailable"] = (self.provider.kind() == "wechat").into();
+                s["pairingReady"] = (response["devicePairing"] == true).into();
+                s["pairingMessage"] = if response["devicePairing"] == true { "设备服务已就绪" } else { "设备服务需要更新后才能使用免登录授权码连接" }.into();
+                s["providerKind"] = response["loginProvider"].clone();
+                s["wechatAvailable"] = (response["loginProvider"] == "wechat" && response["wechatAvailable"] == true).into();
             });
         }
         if !self.loaded {
@@ -545,8 +571,18 @@ impl Actor {
                 .ok_or_else(|| error("服务未返回有效设备身份"))?
                 .into();
         }
+        // Registration belongs to this device, independently of account login.
+        // Retry an uncommitted registration rather than exposing a transient ID.
+        let shared = self.shared.clone();
+        let _fence = shared.fence.lock().map_err(|_| error("设备身份提交状态不可用"))?;
+        self.check(cancel)?;
+        if let Some(store) = &mut self.store {
+            store.commit(&self.device, &self.credential).map_err(|e| error(&e))?;
+        }
+        self.check(cancel)?;
         self.shared.edit(|s| {
             s["id"] = self.device.clone().into();
+            s["deviceRegistered"] = true.into();
             if s["signed"] != true {
                 s["phase"] = "idle".into();
             }
@@ -587,17 +623,10 @@ impl Actor {
     }
     fn local_logout(&mut self) {
         self.disconnect();
-        self.clear_host();
         self.cancel_login();
         self.session.clear();
         self.shared.edit(|s| {
             s["signed"] = false.into();
-            s["fresh"] = false.into();
-            s["access"] = false.into();
-            s["code"] = "".into();
-            s["codeGeneration"] = "".into();
-            s["codeExpiresAt"] = 0.into();
-            s["permanent"] = false.into();
             s["devices"] = json!([]);
             s["profiles"] = json!({});
             s["qr"] = "".into();
@@ -629,13 +658,15 @@ impl Actor {
             "logout" => {
                 let result = self.call("logout", json!({}), cancel);
                 self.local_logout();
-                return result.map(|_| ());
+                result?;
+                return self.presence(cancel);
             }
             _ => {}
         }
         self.initialize(cancel)?;
         match op {
             "login" => {
+                require(self.view()["providerKind"] != "device", "微信登录尚未配置；设备 ID 与授权码连接仍可使用")?;
                 self.cancel_login();
                 let response = self.call("login", json!({}), cancel)?;
                 self.login = response["poll"]
@@ -647,7 +678,7 @@ impl Actor {
                     self.cancel_login();
                     return Err(error("登录已取消"));
                 }
-                let qr = if self.provider.kind() == "wechat" {
+                let qr = if self.view()["wechatAvailable"] == true {
                     let qr = response["url"]
                         .as_str()
                         .ok_or_else(|| error("登录地址缺失"))?;
@@ -680,12 +711,17 @@ impl Actor {
                 });
             }
             "refresh" => {
-                if !self.session.is_empty() {
-                    self.presence(cancel)?;
-                }
+                self.presence(cancel)?;
             }
             "access" => {
                 let value = frame["value"].as_bool().unwrap();
+                require(self.view()["pairingReady"] == true, "设备服务尚不支持免登录配对，请更新服务配置")?;
+                let host = self.host.as_ref().ok_or_else(|| error("本机远控组件不可用"))?;
+                if value {
+                    host.access(true, cancel.clone()).map_err(|e| error(&e))?;
+                    self.check(cancel)?;
+                    require(host.identity().is_some(), "本机远控身份尚未准备好")?;
+                }
                 self.shared.edit(|s| {
                     s["access"] = value.into();
                     if !value {
@@ -696,32 +732,15 @@ impl Actor {
                     self.clear_host();
                 }
                 self.presence(cancel)?;
+                if value {
+                    self.create_code(cancel)?;
+                } else if let Some(host) = &self.host {
+                    host.access(false, cancel.clone()).map_err(|e| error(&e))?;
+                }
             }
             "code" => {
                 self.presence(cancel)?;
-                require(
-                    self.view()["access"] == true && self.host_identity.is_some(),
-                    "本机账号远控尚未准备好",
-                )?;
-                let response = self.call("code", json!({}), cancel)?;
-                self.check(cancel)?;
-                let code = response["code"]
-                    .as_str()
-                    .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
-                    .ok_or_else(|| error("临时授权码无效"))?;
-                let expires = response["expiresAt"]
-                    .as_u64()
-                    .filter(|n| *n > now() && *n <= now() + 605000)
-                    .ok_or_else(|| error("临时授权码期限无效"))?;
-                let generation = response["generation"]
-                    .as_str()
-                    .filter(|s| s.len() == 36)
-                    .ok_or_else(|| error("临时授权码代次无效"))?;
-                self.shared.edit(|s| {
-                    s["code"] = code.into();
-                    s["codeExpiresAt"] = expires.into();
-                    s["codeGeneration"] = generation.into();
-                });
+                self.create_code(cancel)?;
             }
             "password" => {
                 self.call("password", json!({"password":frame["password"]}), cancel)?;
@@ -746,6 +765,9 @@ impl Actor {
                 if frame.get("password").is_some() {
                     request["password"] = frame["password"].clone();
                 }
+                if frame.get("mode").is_some() {
+                    request["mode"] = frame["mode"].clone();
+                }
                 let response = self.call("connect", request, cancel)?;
                 self.grant = response["grant"]
                     .as_str()
@@ -764,6 +786,24 @@ impl Actor {
             }
             _ => return Err(error("未知账号动作")),
         }
+        Ok(())
+    }
+    fn create_code(&mut self, cancel: &Arc<AtomicBool>) -> ProviderResult<()> {
+        require(self.view()["access"] == true && self.host_identity.is_some(), "请先允许控制本机")?;
+        let response = self.call("code", json!({}), cancel)?;
+        self.check(cancel)?;
+        let code = response["code"].as_str()
+            .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| error("临时授权码无效"))?;
+        let expires = response["expiresAt"].as_u64()
+            .filter(|n| *n > now() && *n <= now() + 605000)
+            .ok_or_else(|| error("临时授权码期限无效"))?;
+        let generation = response["generation"].as_str().filter(|s| s.len() == 36)
+            .ok_or_else(|| error("临时授权码代次无效"))?;
+        self.shared.edit(|s| {
+            s["code"] = code.into(); s["codeExpiresAt"] = expires.into();
+            s["codeGeneration"] = generation.into();
+        });
         Ok(())
     }
     fn login_poll(&mut self, cancel: &Arc<AtomicBool>) -> ProviderResult<()> {
@@ -794,8 +834,7 @@ impl Actor {
             self.local_logout();
             return Err(error("迟到登录结果已丢弃"));
         }
-        // Serialize the sole local identity write with cancellation. It follows
-        // confirmed login, never configuration, register, QR or pending status.
+        // Login binds the account; it keeps the already persisted device identity.
         let shared = self.shared.clone();
         let _fence = shared
             .fence
@@ -818,7 +857,7 @@ impl Actor {
         self.presence(cancel)
     }
     fn presence(&mut self, cancel: &Arc<AtomicBool>) -> ProviderResult<()> {
-        require(!self.session.is_empty(), "账号未登录")?;
+        require(!self.credential.is_empty(), "设备身份尚未准备好")?;
         let host = if self.view()["access"] == true {
             self.host.as_ref().and_then(|h| h.identity())
         } else {
@@ -889,6 +928,7 @@ impl Actor {
                 // Select public fields; provider extras cannot inject secrets into IPC.
                 s["devices"]=Value::Array(devices.iter().map(|d|json!({"id":d["id"],"name":d["name"],"self":d["self"],"online":d["online"],"access":d["access"],"last":d["last"]})).collect());
                 s["fresh"]=true.into();s["permanent"]=response["permanent"].clone();
+                s["access"] = host.is_some().into();
                 if s["codeGeneration"]!=response["temporaryCode"]["generation"]||s["codeExpiresAt"].as_u64().is_none_or(|t|t<=now())||host.is_none(){s["code"]="".into();s["codeGeneration"]="".into();s["codeExpiresAt"]=0.into();}
             });
             if !changed || round == 1 {
@@ -975,9 +1015,14 @@ impl Actor {
         });
     }
     fn run(mut self, rx: Receiver<Command>) {
+        let cancel = self.shared.cancel.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Err(e) = self.initialize(&cancel).and_then(|_| self.presence(&cancel)) {
+            self.failed(e, &cancel);
+        }
+        self.shared.edit(|s| s["working"] = false.into());
         loop {
             let active =
-                !self.session.is_empty() || !self.login.is_empty() || !self.grant.is_empty();
+                !self.credential.is_empty() || !self.login.is_empty() || !self.grant.is_empty();
             let next = if active {
                 rx.recv_timeout(Duration::from_millis(500))
             } else {
@@ -1022,7 +1067,7 @@ impl Actor {
                 if !self.login.is_empty() {
                     self.login_poll(&cancel)?;
                 }
-                if !self.session.is_empty() {
+                if !self.credential.is_empty() {
                     self.presence(&cancel)?;
                 }
                 if !self.grant.is_empty() {
@@ -1035,6 +1080,9 @@ impl Actor {
             }
         }
         self.disconnect();
+        if !self.credential.is_empty() {
+            let _ = self.call("offline", json!({}), &AtomicBool::new(false));
+        }
         self.clear_host();
         self.cancel_login();
     }

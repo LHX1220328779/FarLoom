@@ -29,16 +29,21 @@ public:
     ~EventWriter();
     void send(Json);
     bool failed() const { return failed_; }
+    bool videoTraceEnabled() const {return traceFd_>=0;}
+    bool videoTraceWriteFailed() const {return traceWriteFailed_;}
     void finish();
 private:
     void run();
     int fd_, flags_;
+    int traceFd_=-1;
+    std::atomic<bool> traceWriteFailed_{false};
     std::atomic<bool> failed_{false};
     bool closing_=false;
     size_t bytes_=0;
     std::mutex mutex_;
     std::condition_variable ready_;
-    std::deque<std::string> queue_;
+    struct PendingEvent {std::string line; bool trace;};
+    std::deque<PendingEvent> queue_;
     std::thread thread_;
 };
 } // namespace viewer

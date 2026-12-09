@@ -14,6 +14,7 @@ pub(crate) struct Credentials {
 pub struct FileChannel {
     shared: Arc<Shared>, credentials: Arc<Credentials>, request: RequestIdentity,
     cancelled: Arc<AtomicBool>,
+    bitrate_connection: transport::BitrateConnection,
 }
 impl Controller {
     pub fn file_channel(&self, request: &RequestIdentity) -> Result<FileChannel> {
@@ -23,17 +24,23 @@ impl Controller {
         let cancelled = state.cancelled.as_ref().ok_or("当前会话已失效")?.clone();
         check(!cancelled.load(Ordering::Acquire), "当前会话已失效")?;
         let credentials = state.files.as_ref().ok_or("当前会话不提供文件通道")?.clone();
-        Ok(FileChannel { shared: self.shared.clone(), credentials, request: request.clone(), cancelled })
+        Ok(FileChannel { shared: self.shared.clone(), credentials, request: request.clone(), cancelled,
+            bitrate_connection: transport::BitrateConnection::default() })
     }
 }
 impl FileChannel {
     /// Current launch-bound media control; the Host returns its reserved command.
     pub fn bitrate(&mut self, body: &Value, cancelled: &AtomicBool) -> Result<Value> {
+        let result = self.bitrate_request(body, cancelled);
+        if result.is_err() { self.bitrate_connection.clear(); }
+        result
+    }
+    fn bitrate_request(&mut self, body: &Value, cancelled: &AtomicBool) -> Result<Value> {
         check(self.active(), "当前码率会话已失效")?;
         check(matches!(body["op"].as_str(),Some("status" | "set")), "码率操作无效")?;
         let c = &self.credentials;
-        let mut reply = transport::post_private(&c.endpoint, &c.identity, &c.pin, "bitrate", body,
-            cancelled, &self.cancelled, Duration::from_secs(4))?;
+        let mut reply = self.bitrate_connection.post(&c.endpoint, &c.identity, &c.pin, body,
+            cancelled, &self.cancelled)?;
         check(self.active(), "码率响应所属连接已改变")?;
         if reply.get("snapshot").is_some() {
             reply["snapshot"] = crate::wire::bitrate_confirmation(&reply["snapshot"])?;

@@ -485,7 +485,7 @@ impl Workbench {
         }
         if action.starts_with("account.") {
             let fields: &[&str] = match action {
-                "account.connect" => &["target", "password"], "account.password" => &["password"],
+                "account.connect" => &["target", "password", "mode"], "account.password" => &["password"],
                 "account.forget" => &["target"], "account.access" => &["value"], "account.copy" => &["field"],
                 "account.quality" => &["target", "draft"], "account.assistQuality" => &["draft"],
                 "account.login" | "account.cancelLogin" | "account.refresh" | "account.logout" | "account.code" | "account.disconnect" => &[],
@@ -540,28 +540,7 @@ impl Workbench {
                         .inspect(record, action != "session.inspect");
                 }
                 "device.add" => {
-                    if self.draft {
-                        return Err("请先结束画质修改".into());
-                    }
-                    if !self.runtime_ready() {
-                        return Err("远程连接组件尚未准备好".into());
-                    }
-                    let existing = frame["existing"].as_bool().ok_or("配对方式无效")?;
-                    let record = model::new_record(
-                        frame["name"].as_str().ok_or("设备名称无效")?,
-                        frame["address"].as_str().ok_or("设备地址无效")?,
-                    )?;
-                    if let Some(index) = self
-                        .devices
-                        .iter()
-                        .position(|d| record["address"] == d.address)
-                    {
-                        self.session.as_mut().unwrap().reset()?;
-                        self.selected = Some(index);
-                        self.session.as_mut().unwrap().saved();
-                        return Ok(());
-                    }
-                    return self.session.as_mut().unwrap().pair(record, existing);
+                    return Err("请在远程连接页输入设备 ID 与授权码".into());
                 }
                 "session.launch" => {
                     self.current_for_session()?;
@@ -631,6 +610,9 @@ impl Workbench {
             return Err("请先结束当前连接操作".into());
         }
         if action.starts_with("host.") {
+            if matches!(action, "host.pair" | "host.approve" | "host.reject") {
+                return Err("本机使用设备 ID 与授权码授权，请在本机访问页管理".into());
+            }
             let fields: &[&str] = match action {
                 "host.start" => &["network"],
                 "host.exit" => &["value"],

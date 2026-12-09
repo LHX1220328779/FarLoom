@@ -14,6 +14,7 @@ import './utilities.css';
 import { autoBitrateFloor, defaultAccountQuality, formatBitrate, mbps, native, qualityLabel, resolutionName, resolutionCorrection, supportedResolution, send, snapshot, subscribe, trace } from './host';
 import type { Appearance, Choice, Command, Device, Dimension, Nearby, Quality, State } from './host';
 import { startBrowserPreview } from './preview';
+import { desktopMessage } from './pairing';
 import './style.css';
 import './desktop.css';
 import './glass.css';
@@ -479,9 +480,11 @@ function AddForm({ back, busy, disabled, error, demo, submit, help, nearby, desk
   </section>;
 }
 
-function SessionSheet({ state, adding, submitting = false, addressForm, compact, reduced, close, showSaved, confirmStop, setConfirmStop }:
-  { state: State; adding: boolean; submitting?: boolean; addressForm?: ReactNode; compact: boolean; reduced: boolean; close: () => void; showSaved: () => void; confirmStop: boolean; setConfirmStop: (v: boolean) => void }) {
+function SessionSheet({ state, adding, submitting = false, addressForm, compact, reduced, close, showSaved, confirmStop, setConfirmStop, reauthorize }:
+  { state: State; adding: boolean; submitting?: boolean; addressForm?: ReactNode; compact: boolean; reduced: boolean; close: () => void; showSaved: () => void; confirmStop: boolean; setConfirmStop: (v: boolean) => void; reauthorize?: () => void }) {
   const session = state.session;
+  const desktop = state.platform === 'desktop';
+  const needsAuthorization = desktop && !!session?.pin;
   const [selectedApp, selectApp] = useState(-1);
   const [details, setDetails] = useState(false);
   const catalog = session?.apps ?? [];
@@ -489,8 +492,8 @@ function SessionSheet({ state, adding, submitting = false, addressForm, compact,
   const launchIndex = single ? 0 : selectedApp;
   const busy = session?.busy || false;
   const confirm = busy && (confirmStop || session?.exitRequested);
-  const canShowApps = !adding && !busy && !session?.failed && catalog.length > 0;
-  const status = session?.title === '主机可连接' ? '配对身份已核实' : session?.title;
+  const canShowApps = !adding && !busy && !session?.failed && !needsAuthorization && catalog.length > 0;
+  const status = needsAuthorization ? '需要设备授权' : session?.title === '主机可连接' ? '配对身份已核实' : desktop ? desktopMessage(session?.title) : session?.title;
   const quittingApp = session?.exitRequested && session.exitScope !== 'viewer';
   const title = confirm ? quittingApp ? '断开并退出？' : '断开连接？' : adding ? session?.deviceSaved ? session.title : session?.pin ? '确认配对' : '添加电脑' : session?.rendered ? '会话操作' : '连接设备';
   useEffect(() => { if (!busy) setConfirmStop(false); }, [busy, setConfirmStop]);
@@ -498,16 +501,17 @@ function SessionSheet({ state, adding, submitting = false, addressForm, compact,
   function toggleDetails() { setDetails(!details); }
 
   return <Sheet title={title} dismiss={close} blockDismiss={submitting || (busy && !session?.rendered)} compact={compact} reduced={reduced}>
-    {adding && <div className="pair-intro">
+    {adding && !desktop && <div className="pair-intro">
       {!session?.deviceSaved && <ol className="pair-steps" aria-label="配对进度"><li aria-current={!session?.pin ? 'step' : undefined}><span>{session?.pin ? <Check size={12} /> : '1'}</span>设备地址</li><li aria-current={session?.pin ? 'step' : undefined}><span>2</span>PIN 配对码</li></ol>}
     </div>}
     {(submitting || busy || !adding || state.demo || session?.deviceSaved || session?.failed) && <div className={`session-status ${adding ? 'pair-status' : ''}`} data-phase={session?.failed ? 'error' : session?.deviceSaved || session?.rendered ? 'ready' : submitting || busy ? 'pending' : 'idle'} role={!submitting && session?.failed ? 'alert' : 'status'}>
       <strong>{(submitting || busy) && !session?.rendered && !confirm && <LoaderCircle className="working-icon" size={17} aria-hidden="true" />}{submitting ? '正在提交设备地址…' : adding && session?.deviceSaved ? state.devices.find(device => device.id === state.selected)?.name : status || '尚未连接'}</strong>
-      {!submitting && session?.detail && (session.failed || state.demo || details || session.confirmResume || confirm) && <p>{session.detail}</p>}
+      {!submitting && session?.detail && (session.failed || state.demo || details || session.confirmResume || confirm) && <p>{desktop ? desktopMessage(session.detail) : session.detail}</p>}
     </div>}
-    {adding && !session?.deviceSaved && <div hidden={busy}>{addressForm}</div>}
+    {adding && !desktop && !session?.deviceSaved && <div hidden={busy}>{addressForm}</div>}
     {adding && session?.deviceSaved && <button type="button" className="pill primary full" onClick={showSaved}>连接桌面</button>}
-    {session?.pin && !confirm && <div className="pair-code"><small>在被控电脑的「配对设备」中输入本次 PIN</small><div className="pin-digits" role="img" aria-label={`PIN 配对码 ${session.pin}`}>{[...session.pin].map((digit, index) => <span key={index} aria-hidden="true">{digit}</span>)}</div></div>}
+    {session?.pin && !desktop && !confirm && <div className="pair-code"><small>在被控电脑的「配对设备」中输入本次 PIN</small><div className="pin-digits" role="img" aria-label={`PIN 配对码 ${session.pin}`}>{[...session.pin].map((digit, index) => <span key={index} aria-hidden="true">{digit}</span>)}</div></div>}
+    {needsAuthorization && !confirm && <p className="pairing-notice">请向对方索取设备 ID 与临时或永久授权码，回到远程连接页重新授权。</p>}
     {canShowApps && <Section title="应用目录">
       {single ? <div className="row with-icon"><TileIcon icon={Monitor} /><span className="row-copy">{catalog[0]}</span></div> :
         <fieldset className="options"><legend className="visually-hidden">选择要连接的应用</legend>
@@ -518,15 +522,16 @@ function SessionSheet({ state, adding, submitting = false, addressForm, compact,
         </fieldset>}
     </Section>}
     <div className="session-actions">
+      {desktop && reauthorize && !confirm && (needsAuthorization || session?.failed) && <button type="button" className="pill primary" disabled={session?.stopping} onClick={reauthorize}>使用设备 ID 重新连接</button>}
       {canShowApps && !(single && session?.retryable) && <button type="button" className="pill primary" disabled={launchIndex < 0}
         onClick={() => void send({ action: 'session.launch', index: launchIndex })}><ArrowUpRight size={18} />{single ? catalog[0] === 'Desktop' ? '进入桌面' : '打开应用' : '连接所选应用'}</button>}
-      {!adding && !busy && !canShowApps && !session?.retryable && !state.demo && <button type="button" className="pill primary" onClick={() => void send({ action: 'session.connect' })}>连接桌面</button>}
+      {!adding && !needsAuthorization && !busy && !canShowApps && !session?.retryable && !state.demo && <button type="button" className="pill primary" onClick={() => void send({ action: 'session.connect' })}>连接桌面</button>}
       {canShowApps && !confirm && <button type="button" className="text-action" onClick={toggleDetails} aria-expanded={details}>连接选项</button>}
       {details && canShowApps && <Section>
         <Row title="刷新应用" icon={RefreshCw} tone="neutral" onClick={inspect} />
         {session?.canChooseSoftware && <Toggle title="本次使用软件解码" value={session.softwareDecoder} onChange={value => void send({ action: 'session.software', value })} />}
       </Section>}
-      {!adding && session?.retryable && <button type="button" className="pill primary" onClick={() => void send({ action: 'session.retry' })}>重新连接</button>}
+      {!adding && !needsAuthorization && session?.retryable && <button type="button" className="pill primary" onClick={() => void send({ action: 'session.retry' })}>重新连接</button>}
       {!adding && session?.softwareRetryAvailable && <button type="button" className="pill secondary" onClick={() => void send({ action: 'session.softwareRetry' })}>用软件解码重试</button>}
       {session?.confirmResume && !confirm && <>
         <button type="button" className="pill primary" onClick={() => void send({ action: 'session.resume', value: true })}>继续连接</button>
@@ -556,6 +561,7 @@ function Workbench({ state }: { state: State }) {
   const [dimension, setDimension] = useState<Dimension | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
   const [failed, setFailed] = useState('');
+  const [pairingRequest, setPairingRequest] = useState(0);
   const [addressDraft, setAddressDraft] = useState(emptyAddressDraft);
   const [addressError, setAddressError] = useState('');
   const [addressSubmitting, setAddressSubmitting] = useState(false);
@@ -665,11 +671,7 @@ function Workbench({ state }: { state: State }) {
   function openAdd() {
     if (qualityWork.current || selecting.current || addressPending.current) return;
     if (!desktop) { void act({ action: 'add.open' }); return; }
-    pairingFromAssist.current = false;
-    setAddressDraft(emptyAddressDraft);
-    setAddressError('');
-    void send({ action: 'session.reset' });
-    setPanel('pair');
+    setPanel(null);setPairingRequest(value=>value+1);
   }
   function addressForm(fromAssist: boolean) {
     return <AddForm demo={state.demo} busy={addressSubmitting || state.session?.busy} error={addressError} nearby={state.nearbyEnabled ? state.nearby : undefined}
@@ -795,7 +797,7 @@ function Workbench({ state }: { state: State }) {
   });
 
   if (exitWindow) return <>{state.localHost?.confirmExit
-    ? <HostSheet host={state.localHost} close={() => {}} reduced={reduced} />
+    ? <HostSheet host={state.localHost} close={() => {}} reduced={reduced} desktop={desktop} />
     : <SessionSheet state={state} adding={false} close={() => { void send({action:'session.exit',value:false}); }} showSaved={() => {}}
         confirmStop={false} setConfirmStop={setConfirmStop} compact={false} reduced={reduced} />}</>;
 
@@ -836,12 +838,12 @@ function Workbench({ state }: { state: State }) {
   };
   return <MotionConfig reducedMotion={reduced ? 'always' : 'user'}>
     {desktop ? <DesktopDesk state={state} reduced={reduced} locked={!!panel} settings={settingsPage} alert={panel?'':failed||state.error||''}
-      cancelAddress={()=>{setAddressDraft(emptyAddressDraft);setAddressError('');}} addressForm={addressForm(true)} openUpdate={openUpdate}
+      pairingRequest={pairingRequest} openUpdate={openUpdate}
       connect={d=>void forSaved(d,openConnection)} manage={d=>deviceMenu(d.id)}
       quality={(d,opener)=>void forSaved(d,()=>void openQuality(opener))} apps={d=>void forSaved(d,()=>{setPanel('connect');void send({action:'session.inspect'});})}
       accountQuality={target=>openAccountQuality({kind:'saved',target},state.account?.profiles[target]??defaultAccountQuality)}
       assistanceQuality={value=>openAccountQuality({kind:'assistance'},value)}
-      hostPage={kind=>{void act({action:kind==='pair'?'host.pair':'host.clients'}).then(ok=>{if(ok)setPanel('host');});}}/> :
+      hostPage={()=>{void act({action:'host.clients'}).then(ok=>{if(ok)setPanel('host');});}}/> :
     <div className={`app ${compact ? 'compact' : 'regular'} ${child ? 'child' : ''}`} data-platform={state.platform}>
       <div className="mobile-body">
       <main ref={main} className={`content-scroll ${!panel && (failed || state.error) ? 'has-error' : ''}`}>
@@ -853,7 +855,7 @@ function Workbench({ state }: { state: State }) {
       </div>
       {state.demo && <div className="demo-label">离线演示</div>}
     </div>}
-    {(panel === 'host' || state.localHost?.confirmExit) && !(state.exitInWindow && state.localHost?.confirmExit) && state.localHost?.available && <HostSheet host={state.localHost} close={() => setPanel(null)} reduced={reduced} />}
+    {(panel === 'host' || state.localHost?.confirmExit) && !(state.exitInWindow && state.localHost?.confirmExit) && state.localHost?.available && <HostSheet host={state.localHost} close={() => setPanel(null)} reduced={reduced} desktop={desktop} />}
     {!state.localHost?.confirmExit && <>
     {panel === 'device' && editDevice && <DeviceSheet device={editDevice} close={closeDeviceMenu} compact={compact && !desktop} reduced={reduced} />}
     {panel === 'update' && state.update && <UpdateSheet state={state} close={() => setPanel(null)} compact={compact && !desktop} reduced={reduced} />}
@@ -868,7 +870,8 @@ function Workbench({ state }: { state: State }) {
     {panel === 'input' && state.trackpad !== undefined && <InputSheet trackpad={state.trackpad}
       change={async value => { if (await act({ action: 'input.set', value })) setPanel(panel => panel === 'input' ? null : panel); }}
       close={() => { trace('input.close'); setPanel(null); }} compact={compact && !desktop} reduced={reduced} />}
-    {(panel === 'pair' || panel === 'connect') && !(state.exitInWindow && state.session?.exitRequested) && <SessionSheet state={state} adding={panel === 'pair'} submitting={addressSubmitting} addressForm={panel === 'pair' ? addressForm(false) : undefined} close={closeSession}
+    {(panel === 'pair' || panel === 'connect') && !(state.exitInWindow && state.session?.exitRequested) && <SessionSheet state={state} adding={!desktop && panel === 'pair'} submitting={addressSubmitting} addressForm={!desktop && panel === 'pair' ? addressForm(false) : undefined} close={closeSession}
+      reauthorize={desktop?()=>{void send({action:'session.cancel'}).then(ok=>{if(ok){setPanel(null);setPairingRequest(value=>value+1);}});}:undefined}
       showSaved={savedDevice} confirmStop={confirmStop} setConfirmStop={setConfirmStop} compact={compact && !desktop} reduced={reduced} />}
     </>}
   </MotionConfig>;

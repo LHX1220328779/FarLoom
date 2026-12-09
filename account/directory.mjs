@@ -17,7 +17,7 @@ const invalidCode = () => reject(403, '设备或授权码不可用');
 
 // The HTTP adapter supplies a fixed WeChat code exchange. Clients never submit an account ID.
 export function directory({ path, appId, callback, exchange, now = Date.now, loginProvider = 'wechat', onPrivateLogin }) {
-  if (!['wechat', 'private'].includes(loginProvider) || loginProvider === 'private' && typeof onPrivateLogin !== 'function')
+  if (!['device', 'wechat', 'private'].includes(loginProvider) || loginProvider === 'private' && typeof onPrivateLogin !== 'function')
     throw new Error('Configure the actual identity provider');
   const db = new DatabaseSync(path);
   db.exec(`PRAGMA journal_mode=WAL;
@@ -51,14 +51,15 @@ export function directory({ path, appId, callback, exchange, now = Date.now, log
   }
   function allowed(g) {
     const p = live.get(g.target);
-    if (!p?.host || p.end <= now() || g.end <= now() || p.account !== g.owner ||
+    if (!p?.host || p.end <= now() || g.end <= now() || (g.method === 'account' && p.account !== g.owner) ||
         p.host.uuid !== g.uuid || p.host.pem !== g.hostPem) return false;
     const from = sql('SELECT account,session FROM device WHERE id=?').get(g.from);
     return from && (g.method !== 'account' || (from.account === g.owner && from.session === g.session));
   }
   async function request(route, data, credential = '', token = '', source = '') {
     expire();
-    if (route === 'capabilities') return { protocol: 'farloom-account-v1', loginProvider };
+    if (route === 'capabilities') return { protocol: 'farloom-account-v1', loginProvider,
+      devicePairing: true, wechatAvailable: loginProvider === 'wechat' && !!appId && typeof exchange === 'function' };
     if (route === 'register') {
       limit('register:' + source, 30, 3600000);
       if (!clean(data.name)) reject(400, '设备名称无效');
@@ -72,6 +73,7 @@ export function directory({ path, appId, callback, exchange, now = Date.now, log
     const d = sql('SELECT * FROM device WHERE credential=?').get(hash(credential));
     if (!d) reject(401, '设备身份无效');
     if (route === 'login') {
+      if (loginProvider === 'device') reject(409, '微信登录尚未配置，设备授权码连接仍可使用');
       limit('login:' + d.id, 12, 600000);
       for (const [key, l] of logins) if (l.id === d.id) logins.delete(key);
       const state = secret(), poll = secret();
@@ -92,30 +94,36 @@ export function directory({ path, appId, callback, exchange, now = Date.now, log
       if (route.endsWith('cancel')) { logins.delete(state); return {}; }
       if (l.denied) { logins.delete(state); reject(403, '微信登录未获授权'); }
       if (!l.owner) return { pending: true };
-      drop(d.id);
+      logins.delete(state);
+      for (const [key, g] of grants) if (g.method === 'account' && (g.from === d.id || g.target === d.id)) grants.delete(key);
       const session = secret();
       db.exec('BEGIN');
       try {
-        sql('UPDATE device SET account=?, session=?, password=CASE WHEN account=? THEN password ELSE NULL END WHERE id=?')
-          .run(l.owner, hash(session), l.owner, d.id);
+        sql('UPDATE device SET account=?, session=? WHERE id=?')
+          .run(l.owner, hash(session), d.id);
         sql('INSERT OR REPLACE INTO history VALUES(?,?,?,?)').run(l.owner, d.id, d.name, now());
         db.exec('COMMIT');
       } catch (e) { db.exec('ROLLBACK'); throw e; }
       return { session };
     }
     const signed = authorized(d, token);
+    // A supplied expired account session must be cleared by its owner. A device
+    // with no account session can still use registration and code assistance.
+    if (token && !signed && !['disconnect', 'offline'].includes(route)) reject(401, '账号登录已失效，请重新登录');
     if (route === 'connect') {
       if (typeof data.target !== 'string' || !/^\d{9}$/.test(data.target) || data.target === d.id)
         reject(400, '设备号无效');
       const pem = cert(data.pem), target = sql('SELECT * FROM device WHERE id=?').get(data.target);
       let method = 'account';
+      if (Object.hasOwn(data, 'mode') && !['temporary', 'permanent'].includes(data.mode)) reject(400, '授权码类型无效');
+      if (data.mode && !Object.hasOwn(data, 'password')) invalidCode();
       if (Object.hasOwn(data, 'password')) {
         limit('guess:' + data.target, 8, 600000); limit('source:' + source, 24, 600000);
         if (typeof data.password !== 'string' || !data.password.length || data.password.length > 128) invalidCode();
         const pass = data.password, temp = codes.get(data.target);
-        if (temp?.digest === hash(pass) && temp.end > now()) {
+        if (data.mode !== 'permanent' && temp?.digest === hash(pass) && temp.end > now()) {
           method = 'temporary';
-        } else if (target?.password) {
+        } else if (data.mode !== 'temporary' && target?.password) {
           const [salt, digest] = target.password.split(':');
           if (!timingSafeEqual(await derive(pass, salt, 32), Buffer.from(digest, 'hex')) ||
               sql('SELECT password FROM device WHERE id=?').get(data.target)?.password !== target.password)
@@ -124,7 +132,7 @@ export function directory({ path, appId, callback, exchange, now = Date.now, log
         } else invalidCode();
       } else if (!signed || !target || d.account !== target.account) reject(403, '此设备不属于当前账号');
       const p = live.get(data.target);
-      if (!p?.host || p.account !== target?.account || p.end <= now()) reject(409, '设备离线或未开启远控');
+      if (!p?.host || (method === 'account' && p.account !== target?.account) || p.end <= now()) reject(409, '设备离线或未开启远控');
       const active = [...grants.values()].filter(g => g.end > now());
       if (active.some(g => g.pem === pem) || active.filter(g => g.target === data.target).length >= 8)
         reject(409, '连接请求正在处理');
@@ -143,7 +151,7 @@ export function directory({ path, appId, callback, exchange, now = Date.now, log
       g.end = now() + 24000;
       return g.ready ? { host: live.get(g.target).host } : { pending: true };
     }
-    if (!signed) reject(401, '请重新登录微信');
+    if (route === 'offline') { drop(d.id); return {}; }
     if (route === 'presence') {
       let host = null;
       if (data.host) {
@@ -152,7 +160,8 @@ export function directory({ path, appId, callback, exchange, now = Date.now, log
           reject(400, '无效的被控设备');
         host = { uuid: h.uuid, address: h.address, pem: cert(h.pem), name: d.name };
       }
-      live.set(d.id, { account: d.account, host, end: now() + 20000 });
+      live.set(d.id, { account: signed ? d.account : null, host, end: now() + 20000 });
+      if (!host) codes.delete(d.id);
       const active = [];
       for (const [id, g] of grants) if (g.target === d.id) {
         if (!allowed(g)) { grants.delete(id); continue; }
@@ -162,15 +171,18 @@ export function directory({ path, appId, callback, exchange, now = Date.now, log
       const temporary = codes.get(d.id);
       const temporaryCode = temporary && temporary.end > now()
         ? { generation: temporary.generation, expiresAt: temporary.end } : null;
-      return { devices: listed(d), grants: active, permanent: !!d.password, temporaryCode };
+      return { devices: signed ? listed(d) : [], grants: active, permanent: !!d.password, temporaryCode };
     }
     if (route === 'logout' || route === 'forget') {
+      if (!signed) reject(401, '请重新登录微信');
       const id = route === 'logout' ? d.id : data.target;
       if (typeof id !== 'string' || !sql('SELECT 1 FROM history WHERE account=? AND id=?').get(d.account, id))
         reject(404, '未找到此设备');
       if (sql('SELECT account FROM device WHERE id=?').get(id)?.account === d.account) {
-        drop(id);
-        sql('UPDATE device SET session=NULL,password=NULL WHERE id=?').run(id);
+        for (const [key, g] of grants) if (g.method === 'account' && (g.from === id || g.target === id)) grants.delete(key);
+        const online = live.get(id);
+        if (online) online.account = null;
+        sql('UPDATE device SET session=NULL WHERE id=?').run(id);
       }
       if (route === 'forget') sql('DELETE FROM history WHERE account=? AND id=?').run(d.account, id);
       return {};
@@ -189,8 +201,7 @@ export function directory({ path, appId, callback, exchange, now = Date.now, log
       const p = data.password;
       if (typeof p !== 'string' || (p !== '' && (p.length < 8 || p.length > 128))) reject(400, '永久授权码需为 8 至 128 个字符');
       const salt = secret(), digest = p ? salt + ':' + (await derive(p, salt, 32)).toString('hex') : null;
-      if (!sql('UPDATE device SET password=? WHERE id=? AND session=? AND password IS ?').run(digest,d.id,d.session,d.password).changes) {
-        if (sql('SELECT session FROM device WHERE id=?').get(d.id)?.session !== d.session) reject(401, '请重新登录微信');
+      if (!sql('UPDATE device SET password=? WHERE id=? AND credential=? AND password IS ?').run(digest,d.id,d.credential,d.password).changes) {
         reject(409, '永久授权码已更改，请重新操作');
       }
       for (const [key,g] of grants) if (g.target === d.id && g.method === 'permanent') grants.delete(key);

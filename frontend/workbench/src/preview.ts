@@ -7,9 +7,11 @@ export function startBrowserPreview() {
   const settings = [{ ...defaults }, { ...defaults, fps: 30, bitrateKbps: 10000 }];
   const choices = (values: number[], label: (n: number) => string): Choice[] => values.map(n => ({ label: label(n), value: String(n) }));
   const state: State = {
-    platform: 'desktop', demo: true, selected: '0', quality: settings[0], devices: [
-      { id: '0', name: '设计工作站', status: '已保存' }, { id: '1', name: '书房电脑', status: '已保存' },
-    ], appearance: { ...baseAppearance }, darkSystem: false, reduceSystem: false, qualityChoices: {
+    platform: 'desktop', demo: true, quality: settings[0], devices: [],
+    capabilities: { deviceLibrary:true, connect:true, host:false, account:true, files:false, appearance:true, update:false, note:'界面预览未连接原生设备服务。' },
+    account: { configured:false, available:false, providerKind:'unconfigured', pairingReady:false, pairingMessage:'设备连接服务尚未配置。可先填写信息，配置服务并重新检查后连接。',
+      deviceRegistered:false, id:'', signed:false, qr:'', working:false, connecting:false, target:'', access:false, fresh:false, devices:[], profiles:{}, permanent:false, code:'', error:'', completed:'', revision:0 },
+    appearance: { ...baseAppearance }, darkSystem: false, reduceSystem: false, qualityChoices: {
       resolution: [{ label: '1080p', value: '1920x1080' },
         { label: '2K', value: '2560x1440' }, { label: '4K', value: '3840x2160' }],
       fps: choices([30, 60, 90, 120], n => `${n} fps`),
@@ -18,6 +20,9 @@ export function startBrowserPreview() {
   };
   attachPreview(frame => {
     state.error = undefined;
+    if (frame.action.startsWith('account.') || frame.action.startsWith('session.') || frame.action.startsWith('host.')) {
+      state.error = '当前为界面预览，尚未连接原生设备服务。请在桌面客户端配置服务后重试。';
+    }
     if (frame.action === 'device.select') { state.selected = frame.device; state.quality = settings[Number(frame.device)]; }
     if (frame.action === 'device.rename' || frame.action === 'device.remove') {
       const target = state.devices.find(device => device.id === frame.device);

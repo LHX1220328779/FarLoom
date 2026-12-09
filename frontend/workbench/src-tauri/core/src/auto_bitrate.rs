@@ -3,9 +3,15 @@
 use super::Session;
 use serde_json::{json, Value};
 use std::io::Write;
-use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use std::{sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 
 fn counter(v: &Value) -> Option<u64> { v.as_str()?.parse().ok() }
+fn monotonic_us() -> u64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) } == 0 {
+        t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1000
+    } else { 0 }
+}
 #[derive(Clone)]
 struct Host {
     raw: Value, stream: String, epoch: u64, revision: u64, command: u64,
@@ -22,17 +28,21 @@ impl Host {
     }
 }
 struct Pending { stream: String, epoch: u64, before_revision: u64, target: u64, command: Option<u64>, at: u64 }
+#[derive(Clone, Copy)]
+enum HealthStart { NextQuery(Option<u64>), After(u64) }
 pub(super) struct Policy {
     enabled: bool, floor: u64, saved_ceiling: u64, host: Option<Host>, pending: Option<Pending>,
     phase: &'static str, message: String, feedback_ok: bool, pressure: u32, healthy_us: u64, covered_end: Option<u64>,
     cooldown_until: u64, feedback_epoch: String, sequence: Option<u64>, rtt_sequence: Option<u64>, rtt_baseline: Option<f64>,
     manual_target: Option<u64>,
     host_at: u64,
+    recovery_qualified: bool, health_start: Option<HealthStart>,
 }
 impl Policy {
     fn new() -> Self { Self {enabled:false,floor:4_000_000,saved_ceiling:20_000_000,host:None,pending:None,
         phase:"discovering",message:"正在读取主机码率能力".into(),feedback_ok:false,pressure:0,healthy_us:0,covered_end:None,
-        cooldown_until:0,feedback_epoch:String::new(),sequence:None,rtt_sequence:None,rtt_baseline:None,manual_target:None,host_at:0} }
+        cooldown_until:0,feedback_epoch:String::new(),sequence:None,rtt_sequence:None,rtt_baseline:None,manual_target:None,host_at:0,
+        recovery_qualified:false,health_start:None} }
     fn configure(&mut self, quality: &Value) {
         self.enabled=quality["auto_bitrate"].as_bool().unwrap_or(false);
         self.saved_ceiling=quality["bitrate_kbps"].as_u64().unwrap_or(20000)*1000;
@@ -40,6 +50,7 @@ impl Policy {
     }
     fn mode(&mut self, enabled: bool, now: u64) {
         self.enabled=enabled;self.pressure=0;self.healthy_us=0;self.covered_end=None;self.cooldown_until=now+3000;
+        self.recovery_qualified=false;self.health_start=None;
         // Disabling stops decisions and retains the current applied target. Manual
         // selection can then change it; neither operation reconnects or changes FPS.
         self.phase=if enabled{"waiting_feedback"}else{"manual"};
@@ -50,11 +61,15 @@ impl Policy {
         if self.host.as_ref().is_some_and(|old|old.stream!=next.stream || old.epoch!=next.epoch) {
             self.pending=None;self.pressure=0;self.healthy_us=0;self.covered_end=None;self.cooldown_until=now+3000;
             self.sequence=None;self.rtt_sequence=None;self.rtt_baseline=None;
+            self.recovery_qualified=false;self.health_start=None;
         }
         if let Some(p)=&self.pending {
             if p.stream==next.stream && p.epoch==next.epoch && next.revision>p.before_revision {
                 if p.command.is_some_and(|c|next.applied==c) && next.actual==Some(p.target) && next.state=="applied" {
                     self.pending=None;self.cooldown_until=now+3000;self.pressure=0;self.healthy_us=0;self.covered_end=None;
+                    // Establish a native-clock fence from the first query after
+                    // this real ACK. A cached pre-ACK window is not new health.
+                    self.health_start=Some(HealthStart::NextQuery(None));
                 } else if p.command==Some(next.command) && matches!(next.state.as_str(),"rejected"|"unsupported"|"unknown") {
                     self.pending=None;self.cooldown_until=now+5000;
                     self.unavailable("主机未应用本次调整，保留已确认目标");
@@ -67,6 +82,7 @@ impl Policy {
     fn unavailable(&mut self, message: &str) {
         self.phase="unavailable";self.message=message.into();self.feedback_ok=false;
         self.pressure=0;self.healthy_us=0;self.covered_end=None;
+        self.recovery_qualified=false;self.health_start=None;
     }
     fn accept_reply(&mut self, reply:&Value, now:u64) {
         if let Some(command)=counter(&reply["queued_command"]) {
@@ -83,6 +99,7 @@ impl Policy {
         if h.actual==Some(target) {return None;}
         self.pending=Some(Pending {stream:h.stream.clone(),epoch:h.epoch,before_revision:h.revision,target,command:None,at:now});
         self.phase="sending";self.message=reason.into();self.healthy_us=0;self.covered_end=None;
+        self.health_start=None;
         Some(json!({"op":"set","stream_epoch":h.stream,"encoder_epoch":h.epoch.to_string(),
             "expected_revision":h.revision.to_string(),"target_bps":target}))
     }
@@ -102,57 +119,98 @@ impl Policy {
         let f=&snapshot["feedback"];let v=&f["video"];let rtt=&f["control_rtt"];
         let core_age=counter(&snapshot["core_received_age_us"]);
         let video_age=counter(&v["age_us"]);
+        if snapshot["delivery_state"]!="received" || f["status"]!="ok" ||
+            !core_age.is_some_and(|a|a<=2_000_000) {
+            self.unavailable("网络反馈暂不可用，保持当前码率");return None;
+        }
+        let Some(epoch)=f["counter_epoch"].as_str() else {return None;};
+        if epoch!=self.feedback_epoch {
+            self.feedback_epoch=epoch.into();self.sequence=None;self.rtt_sequence=None;self.rtt_baseline=None;
+            self.pressure=0;self.healthy_us=0;self.covered_end=None;
+            self.recovery_qualified=false;self.health_start=None;
+        }
+        // ACK samples remain useful while the video receiver cannot close a
+        // complete FEC window. Do not require decoded progress or invent loss.
+        let mut rtt_pressure=false;let mut rtt_stable=None;let mut severe_rtt=false;
+        if rtt["sample_valid"]==true && rtt["age_valid"]==true &&
+            counter(&rtt["age_us"]).is_some_and(|a|a<=2_000_000) {
+            if let (Some(ms),Some(seq))=(rtt["smoothed_ms"].as_f64(),counter(&rtt["sequence"])) {
+                let base=self.rtt_baseline.unwrap_or(ms).min(ms);self.rtt_baseline=Some(base);
+                let fresh=self.rtt_sequence!=Some(seq);self.rtt_sequence=Some(seq);
+                rtt_stable=Some(ms<=base+20.0f64.max(base*0.25));
+                rtt_pressure=fresh && rtt_stable==Some(false);
+                // Use the actual current ACK for the emergency path: the EWMA
+                // can still be 20 ms when this ACK already took 101 ms.
+                let current_sample=rtt["sample_ms"].as_f64().unwrap_or(ms);
+                severe_rtt=fresh && current_sample>=base+80.0f64.max(base);
+            }
+        }
+        let floor=self.floor.min(ceiling).max(1000);
+        if rtt_pressure || severe_rtt {self.recovery_qualified=false;self.healthy_us=0;}
+        if severe_rtt && now>=self.cooldown_until && current>floor {
+            self.feedback_ok=true;
+            // One bounded emergency reduction for a large measured queue delay.
+            // This is a control trial, not an estimate of link capacity.
+            return self.queue((current/2).max(floor),now,"网络明显拥塞，正在降低码率");
+        }
         // Transit age is unmeasured. Check BOTH the native reported age and Core
         // post-receipt age; this is not a claim about exact end-to-end sample age.
-        if snapshot["delivery_state"]!="received" || f["status"]!="ok" ||
-            !core_age.is_some_and(|a|a<=2_000_000) || !video_age.is_some_and(|a|a<=2_000_000) ||
+        if !video_age.is_some_and(|a|a<=2_000_000) ||
             v["window_valid"]!=true || v["counts_valid"]!=true || v["settled_subset_valid"]!=true ||
             v["age_valid"]!=true || v["stopped"]==true {
             self.unavailable("网络反馈暂不可用，保持当前码率");return None;
         }
-        let (Some(epoch),Some(sequence),Some(duration))=(f["counter_epoch"].as_str(),counter(&v["sequence"]),counter(&v["window_duration_us"])) else{return None;};
+        let (Some(sequence),Some(duration))=(counter(&v["sequence"]),counter(&v["window_duration_us"])) else{return None;};
         if !(500_000..=3_000_000).contains(&duration) {self.unavailable("等待新的网络反馈");return None;}
-        if epoch!=self.feedback_epoch {
-            self.feedback_epoch=epoch.into();self.sequence=None;self.rtt_sequence=None;self.rtt_baseline=None;
-            self.pressure=0;self.healthy_us=0;self.covered_end=None;
-        }
         self.feedback_ok=true;self.phase="automatic";self.message="自动码率".into();
+        if let Some(HealthStart::NextQuery(previous))=self.health_start {
+            if let Some(queried)=counter(&f["queried_at_us"]) {
+                self.health_start=Some(if previous.is_some_and(|old|queried>old) {HealthStart::After(queried)}
+                    else {HealthStart::NextQuery(Some(queried))});
+            }
+        }
         if self.sequence==Some(sequence) {return None;}
         self.sequence=Some(sequence);
         let (Some(start),Some(end))=(counter(&v["window_start_us"]),counter(&v["window_end_us"])) else {
             self.unavailable("等待完整的网络采样窗口");return None;
         };
         if end.saturating_sub(start)!=duration {self.unavailable("等待新的网络采样窗口");return None;}
-        if self.covered_end!=Some(start) {self.pressure=0;self.healthy_us=0;}
+        if self.covered_end!=Some(start) {
+            if self.covered_end.is_some() {self.recovery_qualified=false;}
+            self.pressure=0;self.healthy_us=0;
+        }
         self.covered_end=Some(end);
+        let new_health=match self.health_start {
+            None=>true,Some(HealthStart::After(queried))=>start>=queried,Some(HealthStart::NextQuery(_))=>false,
+        };
+        if new_health {self.health_start=None;}
         let interval=&v["interval"];
         let (Some(expected),Some(missing),Some(unrecovered))=(counter(&interval["settled_expected_data"]),
             counter(&interval["settled_missing_original_data"]),counter(&interval["settled_unrecovered_data"])) else{return None;};
-        if expected<32 {self.healthy_us=0;self.pressure=0;self.message="自动码率 · 等待足够网络样本".into();return None;}
+        if expected<32 {self.recovery_qualified=false;self.healthy_us=0;self.pressure=0;self.message="自动码率 · 等待足够网络样本".into();return None;}
         let subset_missing=missing as f64/expected as f64;
-        let mut rtt_pressure=false;let mut rtt_stable=None;
-        if rtt["sample_valid"]==true && rtt["age_valid"]==true && counter(&rtt["age_us"]).is_some_and(|a|a<=2_000_000) {
-            if let (Some(ms),Some(seq))=(rtt["smoothed_ms"].as_f64(),counter(&rtt["sequence"])) {
-                let base=self.rtt_baseline.unwrap_or(ms).min(ms);self.rtt_baseline=Some(base);
-                rtt_stable=Some(ms<=base+20.0f64.max(base*0.25));
-                rtt_pressure=self.rtt_sequence!=Some(seq) && rtt_stable==Some(false);
-                self.rtt_sequence=Some(seq);
-            }
-        }
         let pressured=subset_missing>=0.02 || unrecovered>0 || rtt_pressure;
         self.pressure=if pressured{self.pressure+1}else{0};
-        let floor=self.floor.min(ceiling).max(1000);
-        if pressured {self.healthy_us=0;}
-        else if subset_missing<=0.003 && unrecovered==0 && rtt_stable==Some(true) {self.healthy_us=self.healthy_us.saturating_add(duration);}
-        else {self.healthy_us=0;}
+        if pressured {self.recovery_qualified=false;self.healthy_us=0;}
+        else if subset_missing<=0.003 && unrecovered==0 && rtt_stable==Some(true) {
+            if new_health {self.healthy_us=self.healthy_us.saturating_add(duration);}
+        } else {self.recovery_qualified=false;self.healthy_us=0;}
         if now<self.cooldown_until {return None;}
+        if subset_missing>=0.10 && unrecovered>0 && current>floor {
+            // A complete observed subset is already losing useful data. Waiting
+            // for another second of the same evidence prolongs an ordinary stall.
+            return self.queue((current/2).max(floor),now,"视频传输明显受压，正在降低码率");
+        }
         if self.pressure>=2 && current>floor {
             let factor=if subset_missing>=0.10{75}else{85};
             return self.queue((current*factor/100).max(floor),now,"网络持续受压，正在降低码率");
         }
-        if self.healthy_us>=10_000_000 && current<ceiling {
+        let recovery_wait=if self.recovery_qualified {3_000_000} else {10_000_000};
+        if self.healthy_us>=recovery_wait && current<ceiling {
             // A conservative trial, not a bandwidth-capacity estimate.
-            return self.queue((current+(current/20).clamp(100_000,1_000_000)).min(ceiling),now,"网络稳定，正在小步恢复画质");
+            let request=self.queue((current+(current/20).clamp(100_000,1_000_000)).min(ceiling),now,"网络稳定，正在小步恢复画质");
+            if request.is_some() {self.recovery_qualified=true;}
+            return request;
         }
         if current<=floor && pressured {self.message="自动码率已到下限".into();}
         None
@@ -170,9 +228,13 @@ impl Policy {
 pub(super) struct Automatic {
     policy: Policy, job: Option<JoinHandle<Result<Value,String>>>, cancel:Arc<AtomicBool>,
     origin:Instant, next_read:u64, unsupported:bool, trace:bool,
+    job_cancel:Arc<AtomicBool>, job_status:bool, deferred:Option<Value>,
+    channel:Arc<Mutex<Option<farloom_controller::FileChannel>>>,
 }
 impl Automatic {
     pub fn new()->Self {Self {policy:Policy::new(),job:None,cancel:Arc::new(AtomicBool::new(false)),origin:Instant::now(),next_read:0,unsupported:false,
+        job_cancel:Arc::new(AtomicBool::new(false)),job_status:false,deferred:None,
+        channel:Arc::new(Mutex::new(None)),
         trace:std::env::var_os("FARLOOM_BITRATE_TRACE").is_some_and(|s|s=="1")}}
     pub fn configure(&mut self,quality:&Value){self.policy.configure(quality);}
     pub fn snapshot(&self)->Value{
@@ -182,13 +244,65 @@ impl Automatic {
         }
         s
     }
-    pub fn cancel(&mut self){self.cancel.store(true,Ordering::Release);self.policy.pending=None;self.policy.feedback_ok=false;self.policy.host=None;}
+    pub fn cancel(&mut self){self.cancel.store(true,Ordering::Release);self.job_cancel.store(true,Ordering::Release);
+        self.channel.lock().unwrap_or_else(|e|e.into_inner()).take();
+        self.deferred=None;self.policy.pending=None;self.policy.feedback_ok=false;self.policy.host=None;}
     pub fn reset(&mut self){self.cancel();if let Some(job)=self.job.take(){let _=job.join();}*self=Self::new();}
+    fn cancel_unsent(&mut self) {
+        if self.deferred.take().is_some() {self.policy.pending=None;}
+    }
+    fn read_pressure(&mut self,snapshot:&Value,now:u64)->bool {
+        if self.job.is_some() && self.job_status && self.deferred.is_none() {
+            if let Some(request)=self.policy.observe(snapshot,now) {
+                let urgent=self.policy.host.as_ref().and_then(|h|h.actual)
+                    .is_some_and(|actual|request["target_bps"].as_u64().is_some_and(|target|target<actual));
+                self.deferred=Some(request);
+                if urgent {self.job_cancel.store(true,Ordering::Release);}
+                return true;
+            }
+        }
+        false
+    }
     fn now(&self)->u64{self.origin.elapsed().as_millis() as u64}
-    fn trace(&self){if self.trace {let _=writeln!(std::io::stderr().lock(),"FARLOOM_BITRATE_STATE {}",self.snapshot());}}
-    fn spawn(&mut self,mut channel:farloom_controller::FileChannel,body:Value)->Result<(),String>{
-        let cancel=self.cancel.clone();
-        self.job=Some(thread::Builder::new().name("farloom-bitrate".into()).spawn(move||channel.bitrate(&body,&cancel)).map_err(|_|"无法创建码率调整任务")?);
+    fn trace(&self){if self.trace {
+        let mut value=self.snapshot();value["clock"]="CLOCK_MONOTONIC_us".into();
+        value["observed_us"]=monotonic_us().to_string().into();
+        value["recovery_qualified"]=self.policy.recovery_qualified.into();
+        value["healthy_coverage_us"]=self.policy.healthy_us.to_string().into();
+        let _=writeln!(std::io::stderr().lock(),"FARLOOM_BITRATE_STATE {}",value);
+    }}
+    fn spawn(&mut self,channel:farloom_controller::FileChannel,body:Value)->Result<(),String>{
+        self.job_cancel=Arc::new(AtomicBool::new(false));
+        self.job_status=body["op"]=="status";
+        let cancel=self.job_cancel.clone();
+        let trace=self.trace;
+        let cached=self.channel.clone();
+        let session_cancel=self.cancel.clone();
+        self.job=Some(thread::Builder::new().name("farloom-bitrate".into()).spawn(move||{
+            // One launch-bound channel moves into this sole job. The mutex is
+            // never held during network I/O, so disconnect can cancel promptly.
+            let mut channel=cached.lock().unwrap_or_else(|e|e.into_inner()).take()
+                .filter(|old|old.active() && old.request()==channel.request()).unwrap_or(channel);
+            let started=if trace {monotonic_us()} else {0};
+            let result=channel.bitrate(&body,&cancel);
+            if trace {
+                let reply=result.as_ref().ok();
+                let _=writeln!(std::io::stderr().lock(),"FARLOOM_BITRATE_HTTP {}",json!({
+                    "clock":"CLOCK_MONOTONIC_us","started_us":started.to_string(),"ended_us":monotonic_us().to_string(),
+                    "op":body["op"],"target_bps":body.get("target_bps"),"ok":result.is_ok(),
+                    "queued_command":reply.and_then(|r|r.get("queued_command")),
+                    "snapshot":reply.and_then(|r|r.get("snapshot"))}));
+            }
+            // A cancelled/failed operation cannot return a connection to the
+            // session. In particular, a preempted status is fully collected
+            // before the deferred set can establish its next connection.
+            let mut idle=cached.lock().unwrap_or_else(|e|e.into_inner());
+            if result.is_ok() && !cancel.load(Ordering::Acquire)
+                && !session_cancel.load(Ordering::Acquire) && channel.active() {
+                *idle=Some(channel);
+            }
+            result
+        }).map_err(|_|"无法创建码率调整任务")?);
         Ok(())
     }
 }
@@ -199,6 +313,7 @@ impl Session {
         let now=self.automatic.now();
         if action=="session.tuning.automatic" {
             let enabled=frame["value"].as_bool().ok_or("自动码率开关无效")?;
+            self.automatic.cancel_unsent();
             self.automatic.policy.mode(enabled,now);
             return Ok(());
         }
@@ -210,6 +325,7 @@ impl Session {
             return Err("当前主机码率能力尚未就绪，请稍后读取状态".into());
         }
         let percent=frame["percent"].as_u64().filter(|v|(1..=100).contains(v)).ok_or("码率比例无效")?;
+        self.automatic.cancel_unsent();
         self.automatic.policy.mode(false,now);
         let ceiling=self.automatic.policy.host.as_ref().unwrap().ceiling.min(self.automatic.policy.saved_ceiling);
         self.automatic.policy.manual_target=Some((ceiling*percent/100).max(1000));
@@ -221,21 +337,28 @@ impl Session {
         if self.automatic.cancel.load(Ordering::Acquire) {return false;}
         let now=self.automatic.now();let mut changed=false;
         if self.automatic.job.as_ref().is_some_and(|j|j.is_finished()) {
+            let preempted_status=self.automatic.job_status && self.automatic.job_cancel.load(Ordering::Acquire);
             let reply=self.automatic.job.take().unwrap().join().unwrap_or_else(|_|Err("码率任务未完成".into()));
-            match reply {
+            if !preempted_status {match reply {
                 Ok(reply)=>self.automatic.policy.accept_reply(&reply,now),
                 Err(error)=>{
                     self.automatic.unsupported=error=="files_unsupported";
                     self.automatic.policy.unavailable(if self.automatic.unsupported{"当前主机不支持自动码率，手动连接可继续"}else{"码率状态暂不可用，保持当前设置"});
                 }
-            }
-            self.automatic.next_read=now+1000;changed=true;
+            }}
+            // A queued response is not a driver ACK. While awaiting that ACK,
+            // poll at the existing monitor cadence instead of adding a second.
+            self.automatic.next_read=now+if self.automatic.policy.pending.is_some(){250}else{1000};changed=true;
         }
+        // A slow read-only HTTPS poll must not prevent acting on a current ACK.
+        // Cancel only that status read, collect it, then send the one reserved
+        // command. A set request is never cancelled or replayed by this path.
+        changed|=self.automatic.read_pressure(&self.controls.transport(),now);
         if self.automatic.job.is_some() || self.automatic.unsupported {
             if changed {self.automatic.trace();}return changed;
         }
         let before=self.automatic.policy.snapshot();
-        let request=self.automatic.policy.observe(&self.controls.transport(),now);
+        let request=self.automatic.deferred.take().or_else(||self.automatic.policy.observe(&self.controls.transport(),now));
         changed|=before!=self.automatic.policy.snapshot();
         let body=if let Some(body)=request {Some(body)} else if now>=self.automatic.next_read {Some(json!({"op":"status"}))}else{None};
         if let Some(body)=body {
@@ -256,7 +379,7 @@ mod tests {
         "encoder_epoch":"1","revision":revision.to_string(),"command":command.to_string(),"applied_command":command.to_string(),
         "state":"applied","actual_known":true,"actual_bps":bps,"ceiling_bps":20_000_000})}
     fn feedback(sequence:u64,missing:u64)->Value {json!({"delivery_state":"received","core_received_age_us":"2000","transit_age_us":null,
-        "feedback":{"status":"ok","counter_epoch":"1","video":{"sequence":sequence.to_string(),"window_valid":true,"counts_valid":true,
+        "feedback":{"status":"ok","counter_epoch":"1","queried_at_us":(sequence*1_000_000).to_string(),"video":{"sequence":sequence.to_string(),"window_valid":true,"counts_valid":true,
         "settled_subset_valid":true,"age_valid":true,"age_us":"5000","window_duration_us":"1000000",
         "window_start_us":((sequence-1)*1_000_000).to_string(),"window_end_us":(sequence*1_000_000).to_string(),"stopped":false,
         "interval":{"settled_expected_data":"1000","settled_missing_original_data":missing.to_string(),"settled_unrecovered_data":"0"}},
@@ -291,5 +414,108 @@ mod tests {
             assert!(p.observe(&feedback(second,0),second*1000).is_none());
         }
         assert_eq!(p.healthy_us,3_000_000);
+    }
+    #[test]
+    fn recorded_bandwidth_drop_reacts_to_current_ack_before_waiting_for_fec_loss(){
+        let rows:Value=serde_json::from_str(include_str!("../tests/auto-pressure-05.json")).unwrap();
+        let mut p=Policy::new();p.configure(&json!({"auto_bitrate":true,"bitrate_kbps":20000,"auto_bitrate_floor_kbps":4000}));
+        let mut h=host(14_988_000,0,2);h["ceiling_bps"]=14_988_000.into();
+        p.host(&h,0);
+        assert!(p.observe(&rows[0]["snapshot"],0).is_none());
+        assert!(p.observe(&rows[1]["snapshot"],1000).is_none());
+        // This actual sample still has zero FEC missing data, but RTT has risen
+        // from 1 to 117 ms. The old two-window policy waited for the next one.
+        let pressure=&rows[2]["snapshot"];
+        assert_eq!(pressure["feedback"]["control_rtt"]["smoothed_ms"],117);
+        assert_eq!(pressure["feedback"]["video"]["interval"]["settled_missing_original_data"],"0");
+        let request=p.observe(pressure,2000).unwrap();
+        assert_eq!(request["target_bps"],7_494_000);
+        assert!(p.observe(&rows[3]["snapshot"],3000).is_none()); // one command awaits real ACK
+        let mut applied=host(7_494_000,1,4);applied["ceiling_bps"]=14_988_000.into();
+        p.accept_reply(&json!({"ok":true,"queued_command":"1","snapshot":applied}),3100);
+        assert!(p.pending.is_none());assert_eq!(p.snapshot()["appliedKbps"],7494.0);
+        // Existing cooldown is retained, even if an old pressure window arrives.
+        assert!(p.observe(&rows[4]["snapshot"],4000).is_none());
+        p.mode(false,4100);assert!(p.observe(&rows[5]["snapshot"],4200).is_none());
+        assert_eq!(p.snapshot()["phase"],"manual");
+    }
+    #[test]
+    fn ack_pressure_survives_incomplete_video_window_and_respects_selected_floor(){
+        let mut p=Policy::new();p.configure(&json!({"auto_bitrate":true,"bitrate_kbps":20000,"auto_bitrate_floor_kbps":9000}));
+        p.host(&host(14_988_000,0,2),0);
+        assert!(p.observe(&feedback(1,0),1000).is_none());
+        let mut f=feedback(2,0);f["feedback"]["video"]["window_valid"]=false.into();
+        f["feedback"]["control_rtt"]["smoothed_ms"]=150.into();
+        let request=p.observe(&f,2000).unwrap();
+        assert_eq!(request["target_bps"],9_000_000);
+        assert!(request.get("width").is_none() && request.get("fps").is_none());
+    }
+    #[test]
+    fn current_ack_preempts_slow_status_and_manual_can_cancel_unsent_adjustment(){
+        let mut a=Automatic::new();a.policy.configure(&json!({"auto_bitrate":true,"bitrate_kbps":20000}));
+        a.policy.host(&host(14_988_000,0,2),0);
+        let mut baseline=feedback(1,0);baseline["feedback"]["control_rtt"]["smoothed_ms"]=1.into();
+        assert!(a.policy.observe(&baseline,1000).is_none());
+        let cancelled=a.job_cancel.clone();a.job_status=true;
+        a.job=Some(thread::spawn(move||{
+            let deadline=Instant::now()+Duration::from_secs(1);
+            while !cancelled.load(Ordering::Acquire) && Instant::now()<deadline {thread::sleep(Duration::from_millis(5));}
+            Err("read cancelled".into())
+        }));
+        let mut pressure=feedback(2,0);pressure["feedback"]["control_rtt"]["sample_ms"]=101.into();
+        pressure["feedback"]["control_rtt"]["smoothed_ms"]=20.into();
+        assert!(a.read_pressure(&pressure,2000));
+        assert!(a.job_cancel.load(Ordering::Acquire));
+        assert_eq!(a.deferred.as_ref().unwrap()["target_bps"],7_494_000);
+        assert!(a.policy.pending.as_ref().unwrap().command.is_none());
+        assert!(a.job.take().unwrap().join().unwrap().is_err());
+        a.cancel_unsent();a.policy.mode(false,2100);
+        assert!(a.deferred.is_none() && a.policy.pending.is_none());
+        assert!(a.policy.observe(&pressure,2200).is_none());
+    }
+    #[test]
+    fn recorded_recovery_requires_first_ten_seconds_then_new_three_after_ack(){
+        // Exact feedback records from both ordinary runs. ACKs below exercise
+        // only Policy state transitions; they are not a new runtime result.
+        let trials:Value=serde_json::from_str(include_str!("../tests/recovery-gate-recorded.json")).unwrap();
+        for trial in trials.as_array().unwrap() {
+            let samples=trial["healthy"].as_array().unwrap();
+            let origin=counter(&samples[0]["observed_us"]).unwrap();
+            let mut p=Policy::new();p.configure(&json!({"auto_bitrate":true,"bitrate_kbps":20000,"auto_bitrate_floor_kbps":4000}));
+            let mut current=4_000_000;let mut command=0;let mut revision=2;let mut first_at=0;let mut second_at=0;
+            let mut first_coverage=0;let mut following_coverage=0;
+            for f in samples {
+                let now=(counter(&f["observed_us"]).unwrap()-origin)/1000;
+                p.host(&host(current,command,revision),now);
+                let before=p.healthy_us;
+                if let Some(request)=p.observe(f,now) {
+                    assert_eq!(request["target_bps"],current+current/20);
+                    let coverage=before+counter(&f["feedback"]["video"]["window_duration_us"]).unwrap();
+                    if command==0 {first_coverage=coverage;first_at=now;} else {following_coverage=coverage;second_at=now;}
+                    assert!(p.pending.is_some());
+                    assert!(p.observe(f,now+1).is_none());
+                    current=request["target_bps"].as_u64().unwrap();command+=1;revision+=2;
+                    p.accept_reply(&json!({"ok":true,"queued_command":command.to_string(),"snapshot":host(current,command,revision)}),now+10);
+                    let _=p.observe(f,now+11);assert_eq!(p.healthy_us,0); // cached window is not post-ACK health
+                    if command==2 {break;}
+                }
+            }
+            assert_eq!(command,2);
+            assert!((10_000_000..12_000_000).contains(&first_coverage));
+            assert!((3_000_000..5_000_000).contains(&following_coverage));
+            assert!(second_at-first_at>=3000 && second_at-first_at<10_000);
+            assert!(p.recovery_qualified);
+            // A real pressure record from the same run invalidates the fast
+            // qualification before considering any video-window discontinuity.
+            let pressure=&trial["pressure"];
+            // The replay keeps actual feedback bytes; only local arrival time
+            // moves forward to model the next ordinary pressure episode.
+            p.host(&host(current,command,revision),second_at+1000);
+            assert!(p.observe(pressure,second_at+1000).is_none());
+            assert!(!p.recovery_qualified && p.healthy_us==0);
+            p.mode(false,second_at+1100);
+            assert!(p.observe(pressure,second_at+1200).is_none());
+            assert!(p.pending.is_none() && !p.recovery_qualified);
+        }
     }
 }

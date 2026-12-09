@@ -4,8 +4,9 @@ import { IconButton, Row, Sheet } from './controls';
 import { send, snapshot } from './host';
 import type { AuthorizedDevice, Command, LocalHost } from './host';
 import { HostFileAccess } from './FileTransfer';
+import { desktopMessage } from './pairing';
 
-export function HostSheet({ host, close, reduced }: { host: LocalHost; close: () => void; reduced: boolean }) {
+export function HostSheet({ host, close, reduced, desktop = true }: { host: LocalHost; close: () => void; reduced: boolean; desktop?: boolean }) {
   const fieldId = useId();
   const [network, setNetwork] = useState('');
   const [request, setRequest] = useState('');
@@ -67,11 +68,14 @@ export function HostSheet({ host, close, reduced }: { host: LocalHost; close: ()
         <div className="host-actions"><button className="pill secondary" disabled={submitting} onClick={back}>取消</button>
           <button className={`pill ${host.confirmExit || confirm==='stop' || confirm==='revoke' ? 'danger' : 'primary'}`} disabled={submitting || host.busy && !host.confirmExit && confirm !== 'stop'} onClick={async () => {
             if (host.confirmExit) { await act({ action: 'host.exit', value: true }); return; }
-            const ok = confirm === 'stop' ? await act({ action: 'host.stop' }) : !selected ? false :
+            const ok = confirm === 'stop' ? await act(desktop ? { action:'account.access',value:false } : { action: 'host.stop' }) : !selected ? false :
               confirm === 'revoke' ? await act({ action: 'host.revoke', target: selected.uuid }) :
               await act({ action: 'host.access', target: selected.uuid, expected: selected.enabled! });
             if (ok) { setConfirm(null); setSelected(null); }
           }}>{host.confirmExit ? '停止并退出' : confirm === 'stop' ? '停止服务' : confirm === 'revoke' ? '确认解除配对' : selected?.enabled ? '确认暂停' : '确认恢复'}</button></div>
+      </> : host.page === 'pair' && desktop ? <>
+        <p className="host-confirm-copy">请在「允许控制本机」中开启远程访问，再将本机设备 ID 与临时或永久授权码提供给对方。</p>
+        <button type="button" className="pill secondary" onClick={dismiss}>返回工作台</button>
       </> : host.page === 'pair' ? <>
         {!host.requests.length ? <div className="host-wait" role="status"><KeyRound size={24}/><strong>等待配对请求</strong><span>{host.address}</span></div> :
           <form className="host-fields" onKeyDown={e => { if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)) e.preventDefault(); }} onSubmit={async e => { e.preventDefault();
@@ -98,11 +102,14 @@ export function HostSheet({ host, close, reduced }: { host: LocalHost; close: ()
             <button className="pill secondary" disabled={host.busy || !live.canChange} onClick={() => { setSelected(live); setConfirm('access'); }}>{live.enabled === false ? '恢复连接' : '暂停连接'}</button></div></> :
           host.clients.length ? host.clients.map(d => <Row key={d.uuid} icon={Laptop} title={d.name} detail={d.uuid.slice(-8)} value={d.enabled === true ? '允许连接' : d.enabled === false ? '已暂停' : undefined}
             onClick={() => setSelected(d)}/>) : <p className="host-confirm-copy">{host.busy ? '正在读取设备…' : '暂无已配对设备'}</p>}
+      </> : desktop ? <>
+        <p className="host-confirm-copy">请返回「本机访问」管理设备 ID、授权码与远程访问状态。</p>
+        <button type="button" className="pill secondary" onClick={dismiss}>返回工作台</button>
       </> : <>
         <div className="host-identity"><Monitor size={25}/><div><strong>{host.ready ? '允许远程连接' : host.active ? '正在准备' : '远控未开启'}</strong>
-          {host.ready && <small>{host.address}</small>}</div>
-          {host.ready && <IconButton icon={copied ? Check : Copy} label={copied ? '已复制' : '复制地址'} onClick={async () => { if (await act({ action:'host.copy' })) setCopied(true); }}/>}</div>
-        {host.ready ? <><Row icon={KeyRound} title="配对设备" onClick={() => void act({ action:'host.pair' })}/>
+          {host.ready && !desktop && <small>{host.address}</small>}</div>
+          {host.ready && !desktop && <IconButton icon={copied ? Check : Copy} label={copied ? '已复制' : '复制地址'} onClick={async () => { if (await act({ action:'host.copy' })) setCopied(true); }}/>}</div>
+        {host.ready ? <>{!desktop && <Row icon={KeyRound} title="配对设备" onClick={() => void act({ action:'host.pair' })}/>}
           <Row icon={Users} title="已配对设备" onClick={() => { setSelected(null); void act({ action:'host.clients' }); }}/>
           {host.capabilities?.files !== false && <details><summary>文件授权</summary><HostFileAccess state={host.files}/></details>}
           <div className="host-actions"><button className="pill secondary destructive" onClick={() => setConfirm('stop')}>停止远控</button></div></> :
@@ -111,7 +118,7 @@ export function HostSheet({ host, close, reduced }: { host: LocalHost; close: ()
             <div className="host-actions"><button className="pill primary" disabled={host.busy || host.active} onClick={() => void act({ action:'host.start', network })}>开启远控</button></div></>}
       </>}
       {(failure || host.detail && (host.error || !host.detail.startsWith('本机已准备好'))) &&
-        <p id={`${fieldId}-status`} className={failure || host.error ? 'error-note' : 'inline-note'} role={failure || host.error ? 'alert' : 'status'}>{failure || host.detail}</p>}
+        <p id={`${fieldId}-status`} className={failure || host.error ? 'error-note' : 'inline-note'} role={failure || host.error ? 'alert' : 'status'}>{desktop ? desktopMessage(failure || host.detail) : failure || host.detail}</p>}
     </div>
   </Sheet>;
 }

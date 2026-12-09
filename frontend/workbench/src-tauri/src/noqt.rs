@@ -171,10 +171,12 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("无法确定更新缓存目录")?
         .join("farloom/updates");
     let identity_directory = config.clone();
+    // Native configuration can be provisioned by installation. It carries a
+    // service origin and public CA only; the renderer never supplies an endpoint.
+    let provider = std::env::var_os("FARLOOM_ACCOUNT_PROVIDER_CONFIG").map(PathBuf::from)
+        .or_else(|| [config.join("account-provider.json"), PathBuf::from("/etc/farloom/account.json"),
+            runtime.join("etc/account-provider.json")].into_iter().find(|p| p.exists()));
     let mut workbench = Workbench::with_host(config, runtime, dark, reduced)?;
-    // Private development injection is native only. Merely setting a path does
-    // not authenticate; server capability and login responses remain required.
-    let provider = std::env::var_os("FARLOOM_ACCOUNT_PROVIDER_CONFIG").map(PathBuf::from);
     if let Some(provider) = provider {
         if let Err(error) = workbench.enable_account(&provider, identity_directory) {
             workbench.account_configuration_error(error);
