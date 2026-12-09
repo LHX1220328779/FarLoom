@@ -34,6 +34,7 @@ export type AuthorizedDevice = { uuid: string; name: string; enabled?: boolean; 
 export type AccountDevice = { id: string; name: string; self: boolean; online: boolean; access: boolean; last: number };
 export type Account = { configured: boolean; available?: boolean; providerKind?: 'unconfigured' | 'private' | 'device' | 'wechat';
   pairingReady?: boolean; pairingMessage?: string; deviceRegistered?: boolean;
+  servicePhase?: 'unconfigured' | 'checking' | 'ready' | 'error'; serviceStage?: string; serviceErrorCode?: string;
   wechatAvailable?: boolean; phase?: 'unconfigured' | 'idle' | 'registering' | 'login_pending' | 'signed_in' | 'error';
   loginPhase?: 'idle' | 'requesting' | 'pending' | 'signed_in' | 'cancelled' | 'expired' | 'failed'; loginMessage?: string;
   connectionPhase?: 'idle' | 'authorizing' | 'waiting_host' | 'authorized' | 'connected' | 'cancelled' | 'failed';

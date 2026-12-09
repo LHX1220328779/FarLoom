@@ -153,6 +153,53 @@ fn fixture_identity() -> Value {
     json!({"uuid":"11223344-5566-7788-99aa-bbccddeeff00","address":"192.0.2.42","pem":identity.certificate().unwrap(),"generation":1})
 }
 #[test]
+fn startup_service_failure_can_be_rechecked_without_enabling_access() {
+    // Regression for the reported startup failure state, using the existing
+    // directory fixture. No real network or user configuration is changed.
+    struct StartupProvider { inner: PipeProvider, first: bool }
+    impl Provider for StartupProvider {
+        fn kind(&self) -> &str { "private" }
+        fn request(&mut self, route: &str, data: &Value, credential: &str, session: &str,
+            cancel: &AtomicBool) -> ProviderResult<Value> {
+            if route == "capabilities" && self.first {
+                self.first = false;
+                return Err(ProviderError::local("无法连接设备服务，请检查网络后重新检查服务"));
+            }
+            self.inner.request(route, data, credential, session, cancel)
+        }
+    }
+    fn settled(account: &Account) -> Value {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = account.snapshot();
+            if s["working"] == false { return s; }
+            assert!(Instant::now() < end, "Account did not finish ordinary initialization");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let pipe = Arc::new(Mutex::new(Pipe::new()));
+    let mut account = Account::configured(Box::new(StartupProvider {
+        inner: PipeProvider(pipe), first: true,
+    }), None, None);
+    let failed = settled(&account);
+    assert_eq!(failed["pairingMessage"], failed["error"], "Startup error must replace the stale waiting text");
+    assert_eq!(failed["servicePhase"], "error");
+    assert_eq!(failed["serviceStage"], "capabilities");
+    assert_eq!(failed["serviceErrorCode"], "connect_failed");
+    assert_eq!(failed["pairingReady"], false);
+    account.dispatch("account.refresh", &json!({})).unwrap();
+    let recovered = settled(&account);
+    assert_eq!(recovered["servicePhase"], "ready");
+    assert_eq!(recovered["pairingReady"], true);
+    assert_eq!(recovered["deviceRegistered"], true);
+    assert_eq!(recovered["error"], "");
+    assert_eq!(recovered["serviceErrorCode"], "");
+    assert_eq!(recovered["access"], false);
+    assert_eq!(recovered["code"], "");
+    assert_eq!(recovered["signed"], false);
+    account.shutdown().unwrap();
+}
+#[test]
 fn normal_device_pairing_without_login_persists_and_reconnects() {
     let pipe = Arc::new(Mutex::new(Pipe::new()));
     let root = std::env::temp_dir().join(format!("device-pairing-{}", std::process::id()));

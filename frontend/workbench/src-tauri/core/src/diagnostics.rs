@@ -267,6 +267,7 @@ impl Diagnostics {
         self.session_id = session["session_id"].as_str().map(str::to_owned);
         let failure = if !error.is_empty() {error_code(error)} else {session["error_code"].as_str().unwrap_or("")};
         let snapshot = json!({"kind":"diagnostic_snapshot","source":"core","session_id":self.session_id,
+            "servicePhase":account["servicePhase"],"serviceStage":account["serviceStage"],"serviceErrorCode":account["serviceErrorCode"],
             "operation_id":self.connection_operation,"account_phase":account_phase,"session_phase":session["phase"],
             "failed":session["failed"],"rendered":session["rendered"],"error_code":failure,
             "host_ready":host["ready"],"media":session["media"],"input":session["input"]});

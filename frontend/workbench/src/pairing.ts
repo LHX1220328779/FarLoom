@@ -23,10 +23,10 @@ export function pairingCapability(state: Pick<State, 'capabilities' | 'account'>
   const supported = state.capabilities?.account === true;
   const ready = supported && a?.pairingReady === true;
   const registered = supported && a?.deviceRegistered === true;
-  const message = ready ? '' : desktopMessage(a?.pairingMessage) || (supported
+  const message = ready ? '' : desktopMessage(!a?.working && a?.error || a?.pairingMessage) || (supported
     ? '设备连接服务尚未就绪。可先填写信息，配置服务并重新检查后连接。'
     : '此版本尚未提供设备码连接服务。可先填写信息，更新客户端后连接。');
-  return { ready, registered, message, canRefresh: supported && !a?.working };
+  return { ready, registered, message, canRefresh: supported && a?.configured === true && !a?.working };
 }
 
 // Fail closed on older cores. A local file, signed flag or QR string cannot
@@ -79,7 +79,7 @@ export function authorizationRecovery(a: Account | undefined, attempt: { generat
   const codeRejected = current && a.error === '设备、授权码或连接授权不可用';
   return { attempt: attempt.generation, codeRejected,
     message: codeRejected ? `设备、授权码或连接授权不可用。请核对设备 ID 与${codeLabel(attempt.mode)}后重试。` :
-      (current && a.error || fallback || '连接未完成，请检查设备与服务状态后重新填写授权码。') };
+      (current && a.error || fallback || '连接未完成，请检查设备与服务状态后重试。') };
 }
 
 export function permanentCodeError(password: string): string {

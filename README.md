@@ -4,7 +4,7 @@
 
 两端共用 Tauri 2、React、TypeScript 和 Tailwind CSS 工作台。Ubuntu 被控端原生采集和编码。主控端原生解码、绘制远程画面并处理音频和输入。 [架构与目录](docs/ARCHITECTURE.md)
 
-后续产品开发禁止 Qt，范围包括 Widgets、QML、QtCore、QtNetwork 和 PyQt/PySide，也包括后台服务、媒体桥及外壳内嵌组件。当前 Ubuntu amd64 dev417 个人测试包采用非 Qt 的 Tauri/React/Rust、SDL/FFmpeg Viewer 和 Sunshine Host；历史桌面实现、旧构建入口及冻结包中的 Qt 记录保留，不作为当前产品路线或验收成绩。 [当前开发约束](AGENTS.md#开发原则)
+后续产品开发禁止 Qt，范围包括 Widgets、QML、QtCore、QtNetwork 和 PyQt/PySide，也包括后台服务、媒体桥及外壳内嵌组件。当前 Ubuntu amd64 dev418 个人测试包采用非 Qt 的 Tauri/React/Rust、SDL/FFmpeg Viewer 和 Sunshine Host；历史桌面实现、旧构建入口及冻结包中的 Qt 记录保留，不作为当前产品路线或验收成绩。 [当前开发约束](AGENTS.md#开发原则)
 
 **后续性能目标（2026-12-08）：** 1080p（1920×1080）与 2K（2560×1440）的 30/60/90/120 FPS、4K（3840×2160）的 30/60/90 FPS 为必达项；4K120 持续极限优化。允许实时自适应码率，保持所选分辨率/FPS并同时验证高画质、输入响应及恢复。完整约束见[性能目标矩阵](docs/ACCEPTANCE.md#性能目标矩阵)和[开发规则](docs/DEVELOPMENT-RULES.md#验证与性能)。这是开发与交付要求，不是当前候选已通过的声明。
 
@@ -13,6 +13,8 @@
 **个人自用开发范围（2026-12-08）：** 只围绕高画质、高帧率、低延迟及核心操作正常可用推进；不做边界、安全或专项审计，不以完整竞品/平台矩阵阻塞交付。普通流程通过即可集中提供个人测试包，性能未达项如实保留并继续优化。缩减验证范围不降低11档性能和常用鼠标操作要求；测试包不代表全部目标完成。[开发计划](docs/DEVELOPMENT-PLAN.md) [正常验收](docs/ACCEPTANCE.md) [鼠标操作](docs/ACCEPTANCE.md#鼠标操作验收)
 
 ## 当前验证状态
+
+**dev418 设备服务恢复修正**基于已经通过普通最终包连接与同进程重连的候选，显示实际服务初始化失败原因，完成身份和在线登记后才就绪，并支持软件内「重新检查服务」。重查不自动开启本机被控，服务失败也不再提示重填授权码。主控现场的底层网络/TLS/配置原因仍未取得，不能据本机通过声明真实连接已恢复。[dev418 发行说明](docs/DESKTOP-UPDATES.md)
 
 **dev417 的准确最终 Debian 包已通过本机普通入口连接、首帧、点击键入、同一进程断开后新码重连和正常退出。** 设置中的「诊断与日志」已通过界面启用、实际上报确认、只读输入法结果展示、停止再启用和退出停止采集；诊断组件随软件更新交付。使用软件内「设置 → 检查更新」下载并正常授权安装，重开后进入「设置 → 诊断与日志」。[dev417 发行页](https://github.com/LHX1220328779/FarLoom/releases/tag/desktop-dev417) [版本说明](docs/DESKTOP-UPDATES.md)
 

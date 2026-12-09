@@ -119,7 +119,10 @@ impl Workbench {
     pub fn with_account_provider(&mut self, provider: Box<dyn account_provider::Provider>, host: Option<Box<dyn account::LeaseHost>>) {
         self.account = account::Account::configured(provider, host, None);
     }
-    pub fn account_configuration_error(&mut self, error: String) { self.error = error; }
+    pub fn account_configuration_error(&mut self, error: String) {
+        self.account.configuration_error(&error);
+        self.error = error;
+    }
     pub fn account_copy(&self, field: &str) -> Result<String,String> { self.account.copy_value(field) }
     pub fn resume_diagnostics(&mut self) {
         if let Some(diagnostics) = &mut self.diagnostics { diagnostics.resume(); }

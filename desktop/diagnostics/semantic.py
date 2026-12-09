@@ -8,6 +8,11 @@ ACTIONS={'connect','reconnect','disconnect','focus','quality','mouse_button','dr
          'ime_composition','text_commit','file_transfer','clipboard_transfer'}
 STAGES={'controller_produced','controller_sent','host_received','system_injected','result','capture','encode','decode','present','failed','cancelled'}
 SOURCES={'core','controller','viewer','host'}
+SERVICE_PHASES={'unconfigured','checking','ready','error'}
+SERVICE_STAGES={'configuration','capabilities','identity','register','presence'}
+SERVICE_ERRORS={'','configuration_failed','dns_failed','connect_failed','request_timeout','tls_failed',
+                'certificate_failed','ca_failed','protocol_mismatch','identity_rejected','authorization_failed',
+                'rate_limited','service_unavailable','initialization_failed'}
 ERRORS={'viewer_path_permissions','viewer_missing','viewer_start_failed','connection_failed','connection_incomplete',
         'code_unavailable','host_offline','grant_expired','directory_unavailable','timeout','input_stall','media_stall','unknown',
         'viewer_launch_failed','authorization_code','authorization_failed','connection_timeout','decode_failed','media_failed',
@@ -55,6 +60,8 @@ def event(value):
         if token(value.get(key)):result[key]=value[key]
     result.update(numbers(value,{'failed','rendered','host_ready','monotonic_us'}))
     if kind=='diagnostic_snapshot':
+        for key,allowed in (('servicePhase',SERVICE_PHASES),('serviceStage',SERVICE_STAGES),('serviceErrorCode',SERVICE_ERRORS)):
+            if isinstance(value.get(key),str) and value[key] in allowed:result[key]=value[key]
         result['media']=numbers(value.get('media'),MEDIA)
         result['input']=numbers(value.get('input'),INPUT)
     return result

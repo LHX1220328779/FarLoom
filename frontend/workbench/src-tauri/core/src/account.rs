@@ -119,6 +119,7 @@ pub struct Account {
 fn empty(configured: bool, kind: &str) -> Value {
     json!({"configured":configured,"available":false,"providerKind":kind,"wechatAvailable":false,
         "pairingReady":false,"deviceRegistered":false,"pairingMessage":if configured{"正在连接设备服务"}else{"设备服务尚未配置，请等待可用的服务配置"},
+        "servicePhase":if configured{"checking"}else{"unconfigured"},"serviceStage":if configured{"capabilities"}else{"configuration"},"serviceErrorCode":"",
         "phase":if configured{"idle"}else{"unconfigured"},"loginPhase":"idle","loginMessage":if kind=="private"{"私有身份服务；不代表微信登录"}else{"账号服务尚未验证"},
         "id":"","signed":false,"qr":"","working":configured,"connecting":false,"connectionPhase":"idle","target":"",
         "access":false,"fresh":false,"devices":[],"profiles":{},"assistanceQuality":{"width":1920,"height":1080,"fps":60,"bitrateKbps":20000,"hostAudio":false},
@@ -173,11 +174,25 @@ impl Account {
                 }
                 Err(_) => this.shared.edit(|s| {
                     s["configured"] = false.into();
+                    s["working"] = false.into();
+                    s["servicePhase"] = "error".into();
+                    s["serviceErrorCode"] = "initialization_failed".into();
+                    s["pairingMessage"] = "无法启动账号服务线程".into();
                     s["error"] = "无法启动账号服务线程".into();
                 }),
             }
         }
         this
+    }
+    pub fn configuration_error(&self, message: &str) {
+        self.shared.edit(|s| {
+            s["working"] = false.into();
+            s["servicePhase"] = "error".into();
+            s["serviceStage"] = "configuration".into();
+            s["serviceErrorCode"] = "configuration_failed".into();
+            s["pairingMessage"] = message.into();
+            s["error"] = message.into();
+        });
     }
     pub fn snapshot(&self) -> Value {
         let mut s = self
@@ -406,6 +421,13 @@ impl Account {
             s["working"] = true.into();
             s["completed"] = "".into();
             s["error"] = "".into();
+            if op == "refresh" {
+                s["servicePhase"] = "checking".into();
+                s["serviceStage"] = "capabilities".into();
+                s["serviceErrorCode"] = "".into();
+                s["pairingReady"] = false.into();
+                s["pairingMessage"] = "正在检查设备服务".into();
+            }
             if op == "login" {
                 s["loginPhase"] = "requesting".into();
             }
@@ -484,6 +506,8 @@ struct Actor {
     applied: Vec<String>,
     last: Instant,
     verified: bool,
+    pairing_supported: bool,
+    initializing: bool,
 }
 impl Actor {
     fn new(
@@ -511,6 +535,8 @@ impl Actor {
             applied: vec![],
             last: Instant::now(),
             verified: false,
+            pairing_supported: false,
+            initializing: false,
         }
     }
     fn view(&self) -> Value {
@@ -529,7 +555,18 @@ impl Actor {
     }
     fn initialize(&mut self, cancel: &Arc<AtomicBool>) -> ProviderResult<()> {
         self.check(cancel)?;
+        if self.view()["servicePhase"] == "ready" {
+            return Ok(());
+        }
+        self.initializing = true;
+        self.shared.edit(|s| {
+            s["pairingReady"] = false.into();
+            s["servicePhase"] = "checking".into();
+            s["serviceErrorCode"] = "".into();
+            s["pairingMessage"] = "正在检查设备服务".into();
+        });
         if !self.verified {
+            self.shared.edit(|s| s["serviceStage"] = "capabilities".into());
             let response = self.call("capabilities", json!({}), cancel)?;
             require(
                 response["protocol"] == "farloom-account-v1"
@@ -539,14 +576,14 @@ impl Actor {
             )?;
             self.check(cancel)?;
             self.verified = true;
+            self.pairing_supported = response["devicePairing"] == true;
             self.shared.edit(|s| {
                 s["available"] = true.into();
-                s["pairingReady"] = (response["devicePairing"] == true).into();
-                s["pairingMessage"] = if response["devicePairing"] == true { "设备服务已就绪" } else { "设备服务需要更新后才能使用免登录授权码连接" }.into();
                 s["providerKind"] = response["loginProvider"].clone();
                 s["wechatAvailable"] = (response["loginProvider"] == "wechat" && response["wechatAvailable"] == true).into();
             });
         }
+        self.shared.edit(|s| s["serviceStage"] = "identity".into());
         if !self.loaded {
             if let Some(store) = &mut self.store {
                 if let Some((id, credential)) = store.load().map_err(|e| error(&e))? {
@@ -557,7 +594,11 @@ impl Actor {
             self.loaded = true;
         }
         if self.credential.is_empty() {
-            self.shared.edit(|s| s["phase"] = "registering".into());
+            self.shared.edit(|s| {
+                s["phase"] = "registering".into();
+                s["serviceStage"] = "register".into();
+                s["pairingMessage"] = "正在注册本机设备".into();
+            });
             let registered = self.call("register", json!({"name":"FarLoom"}), cancel)?;
             self.check(cancel)?;
             self.device = registered["id"]
@@ -576,6 +617,7 @@ impl Actor {
         let shared = self.shared.clone();
         let _fence = shared.fence.lock().map_err(|_| error("设备身份提交状态不可用"))?;
         self.check(cancel)?;
+        self.shared.edit(|s| s["serviceStage"] = "identity".into());
         if let Some(store) = &mut self.store {
             store.commit(&self.device, &self.credential).map_err(|e| error(&e))?;
         }
@@ -587,6 +629,18 @@ impl Actor {
                 s["phase"] = "idle".into();
             }
         });
+        drop(_fence);
+        self.shared.edit(|s| s["serviceStage"] = "presence".into());
+        self.presence(cancel)?;
+        self.check(cancel)?;
+        self.shared.edit(|s| {
+            s["servicePhase"] = "ready".into();
+            s["serviceErrorCode"] = "".into();
+            s["error"] = "".into();
+            s["pairingReady"] = self.pairing_supported.into();
+            s["pairingMessage"] = if self.pairing_supported { "" } else { "设备服务需要更新后才能使用免登录授权码连接" }.into();
+        });
+        self.initializing = false;
         Ok(())
     }
     fn cancel_login(&mut self) {
@@ -663,6 +717,10 @@ impl Actor {
             }
             _ => {}
         }
+        if op == "refresh" {
+            self.verified = false;
+            self.shared.edit(|s| s["servicePhase"] = "checking".into());
+        }
         self.initialize(cancel)?;
         match op {
             "login" => {
@@ -710,9 +768,7 @@ impl Actor {
                     .into();
                 });
             }
-            "refresh" => {
-                self.presence(cancel)?;
-            }
+            "refresh" => {}
             "access" => {
                 let value = frame["value"].as_bool().unwrap();
                 require(self.view()["pairingReady"] == true, "设备服务尚不支持免登录配对，请更新服务配置")?;
@@ -1001,6 +1057,12 @@ impl Actor {
         self.shared.edit(|s| {
             s["working"] = false.into();
             s["fresh"] = false.into();
+            if self.initializing {
+                s["pairingReady"] = false.into();
+                s["servicePhase"] = "error".into();
+                s["serviceErrorCode"] = e.service_code().into();
+                s["pairingMessage"] = e.message.clone().into();
+            }
             s["error"] = e.message.into();
             s["connecting"] = false.into();
             s["code"] = "".into();
@@ -1016,7 +1078,7 @@ impl Actor {
     }
     fn run(mut self, rx: Receiver<Command>) {
         let cancel = self.shared.cancel.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Err(e) = self.initialize(&cancel).and_then(|_| self.presence(&cancel)) {
+        if let Err(e) = self.initialize(&cancel) {
             self.failed(e, &cancel);
         }
         self.shared.edit(|s| s["working"] = false.into());
@@ -1067,7 +1129,7 @@ impl Actor {
                 if !self.login.is_empty() {
                     self.login_poll(&cancel)?;
                 }
-                if !self.credential.is_empty() {
+                if !self.credential.is_empty() && !self.initializing {
                     self.presence(&cancel)?;
                 }
                 if !self.grant.is_empty() {

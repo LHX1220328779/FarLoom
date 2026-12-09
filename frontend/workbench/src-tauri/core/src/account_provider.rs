@@ -18,6 +18,25 @@ pub struct ProviderError {
     pub message: String,
 }
 impl ProviderError {
+    // Fixed classifications only: never send curl's URL-bearing error buffer.
+    pub fn service_code(&self) -> &'static str {
+        match self.message.as_str() {
+            "无法解析设备服务地址，请检查网络后重新检查服务" => "dns_failed",
+            "无法连接设备服务，请检查网络后重新检查服务" => "connect_failed",
+            "设备服务请求超时，请检查网络后重新检查服务" => "request_timeout",
+            "设备服务 TLS 握手失败，请重新检查服务" => "tls_failed",
+            "设备服务证书验证失败，请检查客户端服务配置" => "certificate_failed",
+            "设备服务 CA 证书无法载入，请检查客户端服务配置" => "ca_failed",
+            "账号服务协议或身份提供者不匹配" => "protocol_mismatch",
+            _ => match self.status {
+                401 => "identity_rejected",
+                403 => "authorization_failed",
+                429 => "rate_limited",
+                500..=599 => "service_unavailable",
+                _ => "initialization_failed",
+            },
+        }
+    }
     pub fn local(message: &str) -> Self {
         Self {
             status: 0,
@@ -403,7 +422,15 @@ fn post(
             return Err(ProviderError::local("账号操作已取消；服务端结果需重新确认"));
         }
         if result != 0 {
-            return Err(ProviderError::local("账号 HTTPS 请求未完成，结果未确认"));
+            return Err(ProviderError::local(match result {
+                6 => "无法解析设备服务地址，请检查网络后重新检查服务",
+                7 => "无法连接设备服务，请检查网络后重新检查服务",
+                28 => "设备服务请求超时，请检查网络后重新检查服务",
+                35 => "设备服务 TLS 握手失败，请重新检查服务",
+                51 | 60 => "设备服务证书验证失败，请检查客户端服务配置",
+                77 => "设备服务 CA 证书无法载入，请检查客户端服务配置",
+                _ => "设备服务 HTTPS 请求未完成，结果未确认，请重新检查服务",
+            }));
         }
         let mut status: c_long = 0;
         set_ok((api.info)(handle, 0x200002, &mut status))?;

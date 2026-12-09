@@ -246,7 +246,7 @@ export function DesktopDesk({state, reduced, locked, settings, connect, manage, 
   </section>;
   const localAccess = <section className="pairing-local" aria-labelledby="local-access-heading">
     <div className="pairing-section-heading"><Monitor size={21} aria-hidden="true"/><div><h2 id="local-access-heading">允许控制本机</h2><p>将本机 ID 和授权码提供给对方</p></div></div>
-    <div className="pairing-local-toggle"><div><strong>远程访问</strong><span role="status">{hostSaving || a?.working ? '正在更新…' : a?.access && h?.ready ? '已开启' : a?.access ? '正在准备本机' : '已关闭'}</span></div>
+    <div className="pairing-local-toggle"><div><strong>远程访问</strong><span role="status">{hostSaving || a?.working ? '正在更新…' : !pairing.ready ? '设备服务未就绪' : a?.access && h?.ready ? '已开启' : a?.access ? '正在准备本机' : '已关闭'}</span></div>
       <input type="checkbox" className="switch" role="switch" aria-label="允许控制本机" checked={!!a?.access}
         disabled={!pairing.ready || hostSaving || !!a?.working || locked || !!mutation}
         onChange={()=>{ if(!pairing.ready){setLocalError(pairing.message);return;} if(a?.access)open('stop');else void changeHost(false); }}/>
@@ -265,6 +265,7 @@ export function DesktopDesk({state, reduced, locked, settings, connect, manage, 
     <div className="pairing-local-note" role="status"><p>{codeUnavailable || '本机已允许设备码连接。关闭远程访问可停止接入。'}</p>
       {!pairing.ready && <button type="button" className="text-action" disabled={!pairing.canRefresh} onClick={refreshAccount}>重新检查服务</button>}
       {h?.error && <p className="pairing-field-error">{desktopMessage(h.detail)}</p>}
+      {pairing.ready && a?.error && <p className="pairing-field-error" role="alert">{desktopMessage(a.error)}</p>}
       {localError && <p className="pairing-field-error" role="alert">{desktopMessage(localError)}</p>}
     </div>
     {view==='local' && h?.ready && <Row title="已授权设备" icon={Users} onClick={()=>hostPage('clients')}/>}

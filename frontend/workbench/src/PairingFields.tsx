@@ -22,6 +22,11 @@ export function AuthorizationForm({ mode, setMode, target, setTarget, disabled, 
   const [attempt, setAttempt] = useState(0);
   useLayoutEffect(() => { if (attempt) summary.current?.focus(); }, [attempt]);
   useLayoutEffect(() => {
+    // A service check updates the original failure in place. Keep the user's
+    // draft and remove the stale waiting/error text when the check succeeds.
+    setConnectionError(value => value && !recovery ? unavailable : value);
+  }, [unavailable, recovery]);
+  useLayoutEffect(() => {
     if (!recovery) return;
     // Sheet restores its opener in a microtask. Focus the restored form after
     // that cleanup, and cancel this work if the user changes mode or leaves.
@@ -54,7 +59,7 @@ export function AuthorizationForm({ mode, setMode, target, setTarget, disabled, 
       {connectionError && <p>{connectionError}</p>}
       {errors.target && <a href={`#${id}-target`} onClick={event => { event.preventDefault(); targetField.current?.focus(); }}>{errors.target}</a>}
       {errors.password && <a href={`#${id}-code`} onClick={event => { event.preventDefault(); codeField.current?.focus(); }}>{errors.password}</a>}
-      {connectionError && <a href={`#${id}-code`} onClick={event => { event.preventDefault(); codeField.current?.focus(); }}>重新填写{codeLabel(mode)}</a>}
+      {connectionError && !unavailable && recovery && <a href={`#${id}-code`} onClick={event => { event.preventDefault(); codeField.current?.focus(); }}>继续填写连接信息</a>}
     </div>}
     <label htmlFor={`${id}-target`}>对方设备 ID
       <input ref={targetField} id={`${id}-target`} name="deviceId" inputMode="numeric" autoComplete="off" maxLength={32} required
