@@ -14,6 +14,8 @@ namespace viewer {
 int64_t monotonicMs();
 int64_t monotonicUs();
 enum class DecodeFailure { None, SizeMismatch, PixelFormat, Allocation };
+// A hardware frame may still require synchronization and download after receive.
+struct DecodeTiming { int64_t receivedUs=0, publishedUs=0, takenUs=0; };
 
 // The common-C decoder thread owns AVCodecContext. The SDL thread owns rendering.
 // Only one complete AVFrame may wait for presentation; no pixel bytes use IPC.
@@ -23,7 +25,8 @@ public:
     ~Decoder();
     int setup(int format, int width, int height);
     int submit(PDECODE_UNIT);
-    AVFrame* take(uint64_t* decodedSequence=nullptr); // caller must av_frame_free()
+    AVFrame* take(uint64_t* decodedSequence=nullptr,DecodeTiming* timing=nullptr); // caller must av_frame_free()
+    void setTraceTiming(bool enabled) {traceTiming_=enabled;} // before decoder thread starts
     bool hasPending(); // readiness only; the SDL thread still owns take()
     // Configure before the decoder thread starts; clear only after it joins.
     // Called outside the mailbox lock on an empty -> pending transition.
@@ -58,6 +61,8 @@ private:
     std::mutex mutex_;
     AVFrame* pending_ = nullptr;
     uint64_t pendingSequence_=0;
+    bool traceTiming_=false;
+    DecodeTiming pendingTiming_{};
     void (*frameReady_)(void*) = nullptr;
     void* frameReadyContext_ = nullptr;
 };

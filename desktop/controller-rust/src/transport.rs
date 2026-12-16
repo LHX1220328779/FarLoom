@@ -310,6 +310,7 @@ impl Stream {
         }
     }
 }
+pub(crate) const UNREACHABLE: &str = "无法连接已选设备地址";
 fn connect(endpoint: &Endpoint, tls: bool, deadline: &Deadline<'_>) -> Result<TcpStream> {
     deadline.check()?;
     let address = SocketAddr::new(
@@ -347,11 +348,11 @@ fn connect(endpoint: &Endpoint, tls: bool, deadline: &Deadline<'_>) -> Result<Tc
                     .map_err(|_| "无法核对连接状态")?
                     .is_some()
                 {
-                    return Err("无法连接已选设备地址".into());
+                    return Err(UNREACHABLE.into());
                 }
             }
         }
-        Err(_) => return Err("无法连接已选设备地址".into()),
+        Err(_) => return Err(UNREACHABLE.into()),
     }
     Ok(socket.into())
 }

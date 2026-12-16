@@ -1,5 +1,6 @@
 #include "Limelight-internal.h"
 #include <limits.h>
+#include <stddef.h>
 
 static SOCKET inputSock = INVALID_SOCKET;
 static unsigned char currentAesIv[16];
@@ -325,6 +326,15 @@ static void floatToNetfloat(float in, netfloat out) {
     }
 }
 
+static uint32_t utf8CodePointLength(uint8_t firstByte) {
+    if ((firstByte & 0x80) == 0x00) return 1;
+    if ((firstByte & 0xE0) == 0xC0) return 2;
+    if ((firstByte & 0xF0) == 0xE0) return 3;
+    if ((firstByte & 0xF8) == 0xF0) return 4;
+    Limelog("Invalid unicode code point starting byte: %02x\n", firstByte);
+    return 0;
+}
+
 // Input thread proc
 static void inputSendThreadProc(void* context) {
     SOCK_RET err;
@@ -495,56 +505,44 @@ static void inputSendThreadProc(void* context) {
             uint32_t totalLength = PAYLOAD_SIZE(holder) - sizeof(uint32_t);
             uint32_t i = 0;
 
-            // HACK: This is a workaround for the fact that GFE doesn't appear to synchronize keyboard
-            // and UTF-8 text events with each other. We need to make sure any previous keyboard events
-            // have been processed prior to sending these UTF-8 events to avoid interference between
-            // the two (especially with modifier keys).
-            flushInputOnControlStream();
-            while (!PltIsThreadInterrupted(&inputSendThread) && isControlDataInTransit()) {
-                PltSleepMs(10);
+            // Adapted from moonlight-common-c 4a95eb35 and 04053843 (GPLv3).
+            // GFE processes keyboard and Unicode events separately. Wait for prior
+            // keys (especially modifiers) to reach Windows before sending text.
+            const bool sunshine = IS_SUNSHINE();
+            if (!sunshine) {
+                flushInputOnControlStream();
+                while (!PltIsThreadInterrupted(&inputSendThread) && isControlDataInTransit()) {
+                    PltSleepMs(10);
+                }
+                PltSleepMs(50);
             }
 
-            // Finally, sleep an additional 50 ms to allow the events to be processed by Windows
-            PltSleepMs(50);
-
-            // We send each Unicode code point individually. This way we can always ensure they will
-            // never straddle a packet boundary (which will cause a parsing error on the host).
+            // The queued holder has trailing storage for the whole commit. Sunshine
+            // accepts multiple complete code points per packet, GFE accepts one.
+            const char* text = (const char*)holder + offsetof(PACKET_HOLDER, packet.unicode.text);
             while (i < totalLength && !PltIsThreadInterrupted(&inputSendThread)) {
-                uint32_t codePointLength;
-                uint8_t firstByte = (uint8_t)holder->packet.unicode.text[i];
-                if ((firstByte & 0x80) == 0x00) {
-                    // 1 byte code point
-                    codePointLength = 1;
-                }
-                else if ((firstByte & 0xE0) == 0xC0) {
-                    // 2 byte code point
-                    codePointLength = 2;
-                }
-                else if ((firstByte & 0xF0) == 0xE0) {
-                    // 3 byte code point
-                    codePointLength = 3;
-                }
-                else if ((firstByte & 0xF8) == 0xF0) {
-                    // 4 byte code point
-                    codePointLength = 4;
-                }
-                else {
-                    Limelog("Invalid unicode code point starting byte: %02x\n", firstByte);
+                uint32_t chunkLength = 0;
+                do {
+                    uint32_t width = utf8CodePointLength((uint8_t)text[i + chunkLength]);
+                    if (width == 0 || width > totalLength - i - chunkLength ||
+                            chunkLength + width > UTF8_TEXT_EVENT_MAX_COUNT) {
+                        break;
+                    }
+                    chunkLength += width;
+                } while (sunshine && i + chunkLength < totalLength);
+
+                if (chunkLength == 0) {
                     break;
                 }
 
-                // Use the original packet as a template and fixup to send one code point at a time
                 splitPacket = *holder;
-                splitPacket.packet.unicode.header.size = BE32(sizeof(uint32_t) + codePointLength);
-                memcpy(splitPacket.packet.unicode.text, &holder->packet.unicode.text[i], codePointLength);
-
-                // Encrypt and send the split packet
-                if (!sendInputPacket(&splitPacket, i + 1 < totalLength)) {
+                splitPacket.packet.unicode.header.size = BE32(sizeof(uint32_t) + chunkLength);
+                memcpy(splitPacket.packet.unicode.text, text + i, chunkLength);
+                i += chunkLength;
+                if (!sendInputPacket(&splitPacket, i < totalLength)) {
                     freePacketHolder(holder);
                     return;
                 }
-
-                i += codePointLength;
             }
 
             freePacketHolder(holder);
@@ -880,7 +878,8 @@ int LiSendUtf8TextEvent(const char *text, unsigned int length) {
         return -1;
     }
 
-    holder->channelId = CTRL_CHANNEL_UTF8;
+    // Keep text ordered with modifier releases and subsequent shortcuts on Sunshine.
+    holder->channelId = IS_SUNSHINE() ? CTRL_CHANNEL_KEYBOARD : CTRL_CHANNEL_UTF8;
     holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
     // Magic + string length

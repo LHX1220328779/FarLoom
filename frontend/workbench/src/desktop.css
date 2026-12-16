@@ -117,7 +117,7 @@
 .quality-direct { gap: 1.6rem; }
 .quality-picks legend { display: flex; align-items: center; gap: .5rem; font-size: .8rem; color: var(--muted); margin: 0 0 .75rem; }
 .quality-picks > div { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .4rem; }
-.quality-picks.bitrate > div { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.quality-picks.bitrate > div, .quality-picks.codec > div, .quality-picks.resolution > div { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .quality-picks label { position: relative; }
 .quality-picks input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
 .quality-picks label > span { display: grid; place-items: center; min-height: 42px; padding: .55rem .2rem; border-radius: 13px; background: var(--surface); border: 1px solid transparent; font-size: .82rem; cursor: pointer; font-variant-numeric: tabular-nums; }

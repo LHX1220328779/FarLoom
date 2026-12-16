@@ -109,6 +109,14 @@ impl Workbench {
         core.runtime_available = runtime_available;
         Ok(core)
     }
+    /// The desktop shell owns this X11 surface. Renderer commands cannot set it.
+    pub fn set_x11_video_parent(&mut self, parent: std::num::NonZeroU32) -> Result<(), String> {
+        if self.ready {
+            return Err("远程画面容器必须在工作台启动前设定".into());
+        }
+        self.session.as_mut().ok_or("远程连接组件尚未准备好")?.set_x11_parent(parent);
+        Ok(())
+    }
     /// Native-only provider selection. No URL or credential is accepted from IPC.
     pub fn enable_account(&mut self, config: &std::path::Path, identity_directory: PathBuf) -> Result<(), String> {
         let provider = account_provider::HttpsProvider::from_file(config)?;
@@ -545,6 +553,11 @@ impl Workbench {
                 _ => return Err("账号动作无效".into()),
             };
             Self::only(frame, fields)?;
+            // Stop our native host immediately, even when the directory worker
+            // is still in an HTTPS request. The worker reconciles the grant list.
+            if action == "account.access" && frame["value"] == false {
+                if let Some(host) = &self.host { host.stop(); }
+            }
             if action == "account.connect" && (self.draft || !self.runtime_ready() || self.session.as_ref().is_some_and(|s|s.busy()) || self.close_requested) {
                 return Err("请先结束当前操作并确认连接组件可用".into());
             }

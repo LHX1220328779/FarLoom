@@ -1,7 +1,7 @@
 use crate::viewer::{self, Binding, Viewer};
 use farloom_controller::{ConnectConsent, Controller, PairResult, PairingCode, RequestIdentity};
 use serde_json::{json, Value};
-use std::{path::PathBuf, time::Duration};
+use std::{num::NonZeroU32, path::PathBuf, time::{Duration, Instant}};
 #[path = "session_controls.rs"]
 mod controls;
 #[path = "transport_feedback.rs"]
@@ -18,10 +18,38 @@ enum Intent {
     Existing,
     Launch,
 }
+// A dropped media stream can only resume the desktop already selected by this
+// grant. Waiting for the old process, authorization and a new first frame are
+// all part of the same operation. No pairing code or media key is retained.
+struct Recovery {
+    started: Instant,
+    confirm_after: Instant,
+    attempt: usize,
+    waiting: bool,
+}
+const BACKOFF_MS: [u64; 4] = [0, 500, 1500, 3000];
+const RECOVERY_LIMIT: Duration = Duration::from_secs(12);
+
+// common-c reports socket loss as -1 or the socket errno, and missing
+// video as -100/-101. Other positive values can be host termination reasons.
+fn media_interrupted(event: &Value) -> bool {
+    match event["reason"].as_str() {
+        Some("Video progress timed out") => true,
+        Some("Media connection terminated") => matches!(
+            event["termination_code"].as_i64().and_then(|v| i32::try_from(v).ok()),
+            Some(-1 | -100 | -101 | libc::ENETDOWN | libc::ENETUNREACH | libc::ENETRESET
+                | libc::ECONNABORTED | libc::ECONNRESET | libc::ETIMEDOUT | libc::EHOSTUNREACH
+                | libc::EPIPE | libc::ENOTCONN | libc::ECONNREFUSED)
+        ),
+        _ => false,
+    }
+}
+
 pub struct Session {
     account: Option<farloom_controller::AccountGrant>,
     controller: Controller,
     viewer_path: PathBuf,
+    x11_parent: Option<NonZeroU32>,
     viewer: Option<Viewer>,
     record: Option<Value>,
     request: Option<RequestIdentity>,
@@ -47,6 +75,7 @@ pub struct Session {
     controls: controls::Controls,
     automatic: auto_bitrate::Automatic,
     software_override: bool,
+    recovery: Option<Recovery>,
 }
 impl Session {
     pub fn new(config_root: PathBuf, viewer_path: PathBuf) -> Result<Self, String> {
@@ -54,6 +83,7 @@ impl Session {
             account: None,
             controller: Controller::new(config_root)?,
             viewer_path,
+            x11_parent: None,
             viewer: None,
             record: None,
             request: None,
@@ -79,7 +109,11 @@ impl Session {
             controls: controls::Controls::new(),
             automatic: auto_bitrate::Automatic::new(),
             software_override: false,
+            recovery: None,
         })
+    }
+    pub fn set_x11_parent(&mut self, parent: NonZeroU32) {
+        self.x11_parent = Some(parent);
     }
     fn next_request(&mut self, new_consent: bool) -> RequestIdentity {
         self.generation += 1;
@@ -95,7 +129,8 @@ impl Session {
         request
     }
     pub fn busy(&self) -> bool {
-        self.controller.snapshot()["busy"] == true
+        self.recovery.is_some()
+            || self.controller.snapshot()["busy"] == true
             || self.viewer.as_ref().is_some_and(Viewer::active)
             || self.confirm_resume
             || self.exit_requested
@@ -115,7 +150,7 @@ impl Session {
         self.record.as_ref()
     }
     pub(crate) fn diagnostic_snapshot(&self) -> Value {
-        let phase = if self.failed {"failed"} else if self.stopping {"stopping"}
+        let phase = if self.failed {"failed"} else if self.recovery.is_some() {"recovering"} else if self.stopping {"stopping"}
             else if self.rendered {"streaming"} else if self.busy() {"connecting"} else {"idle"};
         json!({"session_id":self.request.as_ref().filter(|_| self.record.is_some()).map(|r| &r.request_id),"phase":phase,
             "failed":self.failed,"rendered":self.rendered,
@@ -139,8 +174,10 @@ impl Session {
             "features":self.controls.features(), "tuning":self.controls.tuning(),
             "transport":self.controls.transport(),
             "autoBitrate":self.automatic.snapshot(),
+            "recovering":self.recovery.is_some(),
+            "recoveryAttempts":self.recovery.as_ref().map_or(0, |r| r.attempt),
             "displays":self.controls.displays(), "clipboard":self.controls.clipboard(),
-            "textInput":self.controls.text_input, "embedded":false})
+            "textInput":self.controls.text_input, "embedded":self.x11_parent.is_some()})
     }
     fn begin(&mut self, record: Value, intent: Intent) -> Result<RequestIdentity, String> {
         if self.busy() {
@@ -165,6 +202,7 @@ impl Session {
         self.diagnostic_media = Value::Null;
         self.controls.reset();
         self.automatic.reset();
+        self.recovery = None;
         self.title = "正在核实设备".into();
         self.detail.clear();
         Ok(self.next_request(true))
@@ -294,7 +332,9 @@ impl Session {
         Self::validate_resolution(&record)?;
         let caps = viewer::capabilities(&self.viewer_path)?;
         self.controls.viewer_caps = caps.clone();
-        let request = self.next_request(resume);
+        // A user confirmation advances consent. An automatic resume keeps
+        // the original consent and uses a new operation ID and fresh media keys.
+        let request = self.next_request(resume && self.recovery.is_none());
         let consent = if resume {
             ConnectConsent::Resume {
                 app_id,
@@ -329,6 +369,7 @@ impl Session {
         result
     }
     pub fn cancel(&mut self) -> Result<(), String> {
+        self.recovery = None;
         self.controls.cancel();
         self.automatic.cancel();
         if let Some(grant) = &self.account { grant.revoke(); }
@@ -412,6 +453,7 @@ impl Session {
         Ok(())
     }
     fn fail(&mut self, error: &str) {
+        self.recovery = None;
         self.title = "未完成连接".into();
         self.detail = error.into();
         self.failed = true;
@@ -430,6 +472,48 @@ impl Session {
         self.title = "设备已保存".into();
         self.detail = "可以从设备库发起连接。".into();
     }
+    fn begin_recovery(&mut self) {
+        if self.exit_requested || self.stopping || !self.rendered || !self.account_current() {
+            return;
+        }
+        let now = Instant::now();
+        self.recovery = Some(Recovery {
+            started: now, confirm_after: now, attempt: 0, waiting: true,
+        });
+        self.account.as_ref().unwrap().request_refresh();
+        self.rendered = false;
+        self.controls.cancel();
+        self.automatic.cancel();
+        self.title = "正在恢复远程桌面".into();
+        self.detail = "正在重新确认原连接授权。".into();
+    }
+
+    fn poll_recovery(&mut self) -> bool {
+        let Some(recovery) = self.recovery.as_ref() else { return false };
+        if !self.account_current() || recovery.started.elapsed() >= RECOVERY_LIMIT {
+            let _ = self.cancel();
+            self.fail("原授权已失效或恢复超时，请重新连接。");
+            return true;
+        }
+        if !recovery.waiting || self.viewer.is_some() || self.exit_requested
+            || self.controller.snapshot()["busy"] == true
+            || recovery.confirm_after.elapsed() < Duration::from_millis(BACKOFF_MS[recovery.attempt])
+            || !self.account.as_ref().unwrap().confirmed_since(recovery.confirm_after)
+        {
+            return false;
+        }
+        let recovery = self.recovery.as_mut().unwrap();
+        recovery.attempt += 1;
+        recovery.waiting = false;
+        self.controls.reset();
+        self.automatic.reset();
+        self.diagnostic_media = Value::Null;
+        // connect_account verifies the pinned host, original app ID and name,
+        // and that this desktop is still running before issuing /resume.
+        if let Err(error) = self.launch(true) { self.fail(&error); }
+        true
+    }
+
     pub fn poll(&mut self, still_current: impl Fn(&Value) -> Result<(), String>) -> bool {
         let mut changed = false;
         if self.is_account() && !self.account_current() && self.busy() && !self.stopping {
@@ -450,7 +534,18 @@ impl Session {
                     self.detail = state["detail"].as_str().unwrap_or("").into();
                 }
                 match state["phase"].as_str().unwrap_or("") {
-                    "failed" => self.fail(state["detail"].as_str().unwrap_or("设备认证失败")),
+                    "failed" => {
+                        if let Some(recovery) = self.recovery.as_mut().filter(|r|
+                            state["unreachable"] == true && r.attempt < BACKOFF_MS.len()) {
+                            self.intent = Intent::None;
+                            recovery.confirm_after = Instant::now();
+                            recovery.waiting = true;
+                            self.account.as_ref().unwrap().request_refresh();
+                            self.detail = "等待原设备恢复连接。".into();
+                        } else {
+                            self.fail(state["detail"].as_str().unwrap_or("设备认证失败"));
+                        }
+                    }
                     "cancelled" => {
                         self.intent = Intent::None;
                         self.pin.clear();
@@ -550,7 +645,7 @@ impl Session {
                                         codec: b.codec.clone(),
                                         resume: b.command == "resume",
                                     };
-                                    match Viewer::start(&self.viewer_path, binding, move |pipe| {
+                                    match Viewer::start(&self.viewer_path, binding, self.x11_parent, move |pipe| {
                                         bootstrap.write_to(pipe)
                                     }) {
                                         Ok(viewer) => {
@@ -570,7 +665,7 @@ impl Session {
                 }
             }
         }
-        if let Some(viewer) = &mut self.viewer {
+        if let Some(mut viewer) = self.viewer.take() {
             for event in viewer.poll() {
                 changed = true;
                 match event["event"].as_str().unwrap_or("") {
@@ -585,7 +680,9 @@ impl Session {
                         self.diagnostic_media = sample;
                     }
                     "streaming" | "resumed" => {
+                        if self.stopping || self.is_account() && !self.account_current() { continue; }
                         self.rendered = true;
+                        self.recovery = None;
                         self.title = "已连接远程桌面".into();
                         self.controls.software = event["negotiated"]["hardware_decoder"] != true;
                         self.detail = if self.controls.software { "当前使用软件解码。" } else { "当前使用硬件解码并下载呈现。" }.into();
@@ -597,13 +694,22 @@ impl Session {
                     }
                     "stopping" => {
                         self.controller.cancel();
+                        if media_interrupted(&event) {
+                            self.begin_recovery();
+                        }
                         self.stopping = true;
-                        self.title = "正在结束本地操作".into();
+                        if self.recovery.is_none() { self.title = "正在结束本地操作".into(); }
                     }
                     "failed" => {
                         self.controller.cancel();
-                        self.failed = true;
                         let reason=event["reason"].as_str().filter(|s| s.len() < 512).unwrap_or("远程连接或媒体已中断。");
+                        if self.recovery.as_ref().is_some_and(|r| r.waiting) && media_interrupted(&event)
+                            && event["held"] == 0 && event["resources_released"] == true {
+                            continue;
+                        }
+                        self.recovery = None;
+                        if self.failed { continue; }
+                        self.failed = true;
                         self.detail = match reason {
                             "Video progress timed out" => "远程画面更新超时，请检查网络或被控电脑后重新连接。",
                             "Media connection terminated" => "远程媒体连接已中断，请检查网络并重新连接。",
@@ -614,12 +720,14 @@ impl Session {
                             _ => reason,
                         }.into();
                     }
+                    "disconnected" | "cancelled" => { self.recovery = None; }
                     _ => {}
                 }
                 self.controls.event(&event);
             }
             if let Some(error) = viewer.failure() {
                 self.controller.cancel();
+                self.recovery = None;
                 if !self.failed || self.detail != error {
                     self.failed = true;
                     self.detail = error.into();
@@ -629,7 +737,9 @@ impl Session {
             if !viewer.active() {
                 self.controller.cancel();
                 self.last_exit = viewer.exit().cloned().unwrap_or(Value::Null);
-                self.viewer = None;
+                if self.last_exit["clean"] != true || self.last_exit["code"] != 3 {
+                    self.recovery = None;
+                }
                 self.rendered = false;
                 self.stopping = false;
                 self.exit_requested = false;
@@ -637,15 +747,20 @@ impl Session {
                 self.intent = Intent::None;
                 self.controls.cancel();
                 self.automatic.cancel();
-                self.title = if self.failed {
+                self.title = if self.recovery.is_some() {
+                    "正在恢复远程桌面"
+                } else if self.failed {
                     "远程连接已结束"
                 } else {
                     "已断开本地连接"
                 }
                 .into();
                 changed = true;
+            } else {
+                self.viewer = Some(viewer);
             }
         }
+        changed |= self.poll_recovery();
         changed |= self.poll_controls();
         changed |= self.controls.poll_transport();
         changed |= self.poll_auto_bitrate();

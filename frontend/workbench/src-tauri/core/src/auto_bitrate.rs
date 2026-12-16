@@ -1,9 +1,10 @@
-//! Normal-session adaptive bitrate. Pressure is a settled FEC subset/ACK signal,
-//! never global loss, decoder FPS or measured available capacity.
+//! Normal-session adaptive bitrate. Bound video traffic against the configured
+//! budget independently of FEC/ACK pressure. Neither measures path capacity.
 use super::Session;
 use serde_json::{json, Value};
 use std::io::Write;
-use std::{sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use std::net::{IpAddr, SocketAddr};
+use std::{sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}, time::Instant};
 
 fn counter(v: &Value) -> Option<u64> { v.as_str()?.parse().ok() }
 fn monotonic_us() -> u64 {
@@ -30,25 +31,87 @@ impl Host {
 struct Pending { stream: String, epoch: u64, before_revision: u64, target: u64, command: Option<u64>, at: u64 }
 #[derive(Clone, Copy)]
 enum HealthStart { NextQuery(Option<u64>), After(u64) }
+
+// The controller pins the viewer to the selected numeric endpoint. Only retain
+// the base IP + UDP header length. Tunnel and link-layer costs are unknown.
+fn datagram_headers(address: &str) -> Option<u64> {
+    let ip = address.parse::<IpAddr>().ok().or_else(|| address.parse::<SocketAddr>().ok().map(|a| a.ip()))?;
+    Some(if ip.is_ipv4() { 20 + 8 } else { 40 + 8 })
+}
+
+#[derive(Default)]
+struct VideoBudget {
+    headers: Option<u64>,
+    rates: [u64; 3],
+}
+impl VideoBudget {
+    fn reset(&mut self) { self.rates = [0; 3]; }
+
+    fn received_ip_bps(&self, video: &Value, duration: u64) -> Option<u64> {
+        // V1 counts copied UDP payload, including encrypted headers, padding,
+        // parity and late/duplicate packets. Never add settled parity again.
+        if video["receive_scope"] != "socket_copied_udp_payload_including_rejected_and_duplicate" {
+            return None;
+        }
+        let interval = &video["interval"];
+        let packets = counter(&interval["received_datagrams"])?;
+        let bytes = counter(&interval["received_socket_bytes"])?;
+        if packets == 0 || bytes == 0 { return None; }
+        bytes.checked_add(packets.checked_mul(self.headers?)?)?.checked_mul(8_000_000)?.checked_div(duration)
+    }
+
+    fn median(&self) -> Option<u64> {
+        let mut rates = self.rates;
+        rates.sort_unstable();
+        (rates[0] > 0).then_some(rates[1])
+    }
+
+    fn video_limit(total: u64) -> u64 {
+        // Match the desktop stereo request in RtspConnection.c and Sunshine's
+        // RTSP audio allowance. This is a reserve, not measured audio traffic.
+        // Start from the user's total, never the already-adjusted host ceiling.
+        let audio: u64 = if total >= 15_000_000 { 512_000 } else { 192_000 };
+        total - audio.min(total / 5)
+    }
+
+    fn observe(&mut self, video: &Value, duration: u64, total: u64, current: u64) -> Option<u64> {
+        self.rates.rotate_left(1);
+        self.rates[2] = self.received_ip_bps(video, duration).unwrap_or(0);
+        let usage = self.median()?;
+        // Scale only the confirmed encoder target by the observed budget
+        // ratio. A low receive rate never authorizes an increase on its own.
+        Self::video_limit(total).checked_mul(current)?.checked_div(usage)
+    }
+
+    fn correction(target: u64, current: u64, floor: u64) -> Option<u64> {
+        // Do not send an IDR for sub-percent rounding noise. Limit an
+        // accounting-only correction to the ordinary 15% pressure step.
+        (current > floor && target < current - current / 100)
+            .then(|| target.max(current * 85 / 100).max(floor))
+    }
+}
+
 pub(super) struct Policy {
     enabled: bool, floor: u64, saved_ceiling: u64, host: Option<Host>, pending: Option<Pending>,
     phase: &'static str, message: String, feedback_ok: bool, pressure: u32, healthy_us: u64, covered_end: Option<u64>,
     cooldown_until: u64, feedback_epoch: String, sequence: Option<u64>, rtt_sequence: Option<u64>, rtt_baseline: Option<f64>,
     manual_target: Option<u64>,
     host_at: u64,
+    budget: VideoBudget,
     recovery_qualified: bool, health_start: Option<HealthStart>,
 }
 impl Policy {
     fn new() -> Self { Self {enabled:false,floor:4_000_000,saved_ceiling:20_000_000,host:None,pending:None,
         phase:"discovering",message:"正在读取主机码率能力".into(),feedback_ok:false,pressure:0,healthy_us:0,covered_end:None,
         cooldown_until:0,feedback_epoch:String::new(),sequence:None,rtt_sequence:None,rtt_baseline:None,manual_target:None,host_at:0,
-        recovery_qualified:false,health_start:None} }
+        budget:VideoBudget::default(),recovery_qualified:false,health_start:None} }
     fn configure(&mut self, quality: &Value) {
         self.enabled=quality["auto_bitrate"].as_bool().unwrap_or(false);
         self.saved_ceiling=quality["bitrate_kbps"].as_u64().unwrap_or(20000)*1000;
         self.floor=quality["auto_bitrate_floor_kbps"].as_u64().unwrap_or(4000).max(1)*1000;
     }
     fn mode(&mut self, enabled: bool, now: u64) {
+        self.budget.reset();
         self.enabled=enabled;self.pressure=0;self.healthy_us=0;self.covered_end=None;self.cooldown_until=now+3000;
         self.recovery_qualified=false;self.health_start=None;
         // Disabling stops decisions and retains the current applied target. Manual
@@ -58,6 +121,10 @@ impl Policy {
     }
     fn host(&mut self, value: &Value, now: u64) {
         let Some(next)=Host::parse(value) else { self.unavailable("主机码率确认暂不可用");return; };
+        if self.host.as_ref().is_some_and(|old| old.stream!=next.stream || old.epoch!=next.epoch ||
+            old.applied!=next.applied || old.actual!=next.actual || old.revision!=next.revision) {
+            self.budget.reset();
+        }
         if self.host.as_ref().is_some_and(|old|old.stream!=next.stream || old.epoch!=next.epoch) {
             self.pending=None;self.pressure=0;self.healthy_us=0;self.covered_end=None;self.cooldown_until=now+3000;
             self.sequence=None;self.rtt_sequence=None;self.rtt_baseline=None;
@@ -80,6 +147,7 @@ impl Policy {
         self.host_at=now;
     }
     fn unavailable(&mut self, message: &str) {
+        self.budget.reset();
         self.phase="unavailable";self.message=message.into();self.feedback_ok=false;
         self.pressure=0;self.healthy_us=0;self.covered_end=None;
         self.recovery_qualified=false;self.health_start=None;
@@ -125,6 +193,7 @@ impl Policy {
         }
         let Some(epoch)=f["counter_epoch"].as_str() else {return None;};
         if epoch!=self.feedback_epoch {
+            self.budget.reset();
             self.feedback_epoch=epoch.into();self.sequence=None;self.rtt_sequence=None;self.rtt_baseline=None;
             self.pressure=0;self.healthy_us=0;self.covered_end=None;
             self.recovery_qualified=false;self.health_start=None;
@@ -176,6 +245,7 @@ impl Policy {
         };
         if end.saturating_sub(start)!=duration {self.unavailable("等待新的网络采样窗口");return None;}
         if self.covered_end!=Some(start) {
+            self.budget.reset();
             if self.covered_end.is_some() {self.recovery_qualified=false;}
             self.pressure=0;self.healthy_us=0;
         }
@@ -186,8 +256,14 @@ impl Policy {
         if new_health {self.health_start=None;}
         let interval=&v["interval"];
         let (Some(expected),Some(missing),Some(unrecovered))=(counter(&interval["settled_expected_data"]),
-            counter(&interval["settled_missing_original_data"]),counter(&interval["settled_unrecovered_data"])) else{return None;};
-        if expected<32 {self.recovery_qualified=false;self.healthy_us=0;self.pressure=0;self.message="自动码率 · 等待足够网络样本".into();return None;}
+            counter(&interval["settled_missing_original_data"]),counter(&interval["settled_unrecovered_data"])) else{self.budget.reset();return None;};
+        if expected<32 {self.budget.reset();self.recovery_qualified=false;self.healthy_us=0;self.pressure=0;self.message="自动码率 · 等待足够网络样本".into();return None;}
+        let budget_target = if new_health && h.state=="applied" && h.command==h.applied {
+            self.budget.observe(v, duration, self.saved_ceiling, current)
+        } else {
+            self.budget.reset();
+            None
+        };
         let subset_missing=missing as f64/expected as f64;
         let pressured=subset_missing>=0.02 || unrecovered>0 || rtt_pressure;
         self.pressure=if pressured{self.pressure+1}else{0};
@@ -205,10 +281,18 @@ impl Policy {
             let factor=if subset_missing>=0.10{75}else{85};
             return self.queue((current*factor/100).max(floor),now,"网络持续受压，正在降低码率");
         }
+        if let Some(target) = budget_target.and_then(|t| VideoBudget::correction(t,current,floor)) {
+            self.recovery_qualified=false;
+            return self.queue(target,now,"视频传输超出预算，正在降低码率");
+        }
+        let recovery_ceiling = ceiling.min(budget_target.unwrap_or(ceiling));
         let recovery_wait=if self.recovery_qualified {3_000_000} else {10_000_000};
-        if self.healthy_us>=recovery_wait && current<ceiling {
+        // Avoid repeated encoder resets for tiny fluctuations at the budget
+        // boundary. Still allow a final step all the way to the host ceiling.
+        if self.healthy_us>=recovery_wait && current<recovery_ceiling &&
+            (recovery_ceiling==ceiling || recovery_ceiling-current>=current/100) {
             // A conservative trial, not a bandwidth-capacity estimate.
-            let request=self.queue((current+(current/20).clamp(100_000,1_000_000)).min(ceiling),now,"网络稳定，正在小步恢复画质");
+            let request=self.queue((current+(current/20).clamp(100_000,1_000_000)).min(recovery_ceiling),now,"网络稳定，正在小步恢复画质");
             if request.is_some() {self.recovery_qualified=true;}
             return request;
         }
@@ -227,16 +311,26 @@ impl Policy {
 
 pub(super) struct Automatic {
     policy: Policy, job: Option<JoinHandle<Result<Value,String>>>, cancel:Arc<AtomicBool>,
+    embedded_auto: bool,
     origin:Instant, next_read:u64, unsupported:bool, trace:bool,
     job_cancel:Arc<AtomicBool>, job_status:bool, deferred:Option<Value>,
     channel:Arc<Mutex<Option<farloom_controller::FileChannel>>>,
 }
 impl Automatic {
     pub fn new()->Self {Self {policy:Policy::new(),job:None,cancel:Arc::new(AtomicBool::new(false)),origin:Instant::now(),next_read:0,unsupported:false,
+        embedded_auto:std::env::var_os("FARLOOM_GTWALL_AUTO_BITRATE").is_some_and(|s|s=="1"),
         job_cancel:Arc::new(AtomicBool::new(false)),job_status:false,deferred:None,
         channel:Arc::new(Mutex::new(None)),
         trace:std::env::var_os("FARLOOM_BITRATE_TRACE").is_some_and(|s|s=="1")}}
     pub fn configure(&mut self,quality:&Value){self.policy.configure(quality);}
+    fn apply_embedded_preference(&mut self, embedded_account: bool) {
+        // GTWall's assistance form has no quality control. Consume an explicit
+        // process opt-in at first render only. Never overwrite a later manual
+        // selection, the saved profile, or the standalone Workbench setting.
+        if std::mem::take(&mut self.embedded_auto) && embedded_account {
+            self.policy.enabled = true;
+        }
+    }
     pub fn snapshot(&self)->Value{
         let mut s=self.policy.snapshot();
         if self.now().saturating_sub(self.policy.host_at)>3000 {
@@ -269,6 +363,11 @@ impl Automatic {
         value["observed_us"]=monotonic_us().to_string().into();
         value["recovery_qualified"]=self.policy.recovery_qualified.into();
         value["healthy_coverage_us"]=self.policy.healthy_us.to_string().into();
+        value["video_budget"]=json!({"configured_bps":self.policy.saved_ceiling,
+            "video_ip_limit_bps":VideoBudget::video_limit(self.policy.saved_ceiling),
+            "udp_ip_header_bytes":self.policy.budget.headers,
+            "received_video_ip_median_bps":self.policy.budget.median(),
+            "video_sequence":self.policy.sequence.map(|n|n.to_string())});
         let _=writeln!(std::io::stderr().lock(),"FARLOOM_BITRATE_STATE {}",value);
     }}
     fn spawn(&mut self,channel:farloom_controller::FileChannel,body:Value)->Result<(),String>{
@@ -335,6 +434,11 @@ impl Session {
         if self.stopping || self.failed {self.automatic.cancel();return false;}
         if !self.rendered {return false;}
         if self.automatic.cancel.load(Ordering::Acquire) {return false;}
+        let embedded_account = self.x11_parent.is_some() && self.is_account();
+        self.automatic.apply_embedded_preference(embedded_account);
+        if self.automatic.policy.budget.headers.is_none() {
+            self.automatic.policy.budget.headers=self.record().and_then(|r|r["address"].as_str()).and_then(datagram_headers);
+        }
         let now=self.automatic.now();let mut changed=false;
         if self.automatic.job.as_ref().is_some_and(|j|j.is_finished()) {
             let preempted_status=self.automatic.job_status && self.automatic.job_cancel.load(Ordering::Acquire);
@@ -375,6 +479,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     fn host(bps:u64,command:u64,revision:u64)->Value {json!({"version":1,"control_version":1,"kind":"encoder_applied","stream_epoch":"normal-session",
         "encoder_epoch":"1","revision":revision.to_string(),"command":command.to_string(),"applied_command":command.to_string(),
         "state":"applied","actual_known":true,"actual_bps":bps,"ceiling_bps":20_000_000})}
@@ -416,9 +521,52 @@ mod tests {
         assert_eq!(p.healthy_us,3_000_000);
     }
     #[test]
+    fn recorded_embedded_opt_in_yields_to_manual_selection() {
+        let rows:Value=serde_json::from_str(include_str!("../tests/auto-pressure-05.json")).unwrap();
+        let mut a=Automatic::new();
+        a.configure(&json!({"auto_bitrate":false,"bitrate_kbps":20000}));
+        a.embedded_auto=true;
+        a.apply_embedded_preference(true);
+        assert_eq!(a.policy.snapshot()["requested"],true);
+        let mut h=host(14_988_000,0,2);
+        h["ceiling_bps"]=14_988_000.into();
+        a.policy.host(&h,0);
+        assert!(a.policy.observe(&rows[0]["snapshot"],0).is_none());
+        a.policy.mode(false,1000);
+        a.apply_embedded_preference(true);
+        assert_eq!(a.policy.snapshot()["requested"],false);
+        a.policy.host(&h,5000);
+        assert!(a.policy.observe(&rows[2]["snapshot"],5000).is_none());
+        a.policy.manual_target=Some(14_988_000*80/100);
+        let request=a.policy.observe(&rows[2]["snapshot"],5001).unwrap();
+        assert_eq!(request["target_bps"],11_990_400);
+        assert_eq!(a.policy.snapshot()["appliedKbps"],14988.0);
+    }
+    #[test]
+    fn recorded_video_budget_counts_received_parity_only_once() {
+        let rows:Value=serde_json::from_str(include_str!("../tests/auto-pressure-05.json")).unwrap();
+        // The fixture contains transport observations only. Evaluate the
+        // accounting independently of the emergency ACK on the third record.
+        let mut budget=VideoBudget {headers:Some(28), ..Default::default()};
+        let mut targets=rows.as_array().unwrap().iter().take(3).map(|row| {
+            let v=&row["snapshot"]["feedback"]["video"];
+            budget.observe(v,counter(&v["window_duration_us"]).unwrap(),20_000_000,14_988_000)
+        });
+        assert_eq!(targets.next(),Some(None));
+        assert_eq!(targets.next(),Some(None));
+        // Median is window 18: 2,491,840 payload bytes in 2,396 datagrams,
+        // with 420 expected parity packets over 1,000,330 us. IPv4 accounting.
+        let target=targets.next().unwrap().unwrap();
+        assert_eq!(VideoBudget::correction(target,14_988_000,4_000_000),Some(14_272_702));
+        assert_eq!(budget.median(),Some(20_464_670));
+        budget.reset();
+        assert_eq!(budget.median(),None);
+    }
+    #[test]
     fn recorded_bandwidth_drop_reacts_to_current_ack_before_waiting_for_fec_loss(){
         let rows:Value=serde_json::from_str(include_str!("../tests/auto-pressure-05.json")).unwrap();
         let mut p=Policy::new();p.configure(&json!({"auto_bitrate":true,"bitrate_kbps":20000,"auto_bitrate_floor_kbps":4000}));
+        p.budget.headers=Some(28);
         let mut h=host(14_988_000,0,2);h["ceiling_bps"]=14_988_000.into();
         p.host(&h,0);
         assert!(p.observe(&rows[0]["snapshot"],0).is_none());
@@ -434,6 +582,7 @@ mod tests {
         let mut applied=host(7_494_000,1,4);applied["ceiling_bps"]=14_988_000.into();
         p.accept_reply(&json!({"ok":true,"queued_command":"1","snapshot":applied}),3100);
         assert!(p.pending.is_none());assert_eq!(p.snapshot()["appliedKbps"],7494.0);
+        assert_eq!(p.budget.rates,[0;3]);
         // Existing cooldown is retained, even if an old pressure window arrives.
         assert!(p.observe(&rows[4]["snapshot"],4000).is_none());
         p.mode(false,4100);assert!(p.observe(&rows[5]["snapshot"],4200).is_none());
@@ -482,6 +631,7 @@ mod tests {
             let samples=trial["healthy"].as_array().unwrap();
             let origin=counter(&samples[0]["observed_us"]).unwrap();
             let mut p=Policy::new();p.configure(&json!({"auto_bitrate":true,"bitrate_kbps":20000,"auto_bitrate_floor_kbps":4000}));
+            p.budget.headers=Some(28);
             let mut current=4_000_000;let mut command=0;let mut revision=2;let mut first_at=0;let mut second_at=0;
             let mut first_coverage=0;let mut following_coverage=0;
             for f in samples {

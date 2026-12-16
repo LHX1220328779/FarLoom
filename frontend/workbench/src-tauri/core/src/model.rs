@@ -169,6 +169,7 @@ pub fn quality(settings: &Value) -> Value {
         .map(|v| integer(v, 1, rate).unwrap())
         .unwrap_or(4000.min(rate));
     json!({"width":settings["width"],"height":settings["height"],"fps":settings["fps"],"bitrateKbps":settings["bitrate_kbps"],
+        "codec":settings["codec"],
         "hostAudio":settings["audio_on_host"],"autoBitrate":settings["auto_bitrate"].as_bool().unwrap_or(false),
         "autoBitrateFloorKbps":floor})
 }
@@ -178,7 +179,7 @@ const RESOLUTIONS: [(i64, i64, &str); 3] = [
     (3840, 2160, "4K"),
 ];
 const FPS: [i64; 4] = [30, 60, 90, 120];
-const RATES: [i64; 9] = [4000, 6000, 10000, 15000, 20000, 30000, 40000, 60000, 80000];
+const RATES: [i64; 10] = [4000, 6000, 10000, 15000, 20000, 30000, 40000, 60000, 80000, 100000];
 pub fn choices(settings: &Value) -> Value {
     let resolutions: Vec<Value> = RESOLUTIONS
         .iter()
@@ -202,6 +203,7 @@ pub fn apply(saved: &Value, draft: &Value) -> Result<Value, String> {
             "height",
             "fps",
             "bitrateKbps",
+            "codec",
             "hostAudio",
             "autoBitrate",
             "autoBitrateFloorKbps",
@@ -225,6 +227,12 @@ pub fn apply(saved: &Value, draft: &Value) -> Result<Value, String> {
         return Err("画质开关无效".into());
     }
     let mut next = saved.clone();
+    if let Some(codec) = draft.get("codec") {
+        if !matches!(codec.as_str(), Some("auto" | "H.264" | "HEVC")) {
+            return Err("当前查看器支持 H.264 和 HEVC，请重新选择编码格式。".into());
+        }
+        next["codec"] = codec.clone();
+    }
     for (key, value) in [
         ("width", w),
         ("height", h),

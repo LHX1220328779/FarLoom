@@ -1,0 +1,51 @@
+diff --git a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+--- a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
++++ b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+@@ -1521,1 +1521,26 @@
+-        return enable_evdev_code(device, EV_ABS, ABS_Y, "absolute mouse axis", &y);
++        if (const auto status = enable_evdev_code(device, EV_ABS, ABS_Y, "absolute mouse axis", &y); !status.ok()) {
++          return status;
++        }
++
++        // Absolute motion and wheel events share one uinput node so the desktop
++        // receives both from the pointer that most recently moved.
++        if (const auto status = enable_evdev_type(device, EV_REL, "absolute pointer scroll events"); !status.ok()) {
++          return status;
++        }
++        if (const auto status = enable_evdev_code(device, EV_REL, REL_WHEEL, "vertical scroll"); !status.ok()) {
++          return status;
++        }
++#if defined(REL_WHEEL_HI_RES)
++        if (const auto status = enable_evdev_code(device, EV_REL, REL_WHEEL_HI_RES, "high-resolution vertical scroll"); !status.ok()) {
++          return status;
++        }
++#endif
++        if (const auto status = enable_evdev_code(device, EV_REL, REL_HWHEEL, "horizontal scroll"); !status.ok()) {
++          return status;
++        }
++#if defined(REL_HWHEEL_HI_RES)
++        if (const auto status = enable_evdev_code(device, EV_REL, REL_HWHEEL_HI_RES, "high-resolution horizontal scroll"); !status.ok()) {
++          return status;
++        }
++#endif
++        return OperationStatus::success();
+@@ -2220,15 +2245,15 @@ namespace lvh::detail {
+-        auto &relative = device(UinputMouseDeviceKind::relative);
++        auto &target = device(last_motion_device_);
+         const auto converted = accumulated_legacy_scroll(remainder, distance);
+         if (converted.detents != 0) {
+-          if (const auto status = relative.emit(EV_REL, legacy_code, converted.detents); !status.ok()) {
++          if (const auto status = target.emit(EV_REL, legacy_code, converted.detents); !status.ok()) {
+             return status;
+           }
+         }
+         if (high_resolution_code.has_value()) {
+-          if (const auto status = relative.emit(EV_REL, *high_resolution_code, distance); !status.ok()) {
++          if (const auto status = target.emit(EV_REL, *high_resolution_code, distance); !status.ok()) {
+             return status;
+           }
+         }
+-        if (const auto status = relative.synchronize(); !status.ok()) {
++        if (const auto status = target.synchronize(); !status.ok()) {
+           return status;
+         }

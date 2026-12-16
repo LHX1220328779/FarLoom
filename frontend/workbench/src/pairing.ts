@@ -89,7 +89,7 @@ export function permanentCodeError(password: string): string {
 }
 
 export function currentTemporaryCode(a: Account | undefined, now: number) {
-  return a?.pairingReady && a.deviceRegistered && a.access && a.code && Number.isFinite(a.codeExpiresAt) && a.codeExpiresAt! > now ? a.code : '';
+  return a?.pairingReady && a.deviceRegistered && a.access && a.fresh && a.code && Number.isFinite(a.codeExpiresAt) && a.codeExpiresAt! > now ? a.code : '';
 }
 
 export function connectionMessage(a: Account | undefined): string {

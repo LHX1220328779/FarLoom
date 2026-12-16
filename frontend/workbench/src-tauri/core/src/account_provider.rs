@@ -16,6 +16,7 @@ use std::{
 pub struct ProviderError {
     pub status: u16,
     pub message: String,
+    pub transient: bool,
 }
 impl ProviderError {
     // Fixed classifications only: never send curl's URL-bearing error buffer.
@@ -41,11 +42,13 @@ impl ProviderError {
         Self {
             status: 0,
             message: message.into(),
+            transient: false,
         }
     }
     fn status(status: u16) -> Self {
         Self {
             status,
+            transient: matches!(status, 408 | 429 | 500..=599),
             message: match status {
                 401 => "账号登录或设备身份已失效，请重新登录",
                 403 => "设备、授权码或连接授权不可用",
@@ -200,6 +203,7 @@ impl Provider for HttpsProvider {
             session,
             self.ca.as_deref(),
             cancel,
+            if matches!(route, "grant" | "presence") { 2500 } else { 8000 },
         )?;
         if status != 200 {
             return Err(ProviderError::status(status));
@@ -309,6 +313,7 @@ fn post(
     session: &str,
     ca: Option<&[u8]>,
     cancel: &AtomicBool,
+    timeout_ms: c_long,
 ) -> ProviderResult<(u16, Vec<u8>)> {
     if cancel.load(Ordering::Acquire) {
         return Err(ProviderError::local("账号操作已取消"));
@@ -376,7 +381,7 @@ fn post(
             (32, 6),
             (181, 2),
             (156, 3000),
-            (155, 8000),
+            (155, timeout_ms),
             (43, 0),
             (60, data.len() as c_long),
         ] {
@@ -422,7 +427,7 @@ fn post(
             return Err(ProviderError::local("账号操作已取消；服务端结果需重新确认"));
         }
         if result != 0 {
-            return Err(ProviderError::local(match result {
+            let mut error = ProviderError::local(match result {
                 6 => "无法解析设备服务地址，请检查网络后重新检查服务",
                 7 => "无法连接设备服务，请检查网络后重新检查服务",
                 28 => "设备服务请求超时，请检查网络后重新检查服务",
@@ -430,7 +435,10 @@ fn post(
                 51 | 60 => "设备服务证书验证失败，请检查客户端服务配置",
                 77 => "设备服务 CA 证书无法载入，请检查客户端服务配置",
                 _ => "设备服务 HTTPS 请求未完成，结果未确认，请重新检查服务",
-            }));
+            });
+            // Cancellation, malformed replies and identity errors also have status zero.
+            error.transient = matches!(result, 6 | 7 | 28 | 52 | 55 | 56);
+            return Err(error);
         }
         let mut status: c_long = 0;
         set_ok((api.info)(handle, 0x200002, &mut status))?;

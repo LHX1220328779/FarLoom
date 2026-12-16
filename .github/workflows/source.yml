@@ -21,4 +21,4 @@ jobs:
       - name: Test and rebuild
         run: |
           JAVA_HOME="$JAVA_HOME_17_X64" make android-check
-          make test verify-package
+          make check-source

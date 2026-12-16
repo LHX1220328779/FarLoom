@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::{
     fs::File,
     io::{self, Read, Write},
+    num::NonZeroU32,
     os::{
         fd::AsRawFd,
         unix::{
@@ -121,7 +122,7 @@ fn nonblocking(fd: i32) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn(path: &Path, resume: Option<bool>) -> Result<Child, String> {
+fn spawn(path: &Path, resume: Option<bool>, x11_parent: Option<NonZeroU32>) -> Result<Child, String> {
     let info = std::fs::symlink_metadata(path).map_err(|_| "查看器组件缺失")?;
     if !info.is_file()
         || info.mode() & 0o022 != 0
@@ -139,10 +140,14 @@ fn spawn(path: &Path, resume: Option<bool>) -> Result<Child, String> {
     }
     let parent = std::process::id();
     let mut command = Command::new(path);
+    command.env_remove("FARLOOM_VIEWER_X11_PARENT");
     if let Some(resume) = resume {
         command
             .arg(if resume { "resume" } else { "start" })
             .arg("--control-stdin");
+        if let Some(surface) = x11_parent {
+            command.env("FARLOOM_VIEWER_X11_PARENT", surface.to_string());
+        }
     } else {
         command.arg("capabilities");
     }
@@ -178,7 +183,7 @@ fn spawn(path: &Path, resume: Option<bool>) -> Result<Child, String> {
 /// Called by the native controller owner at connection time, never by a URL or
 /// renderer-supplied command. It does not initialize the viewer's SDL session.
 pub fn capabilities(path: &Path) -> Result<Value, String> {
-    let mut child = spawn(path, None)?;
+    let mut child = spawn(path, None, None)?;
     drop(child.stdin.take());
     let mut output = child.stdout.take().unwrap();
     let result = (|| {
@@ -300,12 +305,13 @@ impl Viewer {
     pub fn start(
         path: &Path,
         binding: Binding,
+        x11_parent: Option<NonZeroU32>,
         bootstrap: impl FnOnce(&mut PrivateInput) -> Result<(), String>,
     ) -> Result<Self, String> {
         if !binding.valid() {
             return Err("原生会话绑定无效".into());
         }
-        let mut child = spawn(path, Some(binding.resume))?;
+        let mut child = spawn(path, Some(binding.resume), x11_parent)?;
         let pipe = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
         if nonblocking(pipe.as_raw_fd())
@@ -647,7 +653,7 @@ mod tests {
     }
     #[test]
     fn a_real_child_exit_without_terminal_event_is_never_connection_success() {
-        let mut viewer = Viewer::start(Path::new("/usr/bin/true"), binding(), |_| Ok(())).unwrap();
+        let mut viewer = Viewer::start(Path::new("/usr/bin/true"), binding(), None, |_| Ok(())).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while viewer.active() {
             viewer.poll();

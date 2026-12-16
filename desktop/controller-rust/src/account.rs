@@ -39,8 +39,12 @@ pub struct AccountGrant {
     pub(crate) uuid: String,
     pub(crate) cancelled: Arc<AtomicBool>,
     until: Arc<Mutex<Instant>>,
+    refresh: Arc<AtomicBool>,
 }
 impl AccountGrant {
+    // Local authority stays shorter than Sunshine (18 s), directory presence
+    // (20 s) and the directory grant (24 s). Failed calls never extend it.
+    const VALIDITY: Duration = Duration::from_secs(10);
     /// Call only with a host returned by the authenticated directory after its
     /// host reports successful lease installation. This is not an IPC method.
     pub fn new(identity: AccountIdentity, host: &Value) -> Result<Self> {
@@ -70,7 +74,8 @@ impl AccountGrant {
             pem,
             uuid: uuid.into(),
             cancelled: Arc::new(AtomicBool::new(false)),
-            until: Arc::new(Mutex::new(Instant::now() + Duration::from_secs(10))),
+            until: Arc::new(Mutex::new(Instant::now() + Self::VALIDITY)),
+            refresh: Arc::new(AtomicBool::new(false)),
         })
     }
     pub fn current(&self) -> bool {
@@ -81,16 +86,27 @@ impl AccountGrant {
         self.cancelled.store(true, Ordering::Release);
     }
     pub fn renew(&self, host: &Value) -> Result<()> {
-        check(self.current(), "连接授权已过期，需重新发起")?;
+        self.renew_requested_at(host, Instant::now())
+    }
+    pub fn renew_requested_at(&self, host: &Value, requested: Instant) -> Result<()> {
         check(
             host["address"] == self.endpoint.selected
                 && host["uuid"] == self.uuid
                 && host["pem"].as_str().map(str::as_bytes) == Some(self.pem.as_slice()),
             "连接授权主机身份已改变",
         )?;
-        *self.until.lock().map_err(|_| "授权状态不可用")? =
-            Instant::now() + Duration::from_secs(10);
+        let mut until = self.until.lock().map_err(|_| "授权状态不可用")?;
+        let now = Instant::now();
+        check(!self.cancelled.load(Ordering::Acquire) && now < *until
+            && requested <= now && now < requested + Self::VALIDITY,
+            "连接授权已过期，需重新发起")?;
+        *until = requested + Self::VALIDITY;
         Ok(())
+    }
+    pub fn request_refresh(&self) { self.refresh.store(true, Ordering::Release); }
+    pub fn take_refresh_request(&self) -> bool { self.refresh.swap(false, Ordering::AcqRel) }
+    pub fn confirmed_since(&self, at: Instant) -> bool {
+        self.current() && self.deadline() >= at + Self::VALIDITY
     }
     pub fn address(&self) -> &str {
         &self.endpoint.selected

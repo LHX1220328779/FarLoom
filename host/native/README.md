@@ -21,6 +21,18 @@ python3 -I host/native/tests/touch_reset.py
 
 `zz-xtest-horizontal-wheel.patch` 将 X11 后备路径的负水平增量映射到按钮 6，正增量映射到按钮 7，与 evdev 的水平滚轮方向统一。双 NAT 回归在被控 GTK 应用中收到左右两个方向，并在主控读取了对应重绘。 [dev379 证据](../../reports/DESKTOP-351.md#dev379-会话内键鼠)
 
+`zzzzzzzzzzzzzzzzzzzzzzzzzzz-absolute-wheel-device.patch` 修复 Linux uinput 双鼠标设备的设备归属。dev418 固定的 libvirtualhid `53e1a949fc0784af716b782ddfa6c647cafd1f05` 将相对和绝对指针分别创建为两个 evdev 节点，绝对移动已把 `last_motion_device_` 置为 absolute，但滚轮仍固定提交给 relative 节点。G1/G3 记录中 GTK 收到 device 22 的轴、绝对指针来自 device 23，首格漏滚与此路径吻合。补丁给 absolute 节点增加 REL_WHEEL、REL_HWHEEL 及可用的高精度轴码，并将滚轮提交到最近一次移动的节点。按键仍沿原按下设备路由，垂直/水平符号、120 单位遗留刻度累积和高精度原值均保持不变；没有双发、合成额外滚轮事件、改造 XTest 后备或更改输入队列顺序。
+
+`high_resolution_scrolling` 只选择滚轮消息粒度，不能把两个 uinput 节点合并，因此现有配置不能直接规避 device 22/23 的切换。独立 dev418 候选的低成本增量入口如下。它临时补丁化已校验的缓存源码，复制原 96 MiB Ninja 目录后只重编 uinput 后端、其静态库和 Sunshine 链接。脚本无论成功还是失败都会恢复缓存源码；输出仅是独立 `/tmp/farloom-mouse-wheel.*` 目录下的 Sunshine 和构建收据。运行不接触 GPU、网络、桌面或设备。
+
+```bash
+cd /home/lhx/FarLoom
+/usr/bin/python3 -IB farloom-office-preview/host/native/mouse-wheel-build.py \
+  --cache /tmp/farloom-host-build.lfCjVi6a
+```
+
+候选不是已验证的 FarLoom 发布件。实机执行者把这一个 Sunshine 文件复制到全新独立运行时 `app/bin/sunshine`，保留其他原版 runtime 文件与 `manifest.json`，记录实际 SHA-256，再用该隔离 Workbench 进程按 G1/G3 顺序复验首格滚轮、原地单格、绝对移动后单格及点击顺序。不要在共享 `app` 符号链接上部署。候选不合适时只恢复这一个文件的已记录原始 D5 哈希 `96cafb7dcf06fd77e60a5b1d77192f99d70d17830b9740ebbc7d21dddc241dcb`，或直接回收新建的试验目录；不需要改配置或其他组件。
+
 `zzz-environment-order.patch` 将 Linux 的 AMD/RADV 环境设置移到启动阶段：如需清理特权环境，先完成清理，再设置这些选项，最后启动 DRM、EGL 和日志线程。原来的覆盖与追加规则保持不变。应用配置的 `env` 仍支持按配置顺序展开变量，并传给启动的子进程；它不再修改 Sunshine 自身的环境，也不污染后续刷新。
 
 `python3 -I host/native/tests/environment_order.py` 检查启动顺序、并发读取期间是否调用全局 `setenv`、变量展开和实际子进程继承。该检查能稳定检出错误的环境写入，不等同于重现或确认历史启动崩溃的根因。

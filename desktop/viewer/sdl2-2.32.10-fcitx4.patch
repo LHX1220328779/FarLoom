@@ -1,0 +1,149 @@
+--- a/src/core/linux/SDL_fcitx.c
++++ b/src/core/linux/SDL_fcitx.c
+@@ -32,13 +32,21 @@
+ #  include "../../video/x11/SDL_x11video.h"
+ #endif
+ #include "SDL_hints.h"
++#include "SDL_timer.h"
+ 
+-#define FCITX_DBUS_SERVICE "org.freedesktop.portal.Fcitx"
++/* FarLoom modification for the embedded Linux Viewer. Fcitx 4 exposes
++   its configured triggers through CreateICv3 and reports inactive and
++   active separately. Use a single context, never replay a filtered key. */
++#define FCITX4_SERVICE "org.fcitx.Fcitx"
++#define FCITX4_INTERFACE "org.fcitx.Fcitx.InputMethod"
++static SDL_bool native4;
++static Uint32 trigger[2], triggerMods[2], switchCode;
++#define FCITX_DBUS_SERVICE (native4 ? FCITX4_SERVICE : "org.freedesktop.portal.Fcitx")
+ 
+ #define FCITX_IM_DBUS_PATH "/org/freedesktop/portal/inputmethod"
+ 
+ #define FCITX_IM_DBUS_INTERFACE "org.fcitx.Fcitx.InputMethod1"
+-#define FCITX_IC_DBUS_INTERFACE "org.fcitx.Fcitx.InputContext1"
++#define FCITX_IC_DBUS_INTERFACE (native4 ? "org.fcitx.Fcitx.InputContext" : "org.fcitx.Fcitx.InputContext1")
+ 
+ #define DBUS_TIMEOUT 500
+ 
+@@ -270,7 +278,33 @@
+         caps |= (1 << 4); /* Formatted Preedit Flag */
+     }
+ 
+-    SDL_DBus_CallVoidMethod(FCITX_DBUS_SERVICE, client->ic_path, FCITX_IC_DBUS_INTERFACE, "SetCapability", DBUS_TYPE_UINT64, &caps, DBUS_TYPE_INVALID);
++    if (native4) {
++        Uint32 flags = (Uint32)caps;
++        SDL_DBus_CallVoidMethod(FCITX_DBUS_SERVICE, client->ic_path, FCITX_IC_DBUS_INTERFACE, "SetCapacity", DBUS_TYPE_UINT32, &flags, DBUS_TYPE_INVALID);
++    } else {
++        SDL_DBus_CallVoidMethod(FCITX_DBUS_SERVICE, client->ic_path, FCITX_IC_DBUS_INTERFACE, "SetCapability", DBUS_TYPE_UINT64, &caps, DBUS_TYPE_INVALID);
++    }
++}
++
++static SDL_bool Fcitx4Create(const char *appname, char **ic_path)
++{
++    const char *service = FCITX4_SERVICE;
++    dbus_bool_t running = 0, enabled = 0;
++    Sint32 pid = getpid(), id = -1;
++    char path[64];
++    if (!SDL_getenv("FARLOOM_VIEWER_X11_PARENT") || !appname ||
++        !SDL_DBus_CallMethod(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS, DBUS_INTERFACE_DBUS, "NameHasOwner",
++            DBUS_TYPE_STRING, &service, DBUS_TYPE_INVALID, DBUS_TYPE_BOOLEAN, &running, DBUS_TYPE_INVALID) || !running ||
++        !SDL_DBus_CallMethod(service, "/inputmethod", FCITX4_INTERFACE, "CreateICv3",
++            DBUS_TYPE_STRING, &appname, DBUS_TYPE_INT32, &pid, DBUS_TYPE_INVALID,
++            DBUS_TYPE_INT32, &id, DBUS_TYPE_BOOLEAN, &enabled,
++            DBUS_TYPE_UINT32, &trigger[0], DBUS_TYPE_UINT32, &triggerMods[0],
++            DBUS_TYPE_UINT32, &trigger[1], DBUS_TYPE_UINT32, &triggerMods[1], DBUS_TYPE_INVALID) || id < 0) {
++        return SDL_FALSE;
++    }
++    SDL_snprintf(path, sizeof(path), "/inputcontext_%d", id);
++    *ic_path = SDL_strdup(path);
++    return *ic_path ? SDL_TRUE : SDL_FALSE;
+ }
+ 
+ static SDL_bool FcitxCreateInputContext(SDL_DBusContext *dbus, const char *appname, char **ic_path)
+@@ -293,7 +327,8 @@
+             reply = dbus->connection_send_with_reply_and_block(dbus->session_conn, msg, 300, NULL);
+             if (reply) {
+                 if (dbus->message_get_args(reply, NULL, DBUS_TYPE_OBJECT_PATH, ic_path, DBUS_TYPE_INVALID)) {
+-                    retval = SDL_TRUE;
++                    *ic_path = SDL_strdup(*ic_path);
++                    retval = *ic_path ? SDL_TRUE : SDL_FALSE;
+                 }
+                 dbus->message_unref(reply);
+             }
+@@ -310,19 +345,20 @@
+     SDL_DBusContext *dbus = client->dbus;
+ 
+     /* SDL_DBus_CallMethod cannot handle a(ss) type, call dbus function directly */
+-    if (!FcitxCreateInputContext(dbus, appname, &ic_path)) {
++    native4 = Fcitx4Create(appname, &ic_path);
++    if (!native4 && !FcitxCreateInputContext(dbus, appname, &ic_path)) {
+         ic_path = NULL; /* just in case. */
+     }
+ 
+     SDL_free(appname);
+ 
+     if (ic_path) {
++        char match[512];
+         SDL_free(client->ic_path);
+-        client->ic_path = SDL_strdup(ic_path);
+-
+-        dbus->bus_add_match(dbus->session_conn,
+-                            "type='signal', interface='org.fcitx.Fcitx.InputContext1'",
+-                            NULL);
++        client->ic_path = ic_path;
++        SDL_snprintf(match, sizeof(match), "type='signal',sender='%s',path='%s',interface='%s'",
++                     FCITX_DBUS_SERVICE, ic_path, FCITX_IC_DBUS_INTERFACE);
++        dbus->bus_add_match(dbus->session_conn, match, NULL);
+         dbus->connection_add_filter(dbus->session_conn,
+                                     &DBus_MessageFilter, dbus,
+                                     NULL);
+@@ -400,6 +436,7 @@
+ 
+ void SDL_Fcitx_Reset(void)
+ {
++    switchCode = 0;
+     FcitxClientICCallMethod(&fcitx_client, "Reset");
+ }
+ 
+@@ -414,6 +451,42 @@
+         return SDL_FALSE;
+     }
+ 
++    if (native4) {
++        Sint32 current = 0, release = (Sint32)is_release, result = 0;
++        int i;
++        if (switchCode && keycode == switchCode) {
++            if (release) switchCode = 0;
++            return SDL_TRUE;
++        }
++        if (SDL_DBus_CallMethod(FCITX4_SERVICE, "/inputmethod", FCITX4_INTERFACE, "GetCurrentState",
++                                DBUS_TYPE_INVALID, DBUS_TYPE_INT32, &current, DBUS_TYPE_INVALID)) {
++            for (i = 0; i < 2; ++i) {
++                /* Ignore Lock/NumLock only. Leave modified and layout-specific
++                   combinations to the user's native input method. */
++                if (!release && keycode && trigger[i] == ' ' && keysym == trigger[i] &&
++                    (mod_state & ~18u) == triggerMods[i]) {
++                    switchCode = keycode;
++                    FcitxClientICCallMethod(&fcitx_client, current == 2 ? "CloseIC" : "EnableIC");
++                    return SDL_TRUE;
++                }
++            }
++            /* Inactive Sogou can still consume plain letters as preedit.
++               Preserve the original SDL lookup for printable text. */
++            if (current == 1 && keysym >= 32 && keysym < 127 && !(mod_state & ~19u)) {
++                return SDL_FALSE;
++            }
++        }
++        event_time = SDL_GetTicks();
++        if (SDL_DBus_CallMethod(FCITX4_SERVICE, fcitx_client.ic_path, FCITX_IC_DBUS_INTERFACE, "ProcessKeyEvent",
++                  DBUS_TYPE_UINT32, &keysym, DBUS_TYPE_UINT32, &keycode, DBUS_TYPE_UINT32, &mod_state,
++                  DBUS_TYPE_INT32, &release, DBUS_TYPE_UINT32, &event_time, DBUS_TYPE_INVALID,
++                  DBUS_TYPE_INT32, &result, DBUS_TYPE_INVALID) && result > 0 && !release) {
++            SDL_Fcitx_UpdateTextRect(NULL);
++            return SDL_TRUE;
++        }
++        return SDL_FALSE;
++    }
++
+     if (SDL_DBus_CallMethod(FCITX_DBUS_SERVICE, fcitx_client.ic_path, FCITX_IC_DBUS_INTERFACE, "ProcessKeyEvent",
+                             DBUS_TYPE_UINT32, &keysym, DBUS_TYPE_UINT32, &keycode, DBUS_TYPE_UINT32, &mod_state, DBUS_TYPE_BOOLEAN, &is_release, DBUS_TYPE_UINT32, &event_time, DBUS_TYPE_INVALID,
+                             DBUS_TYPE_BOOLEAN, &handled, DBUS_TYPE_INVALID)) {

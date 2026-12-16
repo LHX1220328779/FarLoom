@@ -1,0 +1,68 @@
+--- a/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
++++ b/third-party/libvirtualhid/src/platform/linux/uhid_backend.cpp
+@@ -13,6 +13,7 @@
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <format>
+@@ -2084,6 +2085,10 @@
+           relative_device_ {relative_file_descriptor},
+           absolute_device_ {absolute_file_descriptor} {}
+ 
++      void set_discrete_wheel(std::unique_ptr<BackendMouse> wheel) {
++        discrete_wheel_ = std::move(wheel);
++      }
++
+       ~UinputMouse() override {
+         static_cast<void>(close());
+       }
+@@ -2113,6 +2118,13 @@
+           case button:
+             return submit_button(event);
+           case vertical_scroll:
++            // GTK may use the first XI2 smooth value solely to establish its baseline.
++            // Send whole vertical detents once as discrete X11 buttons. Keep
++            // fractional streams on uinput until the remainder has cleared.
++            if (discrete_wheel_ && vertical_scroll_remainder_ == 0 &&
++                event.high_resolution_scroll != 0 && event.high_resolution_scroll % mouse_scroll_units_per_detent == 0) {
++              return discrete_wheel_->submit(event);
++            }
+             return submit_vertical_scroll(event.high_resolution_scroll);
+           case horizontal_scroll:
+             return submit_horizontal_scroll(event.high_resolution_scroll);
+@@ -2122,6 +2134,7 @@
+       }
+ 
+       OperationStatus close() override {
++        discrete_wheel_.reset();
+         const auto relative_status = relative_device_.close("relative uinput mouse");
+         const auto absolute_status = absolute_device_.close("absolute uinput mouse");
+         return relative_status.ok() ? absolute_status : relative_status;
+@@ -2135,6 +2148,7 @@
+       }
+ 
+     private:
++      std::unique_ptr<BackendMouse> discrete_wheel_;
+       UinputMouseDevice relative_device_;
+       UinputMouseDevice absolute_device_;
+       UinputMouseDeviceKind last_motion_device_ = UinputMouseDeviceKind::relative;
+@@ -4045,6 +4059,16 @@
+           return {status, nullptr};
+         }
+ 
++#if defined(LIBVIRTUALHID_HAVE_XTEST)
++        const auto session = std::getenv("XDG_SESSION_TYPE");
++        if (capabilities_.supports_xtest_fallback && !std::getenv("WAYLAND_DISPLAY") &&
++            (!session || std::string_view(session) == "x11")) {
++          auto wheel = std::make_unique<XTestMouse>();
++          if (wheel->create().ok()) {
++            mouse->set_discrete_wheel(std::move(wheel));
++          }
++        }
++#endif
+         return {OperationStatus::success(), std::move(mouse)};
+       }
+ 

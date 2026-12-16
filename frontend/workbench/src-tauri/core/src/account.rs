@@ -122,7 +122,7 @@ fn empty(configured: bool, kind: &str) -> Value {
         "servicePhase":if configured{"checking"}else{"unconfigured"},"serviceStage":if configured{"capabilities"}else{"configuration"},"serviceErrorCode":"",
         "phase":if configured{"idle"}else{"unconfigured"},"loginPhase":"idle","loginMessage":if kind=="private"{"私有身份服务；不代表微信登录"}else{"账号服务尚未验证"},
         "id":"","signed":false,"qr":"","working":configured,"connecting":false,"connectionPhase":"idle","target":"",
-        "access":false,"fresh":false,"devices":[],"profiles":{},"assistanceQuality":{"width":1920,"height":1080,"fps":60,"bitrateKbps":20000,"hostAudio":false},
+        "access":false,"fresh":false,"devices":[],"profiles":{},"assistanceQuality":{"width":1920,"height":1080,"fps":60,"bitrateKbps":20000,"hostAudio":false,"codec":"H.264"},
         "permanent":false,"code":"","codeExpiresAt":0,"codeGeneration":"","error":"","completed":"","revision":0})
 }
 impl Account {
@@ -499,11 +499,16 @@ struct Actor {
     login: String,
     login_until: Instant,
     grant: String,
+    // A directory grant has already consumed the one-time code. Only poll
+    // this grant while the host installs the certificate, never redo connect.
+    pending_until: Option<Instant>,
     identity: Option<AccountIdentity>,
     target: String,
     remote: Option<AccountGrant>,
     host_identity: Option<Value>,
     applied: Vec<String>,
+    applied_at: Option<Instant>,
+    stop_pending: bool,
     last: Instant,
     verified: bool,
     pairing_supported: bool,
@@ -528,11 +533,14 @@ impl Actor {
             login: String::new(),
             login_until: Instant::now(),
             grant: String::new(),
+            pending_until: None,
             identity: None,
             target: String::new(),
             remote: None,
             host_identity: None,
             applied: vec![],
+            applied_at: None,
+            stop_pending: false,
             last: Instant::now(),
             verified: false,
             pairing_supported: false,
@@ -654,6 +662,7 @@ impl Actor {
         }
     }
     fn disconnect(&mut self) {
+        self.pending_until = None;
         self.shared.revoke();
         if let Some(remote) = self.remote.take() {
             remote.revoke();
@@ -674,6 +683,7 @@ impl Actor {
             let _ = host.replace(&identity, vec![], Arc::new(AtomicBool::new(false)));
         }
         self.applied.clear();
+        self.applied_at = None;
     }
     fn local_logout(&mut self) {
         self.disconnect();
@@ -714,6 +724,15 @@ impl Actor {
                 self.local_logout();
                 result?;
                 return self.presence(cancel);
+            }
+            "access" if frame["value"] == false => {
+                self.stop_host(cancel)?;
+                // The native host has stopped. Report the change to the directory
+                // when reachable so the operation does not depend on its reply.
+                if self.presence(cancel).is_err() {
+                    self.shared.edit(|s| s["fresh"] = false.into());
+                }
+                return Ok(());
             }
             _ => {}
         }
@@ -770,29 +789,15 @@ impl Actor {
             }
             "refresh" => {}
             "access" => {
-                let value = frame["value"].as_bool().unwrap();
                 require(self.view()["pairingReady"] == true, "设备服务尚不支持免登录配对，请更新服务配置")?;
+                if self.stop_pending { self.presence(cancel)?; }
                 let host = self.host.as_ref().ok_or_else(|| error("本机远控组件不可用"))?;
-                if value {
-                    host.access(true, cancel.clone()).map_err(|e| error(&e))?;
-                    self.check(cancel)?;
-                    require(host.identity().is_some(), "本机远控身份尚未准备好")?;
-                }
-                self.shared.edit(|s| {
-                    s["access"] = value.into();
-                    if !value {
-                        s["code"] = "".into();
-                    }
-                });
-                if !value {
-                    self.clear_host();
-                }
+                host.access(true, cancel.clone()).map_err(|e| error(&e))?;
+                self.check(cancel)?;
+                require(host.identity().is_some(), "本机远控身份尚未准备好")?;
+                self.shared.edit(|s| s["access"] = true.into());
                 self.presence(cancel)?;
-                if value {
-                    self.create_code(cancel)?;
-                } else if let Some(host) = &self.host {
-                    host.access(false, cancel.clone()).map_err(|e| error(&e))?;
-                }
+                self.create_code(cancel)?;
             }
             "code" => {
                 self.presence(cancel)?;
@@ -836,9 +841,10 @@ impl Actor {
                 }
                 self.target = target;
                 self.identity = Some(identity);
+                self.pending_until = Some(Instant::now() + Duration::from_secs(12));
                 self.shared
                     .edit(|s| s["connectionPhase"] = "waiting_host".into());
-                self.renew(cancel)?;
+                self.poll_grant(cancel)?;
             }
             _ => return Err(error("未知账号动作")),
         }
@@ -872,6 +878,7 @@ impl Actor {
             });
             return Err(ProviderError {
                 status: 410,
+                transient: false,
                 message: "登录请求已过期".into(),
             });
         }
@@ -914,7 +921,13 @@ impl Actor {
     }
     fn presence(&mut self, cancel: &Arc<AtomicBool>) -> ProviderResult<()> {
         require(!self.credential.is_empty(), "设备身份尚未准备好")?;
-        let host = if self.view()["access"] == true {
+        // A stopped host may have been offline. Withdraw its old grants before
+        // re-advertising even if a restarted process has the same UUID and PEM.
+        if self.host_lease_expired() { self.stop_host(cancel)?; }
+        if self.stop_pending {
+            self.clear_host();
+        }
+        let host = if !self.stop_pending && self.view()["access"] == true {
             self.host.as_ref().and_then(|h| h.identity())
         } else {
             None
@@ -924,12 +937,19 @@ impl Actor {
             self.host_identity = host.clone();
         }
         for round in 0..2 {
+            let requested = Instant::now();
             let response = self.call(
                 "presence",
                 json!({"host":host,"applied":self.applied}),
                 cancel,
             )?;
             self.check(cancel)?;
+            // A response can arrive after the old Sunshine lease expired.
+            // Do not reinstall that batch, even if the directory is still live.
+            if self.host_lease_expired() {
+                self.stop_host(cancel)?;
+                return Err(error("本机连接授权已到期，已停止远控。请重新开启并授权。"));
+            }
             let devices = response["devices"]
                 .as_array()
                 .filter(|r| r.len() <= 1024)
@@ -972,6 +992,7 @@ impl Actor {
                 certificates.push(pem.to_string());
             }
             require(host.is_some() || ids.is_empty(), "未授权本机收到账号租约")?;
+            if host.is_none() { self.stop_pending = false; }
             if let (Some(h), Some(identity)) = (&self.host, &host) {
                 h.replace(identity, certificates, cancel.clone())
                     .map_err(|e| error(&e))?;
@@ -979,6 +1000,7 @@ impl Actor {
             }
             let changed = self.applied != ids;
             self.applied = ids;
+            self.applied_at = (!self.applied.is_empty()).then_some(requested);
             require(response["permanent"].is_boolean(), "永久授权状态无效")?;
             self.shared.edit(|s|{
                 // Select public fields; provider extras cannot inject secrets into IPC.
@@ -993,15 +1015,47 @@ impl Actor {
         }
         Ok(())
     }
+    fn host_lease_expired(&self) -> bool {
+        self.applied_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(18))
+    }
+    fn stop_host(&mut self, cancel: &Arc<AtomicBool>) -> ProviderResult<()> {
+        self.stop_pending = true;
+        let host = self.host.as_ref().ok_or_else(|| error("本机远控组件不可用"))?;
+        host.access(false, cancel.clone()).map_err(|e| error(&e))?;
+        self.clear_host();
+        self.shared.edit(|s| {
+            s["access"] = false.into();
+            s["code"] = "".into();
+            s["codeGeneration"] = "".into();
+            s["codeExpiresAt"] = 0.into();
+        });
+        Ok(())
+    }
+    fn poll_grant(&mut self, cancel: &Arc<AtomicBool>) -> ProviderResult<()> {
+        match self.renew(cancel) {
+            Err(error) if error.transient && self.shared.current(cancel)
+                && (self.pending_until.is_some_and(|until| Instant::now() < until)
+                    || self.remote.as_ref().is_some_and(AccountGrant::current)) => {
+                self.shared.edit(|s| s["fresh"] = false.into());
+                Ok(())
+            }
+            result => result,
+        }
+    }
     fn renew(&mut self, cancel: &Arc<AtomicBool>) -> ProviderResult<()> {
+        let requested = Instant::now();
+        require(self.pending_until.is_none_or(|until| requested < until),
+                "等待主机确认授权超时，请重新连接")?;
         let response = self.call("grant", json!({"grant":self.grant}), cancel)?;
         self.check(cancel)?;
+        require(self.pending_until.is_none_or(|until| Instant::now() < until),
+                "等待主机确认授权超时，请重新连接")?;
         if response["pending"] == true {
             require(self.remote.is_none(), "主机已撤回应用连接授权")?;
             return Ok(());
         }
         if let Some(remote) = &self.remote {
-            remote.renew(&response["host"]).map_err(|e| error(&e))?;
+            remote.renew_requested_at(&response["host"], requested).map_err(|e| error(&e))?;
             return Ok(());
         }
         let remote = AccountGrant::new(
@@ -1011,6 +1065,7 @@ impl Actor {
             &response["host"],
         )
         .map_err(|e| error(&e))?;
+        remote.renew_requested_at(&response["host"], requested).map_err(|e| error(&e))?;
         let name = response["host"]["name"]
             .as_str()
             .filter(|n| !n.is_empty() && n.len() <= 256 && !n.chars().any(char::is_control))
@@ -1036,6 +1091,7 @@ impl Actor {
             record,
         });
         self.remote = Some(remote);
+        self.pending_until = None;
         self.shared
             .edit(|s| s["connectionPhase"] = "authorized".into());
         Ok(())
@@ -1112,10 +1168,12 @@ impl Actor {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if self.last.elapsed() < Duration::from_secs(3) {
+            let refresh = self.remote.as_ref().is_some_and(AccountGrant::take_refresh_request);
+            let heartbeat = self.last.elapsed() >= Duration::from_secs(3);
+            if !refresh && !heartbeat && self.pending_until.is_none() {
                 continue;
             }
-            self.last = Instant::now();
+            if heartbeat { self.last = Instant::now(); }
             let cancel = self
                 .shared
                 .cancel
@@ -1126,14 +1184,21 @@ impl Actor {
                 continue;
             }
             let result = (|| {
+                // Service the current grant before the unrelated presence call.
+                // Only a positive grant reply can move the local deadline.
+                if !self.grant.is_empty() {
+                    self.poll_grant(&cancel)?;
+                }
+                // Fast admission/recovery checks must not amplify presence traffic.
+                if !heartbeat { return Ok(()); }
                 if !self.login.is_empty() {
                     self.login_poll(&cancel)?;
                 }
                 if !self.credential.is_empty() && !self.initializing {
-                    self.presence(&cancel)?;
-                }
-                if !self.grant.is_empty() {
-                    self.renew(&cancel)?;
+                    if let Err(e) = self.presence(&cancel) {
+                        if !e.transient { return Err(e); }
+                        self.shared.edit(|s| s["fresh"] = false.into());
+                    }
                 }
                 Ok(())
             })();

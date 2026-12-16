@@ -16,6 +16,7 @@
 
 namespace viewer {
 extern volatile sig_atomic_t interrupted;
+class X11Surface;
 class Session {
 public:
     Session(const StartConfig&, PipeReader&, EventWriter&);
@@ -36,7 +37,7 @@ private:
     void statistics(int64_t nowMs,bool final=false);
     void stop(std::string reason, bool failure=false);
     void cleanup();
-    bool present(AVFrame*,uint64_t decodedSequence);
+    bool present(AVFrame*,uint64_t decodedSequence,X11Surface&);
     Viewport viewport() const;
     Json negotiated() const;
     static void wakeForFrame(void*);
@@ -65,6 +66,7 @@ private:
     SDL_Window* window_=nullptr;
     SDL_Renderer* renderer_=nullptr;
     SDL_Texture* texture_=nullptr;
+    bool repaintPending_=false;
     int textureFormat_=AV_PIX_FMT_NONE;
     Uint32 frameReadyEvent_=Uint32(-1), frameReadyWindow_=0;
     std::atomic<bool> frameWakeQueued_{false};
@@ -85,7 +87,16 @@ private:
     uint64_t sequence_=0, renderedFrames_=0, sampleSequence_=0;
     int64_t lastStatsMs_=0, connectedAtMs_=0;
     uint64_t lastRendered_=0, lastDecoded_=0, lastSubmitted_=0, lastSuperseded_=0;
-    struct PresentObservation {uint64_t decodedSequence;int64_t pts,beginUs,endUs;bool redraw;ContentMarker marker;};
+    struct PresentObservation {
+        uint64_t decodedSequence;
+        int64_t pts,beginUs,endUs;
+        bool redraw;
+        ContentMarker marker;
+        DecodeTiming timing;
+        int64_t uploadBeginUs,presentBeginUs;
+    };
+    DecodeTiming currentTiming_{};
+    int64_t uploadBeginUs_=0;
     std::array<PresentObservation,512> presents_{};
     size_t presentCount_=0;
     uint64_t traceOmitted_=0,paintCalls_=0,lastPaintCalls_=0,currentDecodedSequence_=0;

@@ -142,15 +142,21 @@ void Input::setTextMode(bool value) {releaseAll(); textMode_=value; composing_=f
 bool Input::text(std::string_view value) {
     if(!enabled() || !farloom_text::valid(value,4096,false)) return false;
     if(!releaseAll()) return false;
-    // This is a single atomic Unicode protocol packet, never partial chunks.
+    // Queue the whole commit after releases. Moonlight splits it at code point boundaries.
     return sink_.text(value)==0;
 }
 bool Input::position(int x, int y, Viewport v, bool clamp) {
     if (v.w<=0 || v.h<=0) return true;
     if (!clamp && (x<v.x || y<v.y || x>=v.x+v.w || y>=v.y+v.h)) return true;
-    const int sx = std::clamp(int(int64_t(x-v.x)*width_/v.w),0,width_-1);
-    const int sy = std::clamp(int(int64_t(y-v.y)*height_/v.h),0,height_-1);
-    return sink_.position(short(sx),short(sy),short(width_),short(height_)) == 0;
+    // Map the center of the displayed pixel, including when downscaling.
+    const auto axis=[](int pixel,int view,int source) {
+        return short((2LL*std::clamp(pixel,0,view-1)+1)*source/(2LL*view));
+    };
+    // Common-C subtracts one from each reference extent on the wire. Sunshine
+    // divides by that field, multiplies by the full stream size and rounds.
+    // Send the full extent so 1:1 input can reach every pixel, including center.
+    return sink_.position(axis(x-v.x,v.w,width_),axis(y-v.y,v.h,height_),
+                          short(width_+1),short(height_+1)) == 0;
 }
 bool Input::button(const SDL_MouseButtonEvent& e, Viewport v) {
     const int b = e.button==SDL_BUTTON_LEFT ? BUTTON_LEFT : e.button==SDL_BUTTON_MIDDLE ? BUTTON_MIDDLE :

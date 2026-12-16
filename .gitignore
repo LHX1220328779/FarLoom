@@ -2,6 +2,38 @@ __pycache__/
 *.pyc
 /build/
 /dist/
+**/node_modules
+**/node_modules/
+**/target/
+**/dist/
+*.tar.gz
+*.tar.xz
+*.zip
+*.exe
+*.mp4
+*.mkv
+*.webm
+*.pcap
+*.pcapng
+*.sqlite*
+*.log
+*.so
+*.so.*
+*.o
+# Preserved local source, history, dependency caches and raw machine evidence.
+/farloom-office-preview/
+/farloom-dev411-pairing/
+/farloom-session-baseline/
+/farloom-office-lab/
+/farloom-codec-lab/
+/farloom-transport-lab/
+/farloom-latest-audit/
+/gtwall-native-lab/
+/gtwall-vendor-review/
+account-provider.json
+account-identity.json
+device-provider.json
+sunshine_state.json
 .gradle/
 .cxx/
 local.properties
@@ -20,8 +52,6 @@ android/source/build/
 *.pfx
 adbkey*
 .env*
-
-!packaging/release/desktop-update.pub.pem
 
 !packaging/release/desktop-update.pub.pem
 !desktop/updater-rust/desktop-update.pub.pem

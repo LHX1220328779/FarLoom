@@ -81,23 +81,22 @@ int Decoder::receive() {
         const int ret=avcodec_receive_frame(context_,scratch_);
         if (ret==AVERROR(EAGAIN) || ret==AVERROR_EOF) return DR_OK;
         if (ret<0) return DR_NEED_IDR;
+        const auto receivedUs=traceTiming_?monotonicUs():0;
         if (scratch_->width!=width_ || scratch_->height!=height_) {
             failure=DecodeFailure::SizeMismatch; av_frame_unref(scratch_); return DR_NEED_IDR;
         }
         const bool hardware=scratch_->hw_frames_ctx!=nullptr;
-        if(hardware) {
-            AVFrame* downloaded=av_frame_alloc();
-            if(!downloaded) {failure=DecodeFailure::Allocation; return DR_NEED_IDR;}
-            const bool ok=av_hwframe_transfer_data(downloaded,scratch_,0)>=0 && av_frame_copy_props(downloaded,scratch_)>=0;
-            if(!ok) {av_frame_free(&downloaded); return DR_NEED_IDR;}
-            av_frame_unref(scratch_); av_frame_move_ref(scratch_,downloaded); av_frame_free(&downloaded);
+        // The downloaded frame already owns the CPU buffers. Publish it directly
+        // instead of moving it into scratch_ and cloning its references again.
+        auto* frame=hardware?av_frame_alloc():av_frame_clone(scratch_);
+        if(!frame) {av_frame_unref(scratch_); failure=DecodeFailure::Allocation; return DR_NEED_IDR;}
+        if(hardware && (av_hwframe_transfer_data(frame,scratch_,0)<0 || av_frame_copy_props(frame,scratch_)<0)) {
+            av_frame_free(&frame); av_frame_unref(scratch_); return DR_NEED_IDR;
         }
-        if (scratch_->format!=AV_PIX_FMT_YUV420P && scratch_->format!=AV_PIX_FMT_YUVJ420P && scratch_->format!=AV_PIX_FMT_NV12) {
-            failure=DecodeFailure::PixelFormat; av_frame_unref(scratch_); return DR_NEED_IDR;
-        }
-        auto* frame=av_frame_clone(scratch_);
         av_frame_unref(scratch_);
-        if (!frame) { failure=DecodeFailure::Allocation; return DR_NEED_IDR; }
+        if (frame->format!=AV_PIX_FMT_YUV420P && frame->format!=AV_PIX_FMT_YUVJ420P && frame->format!=AV_PIX_FMT_NV12) {
+            failure=DecodeFailure::PixelFormat; av_frame_free(&frame); return DR_NEED_IDR;
+        }
         const auto decodedSequence=++decoded;
         actualHardware_=hardware; actualType_=hardware?deviceType_:AV_HWDEVICE_TYPE_NONE;
         lastDecodedMs=monotonicMs();
@@ -108,6 +107,7 @@ int Decoder::receive() {
             if (pending_) { av_frame_free(&pending_); ++superseded; }
             pending_=frame;
             pendingSequence_=decodedSequence;
+            if(traceTiming_) pendingTiming_={receivedUs,monotonicUs(),0};
         }
         if (notify && frameReady_) frameReady_(frameReadyContext_);
     }
@@ -140,9 +140,13 @@ int Decoder::submit(PDECODE_UNIT du) {
     if (result!=DR_OK && !softwareFallback()) avcodec_flush_buffers(context_);
     return result;
 }
-AVFrame* Decoder::take(uint64_t* decodedSequence) {
+AVFrame* Decoder::take(uint64_t* decodedSequence,DecodeTiming* timing) {
     std::lock_guard<std::mutex> lock(mutex_);
     if(decodedSequence) *decodedSequence=pending_?pendingSequence_:0;
+    if(timing) {
+        *timing=pending_ && traceTiming_?pendingTiming_:DecodeTiming{};
+        if(pending_ && traceTiming_) timing->takenUs=monotonicUs();
+    }
     auto* frame=pending_; pending_=nullptr; return frame;
 }
 bool Decoder::hasPending() {

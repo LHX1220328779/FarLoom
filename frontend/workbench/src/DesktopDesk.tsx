@@ -247,9 +247,9 @@ export function DesktopDesk({state, reduced, locked, settings, connect, manage, 
   const localAccess = <section className="pairing-local" aria-labelledby="local-access-heading">
     <div className="pairing-section-heading"><Monitor size={21} aria-hidden="true"/><div><h2 id="local-access-heading">允许控制本机</h2><p>将本机 ID 和授权码提供给对方</p></div></div>
     <div className="pairing-local-toggle"><div><strong>远程访问</strong><span role="status">{hostSaving || a?.working ? '正在更新…' : !pairing.ready ? '设备服务未就绪' : a?.access && h?.ready ? '已开启' : a?.access ? '正在准备本机' : '已关闭'}</span></div>
-      <input type="checkbox" className="switch" role="switch" aria-label="允许控制本机" checked={!!a?.access}
-        disabled={!pairing.ready || hostSaving || !!a?.working || locked || !!mutation}
-        onChange={()=>{ if(!pairing.ready){setLocalError(pairing.message);return;} if(a?.access)open('stop');else void changeHost(false); }}/>
+      <input type="checkbox" className="switch" role="switch" aria-label="允许控制本机" checked={!!(a?.access || h?.active)}
+        disabled={hostSaving || locked || !!mutation || (!(a?.access || h?.active) && (!pairing.ready || !!a?.working))}
+        onChange={()=>{ if(a?.access || h?.active)open('stop');else if(!pairing.ready)setLocalError(pairing.message);else void changeHost(false); }}/>
     </div>
     <div className="pairing-local-field"><span>本机设备 ID</span><div><strong className="pairing-id">{pairing.registered && a?.id ? groupId(a.id) : '尚未获取'}</strong>
       {pairing.registered && a?.id && clipboard('id','复制本机设备 ID')}</div></div>
@@ -300,8 +300,8 @@ export function DesktopDesk({state, reduced, locked, settings, connect, manage, 
           {view==='devices' && !detailName && <div className="desk-tools"><IconButton icon={RefreshCw} label="刷新设备" disabled={active} onClick={()=>void send({action:'devices.refresh'})}/>
             <button className="desk-command" disabled={active || !canConnect} onClick={()=>go('assist')}><Plus size={16}/>连接新设备</button></div>}
           {view==='local' && h && badge(!h.available?'暂不可用':h.ready?'允许远控':h.active?'准备中':'已关闭',h.ready)}</header>
-        {active && <div className="desk-live" data-phase={s?.rendered?'ready':'pending'}><MonitorCheck size={19}/><strong>{s?.rendered?'远控已连接':s?.stopping?'正在结束连接':'正在连接'}</strong>
-          <button type="button" className="desk-command" disabled={s?.stopping || (!s?.rendered && !a?.connecting && !pendingDevice)}
+        {active && <div className="desk-live" data-phase={s?.rendered?'ready':'pending'}><MonitorCheck size={19}/><strong role="status">{s?.recovering?'正在恢复远程桌面':s?.stopping?'正在结束连接':s?.rendered?'远控已连接':'正在连接'}</strong>
+          <button type="button" className="desk-command" disabled={(!s?.recovering && s?.stopping) || (!s?.rendered && !a?.connecting && !pendingDevice)}
             onClick={showConnection}>{s?.rendered?'返回远控':'查看连接'}</button></div>}
         {s?.rendered && <details className="desk-group session-controls-disclosure"><summary>会话控制</summary><SessionControls session={s}/></details>}
         {s?.rendered && s.features?.files && state.capabilities?.files && <details className="desk-group"><summary>文件传输</summary><FileTransfer state={state.files} enabled={!s.stopping && !s.failed}/></details>}
@@ -446,7 +446,7 @@ export function DesktopDesk({state, reduced, locked, settings, connect, manage, 
           <p className="desk-note">设备已移除</p>}</Sheet>}
     {sheet==='progress' && <Sheet title="连接电脑" compact={false} reduced={reduced} dismiss={dismiss} blockDismiss={!!connecting} allowEscapeWhenBlocked>
       <div className="desk-progress" role="status">{connecting?<LoaderCircle className="working-icon"/>:<Unplug/>}
-        <strong>{desktopMessage(starting?'正在发起连接':s?.confirmResume?s.detail||'远端桌面已在运行':localError||a?.error||(s?.failed?s.detail:connectionMessage(a)))}</strong></div>
+        <strong>{desktopMessage(starting?'正在发起连接':s?.recovering?s.detail || '正在恢复远程桌面':s?.confirmResume?s.detail||'远端桌面已在运行':localError||a?.error||(s?.failed?s.detail:connectionMessage(a)))}</strong></div>
       <div className="desk-actions">{s?.confirmResume&&<button className="pill primary" onClick={()=>void send({action:'session.resume',value:true})}>继续连接</button>}
         {!connecting&&!s?.busy&&lastConnect&&<button type="button" className="pill primary" disabled={!lastConnect.mode&&!capability.ready} onClick={()=>{
           if(lastConnect.mode) editAuthorization();

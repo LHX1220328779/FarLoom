@@ -52,6 +52,16 @@ fn is_tailnet(address: Ipv4Addr) -> bool {
 }
 pub(crate) fn select(network: &str) -> Result<Ipv4Addr> {
     let rows = interfaces()?;
+    // A dual-homed host may use Wi-Fi for its default route and a separate
+    // private LAN for streaming. An explicit selection must never fall back.
+    if let Some(value) = std::env::var_os("FARLOOM_HOST_LAN_IPV4") {
+        ensure(network == "lan", "指定局域网地址时请选择局域网模式")?;
+        let address = value.to_str().and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .filter(Ipv4Addr::is_private).ok_or("请指定有效的私有局域网 IPv4 地址")?;
+        ensure(rows.iter().any(|row| row.address == address && row.name != "lo"),
+               "指定的局域网 IPv4 地址未在本机启用，未回退其他网络")?;
+        return Ok(address);
+    }
     if network == "tailnet" {
         // The configured tunnel's actual address is enough; do not run Snap or mutate its daemon.
         let candidates: Vec<_> = rows

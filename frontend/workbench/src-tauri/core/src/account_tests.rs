@@ -48,6 +48,7 @@ impl Pipe {
         } else {
             Err(ProviderError {
                 status: reply["status"].as_u64().unwrap() as u16,
+                transient: false,
                 message: "私有服务拒绝请求".into(),
             })
         }
@@ -84,6 +85,7 @@ struct Applied {
     calls: usize,
     certificates: Vec<String>,
     fail: bool,
+    stops: usize,
 }
 struct FixtureHost {
     identity: Value,
@@ -92,6 +94,12 @@ struct FixtureHost {
 impl LeaseHost for FixtureHost {
     fn identity(&self) -> Option<Value> {
         Some(self.identity.clone())
+    }
+    fn access(&self, enabled: bool, _cancel: Arc<AtomicBool>) -> Result<(), String> {
+        if !enabled {
+            self.applied.lock().unwrap().stops += 1;
+        }
+        Ok(())
     }
     fn replace(
         &self,
@@ -245,6 +253,46 @@ fn normal_device_pairing_without_login_persists_and_reconnects() {
     controller.disconnect(); reopened.action("access", json!({"value":false}), &h).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn stopping_local_access_does_not_depend_on_directory_presence() {
+    struct UnreachableDirectory;
+    impl Provider for UnreachableDirectory {
+        fn kind(&self) -> &str {
+            "private"
+        }
+        fn request(
+            &mut self,
+            _route: &str,
+            _data: &Value,
+            _credential: &str,
+            _session: &str,
+            _cancel: &AtomicBool,
+        ) -> ProviderResult<Value> {
+            Err(ProviderError::local("设备服务暂时不可达"))
+        }
+    }
+
+    let pipe = Arc::new(Mutex::new(Pipe::new()));
+    let applied = Arc::new(Mutex::new(Applied::default()));
+    let mut host = actor(&pipe, Some(Box::new(FixtureHost {
+        identity: fixture_identity(), applied: applied.clone(),
+    })), None);
+    let operation = cancel(&host);
+    host.action("refresh", json!({}), &operation).unwrap();
+    host.action("access", json!({"value": true}), &operation).unwrap();
+    assert_eq!(host.view()["access"], true);
+    assert_eq!(host.view()["code"].as_str().unwrap().len(), 6);
+
+    host.provider = Box::new(UnreachableDirectory);
+    let stopped = host.action("access", json!({"value": false}), &operation);
+    assert_eq!(applied.lock().unwrap().stops, 1, "the owned host must stop locally");
+    stopped.unwrap();
+    assert_eq!(host.view()["access"], false);
+    assert_eq!(host.view()["code"], "");
+    assert_eq!(host.view()["fresh"], false);
+}
+
 #[test]
 fn account_identity_persists_only_after_login_and_preserves_manual_pairing() {
     use std::os::unix::fs::PermissionsExt;

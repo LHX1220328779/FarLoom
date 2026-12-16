@@ -2,6 +2,7 @@
 #include "session.hpp"
 #include "text.hpp"
 #include "render.hpp"
+#include "x11_surface.hpp"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -251,7 +252,9 @@ void Session::sdlEvent(const SDL_Event& e) {
             input_.setFocused(true);
             event("input_state",{{"focused",true},{"enabled",input_.enabled()}});
         } else if(e.window.event==SDL_WINDOWEVENT_EXPOSED || e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event==SDL_WINDOWEVENT_RESTORED) {
-            if(texture_ && !paint()) stop("Video repaint failed",true);
+            // Resize and expose can arrive together. Finish dispatching input
+            // before presenting once, preferring a fresh decoded frame.
+            repaintPending_=true;
         }
         updateTextInput();
     } else if(e.type==SDL_TEXTEDITING) {
@@ -281,7 +284,8 @@ Json Session::negotiated() const {
             {"width",config_.stream.width},{"height",config_.stream.height},{"dimensions_source","decoded_avframe"},
             {"fps",nullptr},{"fps_source","not_reported_by_protocol"},{"hdr",false},{"chroma","420"}};
 }
-bool Session::present(AVFrame* frame,uint64_t decodedSequence) {
+bool Session::present(AVFrame* frame,uint64_t decodedSequence,X11Surface& surface) {
+    if(writer_.videoTraceEnabled())uploadBeginUs_=monotonicUs();
     if(!uploadFrame(renderer_,texture_,textureFormat_,frame))return false;
     if(writer_.videoTraceEnabled()) {
         const auto begin=monotonicUs();
@@ -291,7 +295,7 @@ bool Session::present(AVFrame* frame,uint64_t decodedSequence) {
     }
     if (!rendered_) {
         event("video_ready",{{"negotiated",negotiated()},{"decoded_frames",decoder_.decoded.load()}});
-        SDL_ShowWindow(window_);
+        surface.show();
     }
     if(!paint(decodedSequence,frame->pts)) return false;
     ++renderedFrames_;
@@ -307,14 +311,16 @@ bool Session::present(AVFrame* frame,uint64_t decodedSequence) {
 bool Session::paint(uint64_t decodedSequence,int64_t pts) {
     const bool trace=writer_.videoTraceEnabled();
     const auto begin=trace?monotonicUs():0;
-    if(!paintFrame(renderer_,texture_,config_.stream.width,config_.stream.height))return false;
+    int64_t presentBeginUs=0;
+    if(!paintFrame(renderer_,texture_,config_.stream.width,config_.stream.height,trace?&presentBeginUs:nullptr))return false;
     ++paintCalls_;
     if(decodedSequence) {currentDecodedSequence_=decodedSequence;currentPts_=pts;}
     if(trace) {
         const auto end=monotonicUs();
         if(decodedSequence)lastPresentUs_=end;
         if(presentCount_<presents_.size())
-            presents_[presentCount_++]={currentDecodedSequence_,currentPts_,begin,end,!decodedSequence,currentMarker_};
+            presents_[presentCount_++]={currentDecodedSequence_,currentPts_,begin,end,!decodedSequence,currentMarker_,
+                                       currentTiming_,uploadBeginUs_,presentBeginUs};
         else ++traceOmitted_;
     }
     return true;
@@ -341,9 +347,15 @@ void Session::statistics(int64_t now,bool final) {
         {"counter_snapshot","independently_sampled_atomics_not_a_frame_conservation_snapshot"},
         {"last_submitted_stream_frame_number",submitted?Json(decoder_.lastSubmittedStreamFrame.load()):Json(nullptr)}};
     if(writer_.videoTraceEnabled()) {
-        Json points=Json::array(),markers=Json::array();
+        Json points=Json::array(),markers=Json::array(),stages=Json::array();
         for(size_t i=0;i<presentCount_;++i) {
             const auto& p=presents_[i];
+            // Keep v1 point columns intact. The existing marker begins immediately
+            // after upload. Redraws reuse a texture, with no decode or upload.
+            const auto& t=p.timing;
+            if(p.redraw) stages.push_back(nullptr);
+            else stages.push_back(Json::array({t.publishedUs-t.receivedUs,t.takenUs-t.publishedUs,
+                p.uploadBeginUs-t.takenUs,p.marker.beginUs-p.uploadBeginUs,p.endUs-p.presentBeginUs}));
             points.push_back(Json::array({std::to_string(p.decodedSequence),p.pts==AV_NOPTS_VALUE?Json(nullptr):Json(std::to_string(p.pts)),
                 std::to_string(p.beginUs),std::to_string(p.endUs),p.redraw}));
             markers.push_back(Json::array({std::to_string(p.decodedSequence),p.pts==AV_NOPTS_VALUE?Json(nullptr):Json(std::to_string(p.pts)),
@@ -354,6 +366,9 @@ void Session::statistics(int64_t now,bool final) {
             {"write_failed",writer_.videoTraceWriteFailed()},{"last_new_present_return_us",lastPresentUs_?Json(std::to_string(lastPresentUs_)):Json(nullptr)},
             {"renderer",rendererName_},{"pts_domain","common_c_presentation_time_us_rtp_or_receive_synthesized"},
             {"pts_origin",nullptr},
+            {"stages_us",{{"version",1},{"points",std::move(stages)},
+                {"alignment","video_trace_points_null_on_redraw"},
+                {"columns",{"receive_frame_to_publish","mailbox_wait","take_to_upload","upload","present_call"}}}},
             {"content_marker",{{"version",1},{"points",std::move(markers)},
                 {"columns",{"decoded_sequence","pts","sample_begin_us","sample_end_us","valid","error","marker_id"}},
                 {"alignment","same_index_as_video_trace_points_redraw_reuses_texture_marker"},
@@ -374,7 +389,8 @@ void Session::stop(std::string reason,bool failure) {
     input_.setInhibited(true);
     updateTextInput();
     SDL_CaptureMouse(SDL_FALSE);
-    event("stopping",{{"reason",reason_},{"held",input_.heldCount()},{"release_queued",released},
+    event("stopping",{{"reason",reason_},{"termination_code",terminationCode_.load()},
+          {"held",input_.heldCount()},{"release_queued",released},
           {"delivery_confirmed",false},{"remote_app_quit_requested",false}});
     // Releases are enqueued first; common-C drains its input queue at stop.
     decoder_.stop();
@@ -417,13 +433,36 @@ int Session::run() {
         sdlInitialized_=true;
         if (SDL_Init(SDL_INIT_VIDEO|SDL_INIT_EVENTS)!=0) throw std::runtime_error("SDL video initialization failed");
         SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH,"0");
-        window_=SDL_CreateWindow("远岚",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,
-            std::min(1280,config_.stream.width),std::min(720,config_.stream.height),SDL_WINDOW_HIDDEN|SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI);
+        // Keep office text at 1:1 when the display that launched the viewer
+        // can fit the stream. Allow for window decorations on a smaller desktop.
+        int display = 0;
+        SDL_Rect usable{0, 0, 1296, 784};
+        if (!SDL_getenv("FARLOOM_VIEWER_X11_PARENT")) {
+            SDL_Point cursor{};
+            SDL_GetGlobalMouseState(&cursor.x, &cursor.y);
+            SDL_Rect bounds{};
+            const int count = SDL_GetNumVideoDisplays();
+            for (int index = 0; index < count; ++index) {
+                if (SDL_GetDisplayBounds(index, &bounds) == 0 && SDL_PointInRect(&cursor, &bounds)) {
+                    display = index;
+                    break;
+                }
+            }
+            if (SDL_GetDisplayUsableBounds(display, &bounds) == 0) usable = bounds;
+        }
+        const int width = config_.stream.width, height = config_.stream.height;
+        const auto size = fitViewport(std::min(width, std::max(320, usable.w - 16)),
+                                      std::min(height, std::max(180, usable.h - 64)), width, height);
+        const int centered = SDL_WINDOWPOS_CENTERED_DISPLAY(display);
+        window_=SDL_CreateWindow("远岚", centered, centered, size.w, size.h,
+            SDL_WINDOW_HIDDEN|SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI);
         if (!window_) throw std::runtime_error("Video window could not be created");
         SDL_SetWindowMinimumSize(window_,320,180);
         renderer_=SDL_CreateRenderer(window_,-1,SDL_RENDERER_ACCELERATED);
         if (!renderer_) renderer_=SDL_CreateRenderer(window_,-1,SDL_RENDERER_SOFTWARE);
         if (!renderer_) throw std::runtime_error("SDL renderer could not be created");
+        // An SDL renderer can recreate the X11 window for its graphics visual.
+        X11Surface surface(window_);
         SDL_RendererInfo info{};
         if (SDL_GetRendererInfo(renderer_,&info)==0 && info.name) rendererName_=info.name;
         SDL_StopTextInput();
@@ -435,6 +474,7 @@ int Session::run() {
         inputThread_=SDL_ThreadID();
         SDL_AddEventWatch(observeFocusBoundary,this); focusObserverInstalled_=true;
         decoder_.setFrameReadyCallback(wakeForFrame,this);
+        decoder_.setTraceTiming(writer_.videoTraceEnabled());
         connection_=std::thread([this] {
             if (stopping_) {startDone_=true; return;}
             SERVER_INFORMATION server{}; LiInitializeServerInformation(&server);
@@ -459,6 +499,7 @@ int Session::run() {
         });
         const auto startedAt=monotonicMs();
         while (!stopping_) {
+            if (!surface.refresh()) {stop("Video container closed"); break;}
             if (interrupted) {stop("local_signal"); break;}
             if (writer_.failed()) {stop("Event channel failed",true); break;}
             if (startDone_ && startResult_!=0) {stop("Media connection failed",true); break;}
@@ -482,7 +523,16 @@ int Session::run() {
             const int waitMs=connectedEvent_ && decoder_.hasPending() ? 0 : 8;
             if (SDL_WaitEventTimeout(&e,waitMs)) {
                 int budget=128;
-                do {sdlEvent(e);} while (!stopping_ && --budget>0 && SDL_PollEvent(&e));
+                do {
+                    if (rendered_ &&
+                        ((e.type == SDL_WINDOWEVENT && e.window.windowID == frameReadyWindow_
+                            && e.window.event == SDL_WINDOWEVENT_ENTER) ||
+                         (e.type == SDL_MOUSEBUTTONDOWN && e.button.windowID == frameReadyWindow_
+                            && SDL_GetKeyboardFocus() != window_))) {
+                        surface.focus_from_pointer();
+                    }
+                    sdlEvent(e);
+                } while (!stopping_ && --budget>0 && SDL_PollEvent(&e));
             }
             if (stopping_) break;
             collectClipboard();
@@ -492,8 +542,10 @@ int Session::run() {
             if(audioState!=lastAudioState_) {lastAudioState_=audioState; event("audio_state",{{"state",audioState},{"local_audio",audioState!="muted"},{"host_audio_changed",false}});}
             if (connectedEvent_) {
                 uint64_t decodedSequence=0;
-                auto* frame=decoder_.take(&decodedSequence);
-                if (frame) {const bool ok=present(frame,decodedSequence); av_frame_free(&frame); if(!ok) {stop("Video presentation failed",true); break;}}
+                auto* frame=decoder_.take(&decodedSequence,writer_.videoTraceEnabled()?&currentTiming_:nullptr);
+                if (frame) {const bool ok=present(frame,decodedSequence,surface); av_frame_free(&frame); if(!ok) {stop("Video presentation failed",true); break;}}
+                else if(repaintPending_ && texture_ && !paint()) {stop("Video repaint failed",true); break;}
+                repaintPending_=false;
                 if(rendered_ && lastDecoderState_!=decoder_.backend()) {
                     lastDecoderState_=decoder_.backend();
                     event("decoder_state",{{"decoder",lastDecoderState_},{"hardware_decoder",decoder_.hardware()},{"zero_copy",false},{"software_fallback",decoder_.fellBack()}});

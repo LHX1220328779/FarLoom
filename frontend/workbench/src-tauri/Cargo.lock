@@ -747,9 +747,11 @@ name = "farloom-workbench"
 version = "0.1.0"
 dependencies = [
  "farloom-core",
+ "gdkx11",
  "gtk",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
 ]

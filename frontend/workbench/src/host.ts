@@ -21,6 +21,7 @@ export type Device = {
 };
 
 export type Quality = { width: number; height: number; fps: number; bitrateKbps: number; hostAudio?: boolean;
+  codec?: 'auto' | 'H.264' | 'HEVC';
   autoBitrate?: boolean; autoBitrateFloorKbps?: number };
 export const defaultAccountQuality: Quality = { width:1920, height:1080, fps:60, bitrateKbps:20000, hostAudio:false };
 export type Dimension = 'resolution' | 'fps' | 'bitrate';
@@ -49,6 +50,7 @@ export type LocalHost = { available: boolean; busy: boolean; active: boolean; re
   requests: { id: string; display_name: string; ambiguous_name: boolean }[]; clients: AuthorizedDevice[] };
 
 export type Session = {
+  recovering?: boolean; recoveryAttempts?: number;
   autoBitrate?: { requested: boolean; active: boolean; available: boolean; pending: boolean;
     phase: string; message: string; appliedKbps: number | null; ceilingKbps: number | null; floorKbps: number };
   features?: Partial<Record<'clipboard' | 'files' | 'displays' | 'liveQuality' | 'ime' | 'localAudio' | 'hostAudio' | 'embedded', boolean>>;

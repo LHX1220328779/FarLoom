@@ -65,6 +65,7 @@ struct State {
     request: Option<RequestIdentity>,
     detail: String,
     error: bool,
+    unreachable: bool,
     host: Value,
     requested: Value,
     cancelled: Option<Arc<AtomicBool>>,
@@ -81,6 +82,7 @@ impl State {
             request: None,
             detail: String::new(),
             error: false,
+            unreachable: false,
             host: Value::Null,
             requested: Value::Null,
             cancelled: None,
@@ -91,6 +93,7 @@ impl State {
     }
     fn snapshot(&self) -> Value {
         json!({"phase":self.phase,"busy":self.busy,"revision":self.revision,"detail":self.detail,"error":self.error,
+        "unreachable":self.unreachable,
         "request_id":self.request.as_ref().map(|r|&r.request_id),"generation":self.request.as_ref().map(|r|r.generation),
         "consent_generation":self.request.as_ref().map(|r|r.consent_generation),"host":self.host,"requested":self.requested,
         "authenticated":!self.host.is_null(),"paired":self.host["paired"]==true,"rendered":false,
@@ -223,6 +226,7 @@ impl Controller {
         };
         state.busy = true;
         state.error = false;
+        state.unreachable = false;
         state.detail = "正在核实设备身份与授权".into();
         state.host = Value::Null;
         state.requested = Value::Null;
@@ -335,7 +339,9 @@ fn run(root: PathBuf, shared: Arc<Shared>, receiver: Receiver<Message>) {
     let mut network = transport::Network;
     while let Ok(message) = receiver.recv() {
         let Message::Job(job) = message else { break };
+        let mut before_launch = true;
         let mut stage = |phase: &str| {
+            if matches!(phase, "launching" | "resuming") { before_launch = false; }
             if shared.current(&job.request, &job.cancelled) {
                 shared.edit(|s| {
                     s.detail = match phase {
@@ -431,6 +437,8 @@ fn run(root: PathBuf, shared: Arc<Shared>, receiver: Receiver<Message>) {
                 Err(error) => {
                     s.phase = "failed";
                     s.error = true;
+                    // Never resubmit an uncertain launch or a TLS rejection.
+                    s.unreachable = before_launch && error == transport::UNREACHABLE;
                     s.detail = error;
                     s.bootstrap = None;
                     s.paired = None;

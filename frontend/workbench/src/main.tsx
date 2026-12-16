@@ -344,6 +344,14 @@ function QualitySheet({ state, draft, setDraft, dimension, setDimension, cancel,
             <span>{choice.label}</span>
           </label>)}</div>
         </fieldset>)}
+        <fieldset className="quality-picks codec" disabled={busy}>
+          <legend>视频编码</legend>
+          <div>{(['H.264', 'HEVC', 'auto'] as const).map(codec => <label key={codec}>
+            <input type="radio" name="quality-codec" value={codec}
+              checked={(draft.codec ?? 'H.264') === codec} onChange={() => setDraft({ ...draft, codec })} />
+            <span>{codec === 'auto' ? '自动' : codec}</span>
+          </label>)}</div>
+        </fieldset>
         <Section>
           <Toggle title="自动码率" value={draft.autoBitrate === true} disabled={busy} onChange={autoBitrate => setDraft({ ...draft, autoBitrate })} />
           {draft.autoBitrate && <p className="desk-note">保持所选分辨率和帧率，按网络状况调节码率。主机不支持时仍可手动连接。</p>}
@@ -594,8 +602,8 @@ function Workbench({ state }: { state: State }) {
     const live=!!state.session?.rendered;
     if (live && !wasRendered.current) setPanel(p=>p==='connect'?null:p);
     if (!live && wasRendered.current && state.session?.failed) setPanel('connect');
-    wasRendered.current=live;
-  }, [state.session?.rendered,state.session?.failed]);
+    if (!state.session?.recovering) wasRendered.current=live;
+  }, [state.session?.rendered,state.session?.failed,state.session?.recovering]);
   useEffect(() => { if (state.session?.exitRequested) setPanel('connect'); }, [state.session?.exitRequested]);
 
   useLayoutEffect(() => {
