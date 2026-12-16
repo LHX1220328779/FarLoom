@@ -4,7 +4,7 @@
 
 ## 实际入口
 
-本轮双端在 build/office-trial-20261216-h1-r3，已有原包及解包目录。被控使用 host 包，主控使用 controller 包。分别在包目录先执行 ./host --check 或 ./controller --check。配置文件由各自已有 FARLOOM_ACCOUNT_PROVIDER_CONFIG 或原配置目录提供，不能从日志或仓库提取身份代替授权。
+当前双端在 build/office-trial-20261216-h1-r4，已有原包及解包目录，H1-r3 保留供回退。被控使用 host 包，主控使用 controller 包。分别在包目录先执行 ./host --check 或 ./controller --check。配置文件由各自已有 FARLOOM_ACCOUNT_PROVIDER_CONFIG 或原配置目录提供，不能从日志或仓库提取身份代替授权。
 
 普通使用从已配置的 Tailscale 路径启动 ./host 与 ./controller。只有本轮有线窗口确实就绪后，双方才加 --path wired。此模式不改变路由，启动器核对已存在的地址与被控短时防火墙租约。实际媒体地址、接口和流量另行记录。
 

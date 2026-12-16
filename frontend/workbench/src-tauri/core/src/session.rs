@@ -20,12 +20,14 @@ enum Intent {
 }
 // A dropped media stream can only resume the desktop already selected by this
 // grant. Waiting for the old process, authorization and a new first frame are
-// all part of the same operation. No pairing code or media key is retained.
+// part of the same operation. A brief successful stream keeps this budget.
+// No pairing code or media key is retained.
 struct Recovery {
     started: Instant,
     confirm_after: Instant,
     attempt: usize,
     waiting: bool,
+    streaming_since: Option<Instant>,
 }
 const BACKOFF_MS: [u64; 4] = [0, 500, 1500, 3000];
 const RECOVERY_LIMIT: Duration = Duration::from_secs(12);
@@ -150,7 +152,7 @@ impl Session {
         self.record.as_ref()
     }
     pub(crate) fn diagnostic_snapshot(&self) -> Value {
-        let phase = if self.failed {"failed"} else if self.recovery.is_some() {"recovering"} else if self.stopping {"stopping"}
+        let phase = if self.failed {"failed"} else if self.recovery.is_some() && !self.rendered {"recovering"} else if self.stopping {"stopping"}
             else if self.rendered {"streaming"} else if self.busy() {"connecting"} else {"idle"};
         json!({"session_id":self.request.as_ref().filter(|_| self.record.is_some()).map(|r| &r.request_id),"phase":phase,
             "failed":self.failed,"rendered":self.rendered,
@@ -174,7 +176,7 @@ impl Session {
             "features":self.controls.features(), "tuning":self.controls.tuning(),
             "transport":self.controls.transport(),
             "autoBitrate":self.automatic.snapshot(),
-            "recovering":self.recovery.is_some(),
+            "recovering":self.recovery.is_some() && !self.rendered,
             "recoveryAttempts":self.recovery.as_ref().map_or(0, |r| r.attempt),
             "displays":self.controls.displays(), "clipboard":self.controls.clipboard(),
             "textInput":self.controls.text_input, "embedded":self.x11_parent.is_some()})
@@ -483,10 +485,11 @@ impl Session {
             if recovery.attempt >= BACKOFF_MS.len() { return; }
             recovery.confirm_after = now;
             recovery.waiting = true;
+            recovery.streaming_since = None;
         } else {
             if !self.rendered { return; }
             self.recovery = Some(Recovery {
-                started: now, confirm_after: now, attempt: 0, waiting: true,
+                started: now, confirm_after: now, attempt: 0, waiting: true, streaming_since: None,
             });
         }
         self.account.as_ref().unwrap().request_refresh();
@@ -499,6 +502,16 @@ impl Session {
 
     fn poll_recovery(&mut self) -> bool {
         let Some(recovery) = self.recovery.as_ref() else { return false };
+        if self.rendered && self.viewer.as_ref().is_some_and(Viewer::active) {
+            // A single submitted frame does not reset a flapping connection's
+            // budget. Keep the original bound until it stays connected for
+            // one recovery window. Healthy video is never stopped by this timer.
+            if recovery.streaming_since.is_some_and(|at| at.elapsed() >= RECOVERY_LIMIT) {
+                self.recovery = None;
+                return true;
+            }
+            return false;
+        }
         if !self.account_current() || recovery.started.elapsed() >= RECOVERY_LIMIT {
             let _ = self.cancel();
             self.fail("原授权已失效或恢复超时，请重新连接。");
@@ -692,10 +705,11 @@ impl Session {
                         if self.stopping || self.is_account() && !self.account_current() { continue; }
                         let resumed = self.recovery.is_some();
                         self.rendered = true;
-                        // End the bounded transport retry operation. This event
-                        // proves SDL submission only. The real office run must
-                        // verify readable content and the first effective input.
-                        self.recovery = None;
+                        // SDL submission makes the window usable, but a brief
+                        // resumed stream keeps the original retry budget.
+                        if let Some(recovery) = self.recovery.as_mut() {
+                            recovery.streaming_since = Some(Instant::now());
+                        }
                         self.title = if resumed { "远程画面已恢复，请点击窗口继续操作" } else { "已连接远程桌面" }.into();
                         self.controls.software = event["negotiated"]["hardware_decoder"] != true;
                         self.detail = if self.controls.software { "当前使用软件解码。" } else { "当前使用硬件解码并下载呈现。" }.into();
