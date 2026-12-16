@@ -1,2 +1,6 @@
+* text=auto eol=lf
+android/source/** -text
+*.patch -text
+*.png binary
 # Unified patches retain blank context records required by their upstream hunks.
 *.patch whitespace=-blank-at-eol,-blank-at-eof
