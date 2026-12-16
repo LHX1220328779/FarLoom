@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | H1-r2 双端 | farloom-office-preview/build/office-trial-20261216-h1-r2 | 自有双端已构建、打包、解包自检，没有本版双机验收 |
 | 根源码重建 | build/office-trial-root-20261216-r2 | 前端、工作台、Viewer 从根源码构建，双端打包解包与 --check 通过，未实测 |
+| H1-r3 | build/office-trial-20261216-h1-r3 | 得焦、超时、恢复改动后重建双端，61 项 Rust 测试及两项查看器输入回归通过，真实办公和性能待验 |
 | 整理前快照 | farloom-office-preview/build/office-h1/before 与 handoff.* | 原模型改动归属和回退现场，原产品 .git 也保留 |
 | G5 办公 | farloom-session-baseline/evidence/physical-20261215-g | 有线实际编辑、滚轮、中文、保存重开和主动停止，具体操作及产物见各记录 |
 | 300 秒实拍 | farloom-session-baseline/evidence/physical-20261215-d | 相关 1080p30 可见新帧 P05 为 27，提交计数约 30、不同刷新计数约 29，三者分开解释 |

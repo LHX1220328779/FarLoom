@@ -561,7 +561,9 @@ mod tests {
         assert_eq!(pending["event"], "login_pending");
         let poll = json!({"poll":login["poll"]});
         assert_eq!(request(&mut provider, "login/poll", poll.clone(), credential, "").unwrap()["pending"], true);
-        assert!(request(&mut provider, "presence", json!({}), credential, "").is_err());
+        let unsigned = request(&mut provider, "presence", json!({}), credential, "").unwrap();
+        assert_eq!(unsigned["devices"], json!([]));
+        assert_eq!(unsigned["grants"], json!([]));
         assert_eq!(fixture.command(json!({"action":"confirm","handle":pending["handle"],"subject":"synthetic-owner"}))["ok"], true);
         let signed = request(&mut provider, "login/poll", poll.clone(), credential, "").unwrap();
         assert!(token(signed["session"].as_str().unwrap()));

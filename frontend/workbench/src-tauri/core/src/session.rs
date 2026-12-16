@@ -473,13 +473,22 @@ impl Session {
         self.detail = "可以从设备库发起连接。".into();
     }
     fn begin_recovery(&mut self) {
-        if self.exit_requested || self.stopping || !self.rendered || !self.account_current() {
+        if self.exit_requested || self.stopping || !self.account_current() {
             return;
         }
         let now = Instant::now();
-        self.recovery = Some(Recovery {
-            started: now, confirm_after: now, attempt: 0, waiting: true,
-        });
+        if let Some(recovery) = self.recovery.as_mut() {
+            // A resumed transport can drop before its first presented frame.
+            // Keep the original time/attempt bound and recheck the same grant.
+            if recovery.attempt >= BACKOFF_MS.len() { return; }
+            recovery.confirm_after = now;
+            recovery.waiting = true;
+        } else {
+            if !self.rendered { return; }
+            self.recovery = Some(Recovery {
+                started: now, confirm_after: now, attempt: 0, waiting: true,
+            });
+        }
         self.account.as_ref().unwrap().request_refresh();
         self.rendered = false;
         self.controls.cancel();
@@ -681,9 +690,13 @@ impl Session {
                     }
                     "streaming" | "resumed" => {
                         if self.stopping || self.is_account() && !self.account_current() { continue; }
+                        let resumed = self.recovery.is_some();
                         self.rendered = true;
+                        // End the bounded transport retry operation. This event
+                        // proves SDL submission only. The real office run must
+                        // verify readable content and the first effective input.
                         self.recovery = None;
-                        self.title = "已连接远程桌面".into();
+                        self.title = if resumed { "远程画面已恢复，请点击窗口继续操作" } else { "已连接远程桌面" }.into();
                         self.controls.software = event["negotiated"]["hardware_decoder"] != true;
                         self.detail = if self.controls.software { "当前使用软件解码。" } else { "当前使用硬件解码并下载呈现。" }.into();
                         self.controls.sample = event["negotiated"].clone();

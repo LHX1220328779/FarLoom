@@ -486,7 +486,7 @@ fn account_boundary_real_directory_codes_revocation_acknowledgement_and_no_manua
     guest.local_logout();
 }
 #[test]
-fn account_login_cancellation_expiry_and_pending_never_write_identity() {
+fn account_login_cancellation_expiry_and_pending_preserve_only_device_registration() {
     let pipe = Arc::new(Mutex::new(Pipe::new()));
     let path = std::env::temp_dir().join(format!("account-cancel-{}", std::process::id()));
     assert!(!path.exists());
@@ -499,12 +499,14 @@ fn account_login_cancellation_expiry_and_pending_never_write_identity() {
         )),
     );
     let c = cancel(&a);
+    a.initialize(&c).unwrap();
+    let registered = std::fs::read(path.join("account-identity.json")).unwrap();
     a.action("login", json!({}), &c).unwrap();
     a.login_poll(&c).unwrap();
-    assert!(!path.exists());
+    assert_eq!(std::fs::read(path.join("account-identity.json")).unwrap(), registered);
     let poll = a.login.clone();
     a.action("cancelLogin", json!({}), &c).unwrap();
-    assert!(!path.exists());
+    assert_eq!(std::fs::read(path.join("account-identity.json")).unwrap(), registered);
     assert_eq!(
         a.call("login/poll", json!({"poll":poll}), &c)
             .unwrap_err()
@@ -517,7 +519,7 @@ fn account_login_cancellation_expiry_and_pending_never_write_identity() {
         .call("fixture/advance", &json!({"milliseconds":180001}), "", "")
         .unwrap();
     assert_eq!(a.login_poll(&c).unwrap_err().status, 410);
-    assert!(!path.exists());
+    assert_eq!(std::fs::read(path.join("account-identity.json")).unwrap(), registered);
     // A provider-confirmed but locally cancelled poll cannot commit identity.
     a.action("login", json!({}), &c).unwrap();
     pipe.lock()
@@ -531,10 +533,11 @@ fn account_login_cancellation_expiry_and_pending_never_write_identity() {
         .unwrap();
     c.store(true, Ordering::Release);
     assert!(a.login_poll(&c).is_err());
-    assert!(!path.exists());
+    assert_eq!(std::fs::read(path.join("account-identity.json")).unwrap(), registered);
     let fresh = Arc::new(AtomicBool::new(false));
     *a.shared.cancel.lock().unwrap() = fresh;
     a.cancel_login();
+    std::fs::remove_dir_all(path).unwrap();
 }
 #[test]
 fn account_workbench_rejects_replay_unknown_fields_and_renderer_authority() {
@@ -583,6 +586,7 @@ fn account_actor_late_login_response_is_cancelled_before_write() {
                     Ok(json!({"protocol":"farloom-account-v1","loginProvider":"private"}))
                 }
                 "register" => Ok(json!({"id":"123456789","credential":"d".repeat(43)})),
+                "presence" => Ok(json!({"devices":[],"grants":[],"permanent":false})),
                 "login" => Ok(json!({"poll":"p".repeat(43)})),
                 "login/poll" => {
                     self.polling = true;
@@ -614,6 +618,13 @@ fn account_actor_late_login_response_is_cancelled_before_write() {
             "synthetic-provider".into(),
         )),
     );
+    let until = Instant::now() + Duration::from_secs(5);
+    while a.snapshot()["working"] == true {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(a.snapshot()["servicePhase"], "ready");
+    let registered = std::fs::read(root.join("account-identity.json")).unwrap();
     a.dispatch("account.login", &json!({})).unwrap();
     let guard = entered.0.lock().unwrap();
     let (guard, timeout) = entered
@@ -631,6 +642,7 @@ fn account_actor_late_login_response_is_cancelled_before_write() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(a.snapshot()["signed"], false);
-    assert!(!root.exists());
+    assert_eq!(std::fs::read(root.join("account-identity.json")).unwrap(), registered);
     a.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

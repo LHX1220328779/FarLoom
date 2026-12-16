@@ -113,6 +113,22 @@ struct SessionInputContract {
     }
     static void all() {
         scenario([](Session& s) {
+            dispatch(s,focus(false));
+            auto gain=focus(true);
+            Session::observeFocusBoundary(&s,&gain);
+            // A fresh key arrives in the same SDL pump after focus. Its global
+            // state is already down when the queued focus event is dispatched.
+            auto first=key(SDL_SCANCODE_RETURN,true);
+            const auto oldFlushes=flushes;
+            s.sdlEvent(gain);
+            s.sdlEvent(first);
+            check(flushes==oldFlushes,"focus regain discarded the first queued key/text commit");
+            check(s.input_.heldCount()==1&&wire.back().value==0x800d&&wire.back().action==KEY_ACTION_DOWN,
+                  "focus regain quarantined fresh input using future SDL state");
+            dispatch(s,key(SDL_SCANCODE_RETURN,false));
+            check(s.input_.heldCount()==0,"first resumed key did not release");
+        });
+        scenario([](Session& s) {
             hold(s);auto mark=wire.size();const auto oldPumps=pumps,oldFlushes=flushes;
             for(int percent:{60,80,100}) {
                 command(s,"set_bitrate",{{"percent",percent}});

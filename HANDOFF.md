@@ -32,6 +32,8 @@ G5 和 H1 原包保留在旧 build 内。回退前先由被控关闭允许控制
 
 根源码重建候选位于 build/office-trial-root-20261216-r2，两端名为 FarLoom-dev418-office-h1-root-r2。已从根源码重建前端、工作台和 Viewer，并通过打包、解包及双端 --check。日志在 build/office-h1/root-build.log 和 root-package.log。该候选仍没有真实双机验收。
 
+后续核心改动已形成 H1-r3，当前试用入口更新为 build/office-trial-20261216-h1-r3 内各角色目录的 ./host 与 ./controller。得焦、超时重试及首帧前再次断流改动、61 项 Rust 测试和两项查看器输入回归的结果见 [H1-r3](docs/H1-R3.md)。[办公正常入口与回收](packaging/office-trial/OFFICE-RUN.md) 明示真实双机未验项。构建脚本默认版本已改为 H1-r3。
+
 ## 已知事实与待验证问题
 
 H1-r2 已完成构建、打包和解包自检，尚无本版真实双机验收。G5 有线真实编辑、滚轮、保存重开与被控停止有历史记录，相关 1080p30 实拍连续 300 秒可见新帧 P05 为 27 FPS，低于目标 28.5 FPS。

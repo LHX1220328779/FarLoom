@@ -240,14 +240,14 @@ void Session::sdlEvent(const SDL_Event& e) {
             if (e.window.data2<=0 || e.window.data2>inputBoundary_) {
                 stop("Input focus boundary was not observed",true); return;
             }
-            // X11 reconciles held keyboard keys after posting FOCUS_GAINED.
-            // Preserve that keyboard safety barrier. Pointer quarantine uses
-            // the state at enqueue, not the future state after this pump.
+            // Keep the keyboard quarantine established by blur/control fences.
+            // A later key may already be down in SDL's end-of-pump state.
+            // Reading it here or flushing the queue would swallow fresh input.
+            // Process following key/text edges in order, as Moonlight does.
+            // Pointer quarantine still uses the state at focus enqueue.
             if (e.window.data2==inputBoundary_) {
-                int n=0; const auto* keys=SDL_GetKeyboardState(&n);
-                input_.quarantine(keys,n,static_cast<Uint32>(e.window.data1));
+                input_.quarantine(nullptr,0,static_cast<Uint32>(e.window.data1));
                 SDL_CaptureMouse(SDL_FALSE);
-                SDL_FlushEvents(SDL_KEYDOWN,SDL_TEXTINPUT);
             }
             input_.setFocused(true);
             event("input_state",{{"focused",true},{"enabled",input_.enabled()}});

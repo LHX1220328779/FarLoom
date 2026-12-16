@@ -28,7 +28,7 @@ impl Fixture {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         let root = json!({"version":1,"extension":{"keep":[1,"future"]},"devices":[
             {"name":"书房电脑","address":"DESK.local.","native_host_uuid":"paired-identity-01","profile":"balanced","extra":{"keep":true}},
-            {"name":"办公电脑","address":"192.0.2.94","profile":"uhd"}
+            {"name":"办公电脑","address":"192.168.2.94","profile":"uhd"}
         ]});
         fs::write(
             path.join("devices.json"),

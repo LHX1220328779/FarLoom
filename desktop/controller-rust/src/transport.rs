@@ -129,6 +129,7 @@ pub(crate) struct Deadline<'a> {
     pub cancelled: &'a AtomicBool,
     pub also_cancelled: Option<&'a AtomicBool>,
 }
+pub(crate) const REQUEST_TIMEOUT: &str = "请求超时，结果未确认；未自动重放";
 impl Deadline<'_> {
     pub fn check(&self) -> Result<()> {
         check(
@@ -137,7 +138,7 @@ impl Deadline<'_> {
         )?;
         check(
             Instant::now() < self.until,
-            "请求超时，结果未确认；未自动重放",
+            REQUEST_TIMEOUT,
         )
     }
     fn wait(&self, fd: c_int, events: i16) -> Result<()> {

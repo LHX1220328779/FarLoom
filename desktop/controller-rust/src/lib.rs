@@ -438,7 +438,8 @@ fn run(root: PathBuf, shared: Arc<Shared>, receiver: Receiver<Message>) {
                     s.phase = "failed";
                     s.error = true;
                     // Never resubmit an uncertain launch or a TLS rejection.
-                    s.unreachable = before_launch && error == transport::UNREACHABLE;
+                    s.unreachable = before_launch &&
+                        matches!(error.as_str(), transport::UNREACHABLE | transport::REQUEST_TIMEOUT);
                     s.detail = error;
                     s.bootstrap = None;
                     s.paired = None;

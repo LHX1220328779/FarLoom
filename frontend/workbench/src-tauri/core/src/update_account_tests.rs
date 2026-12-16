@@ -1,6 +1,7 @@
 //! Native command/snapshot coverage. The optional signed-download path runs only
 //! in the disposable namespace harness; this is not GUI/media/install evidence.
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
@@ -150,6 +151,7 @@ fn download(w: &mut Workbench) {
 fn async_https_account_lifecycle_controls_update_install_and_restart() {
     let root = std::env::temp_dir().join(format!("account-update-gate-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut fixture = ProviderFixture::start();
     let leases = Arc::new(Mutex::new(0));
     let identity = farloom_controller::AccountIdentity::generate().unwrap();
@@ -163,8 +165,13 @@ fn async_https_account_lifecycle_controls_update_install_and_restart() {
         "pem":identity.certificate().unwrap(),"generation":1}), leases: leases.clone() };
     let provider = account_provider::HttpsProvider::from_value(&fixture.config).unwrap();
     let scope = provider.scope();
+    // Settle the old owner before another actor opens the same identity store.
+    w.account.shutdown().unwrap();
     w.account = account::Account::configured(Box::new(HeldCancel { provider, hold: hold.clone(),
         entered: entered_tx, resume: resume_rx }), Some(Box::new(host)), Some(account::store(root.clone(), scope)));
+    wait(&w, |s| s["account"]["working"] == false);
+    assert_eq!(w.state()["account"]["servicePhase"], "ready", "{}", w.state()["account"]["error"]);
+    let registered = std::fs::read(root.join("account-identity.json")).unwrap();
     download(&mut w);
     gate(&mut w, "quiescent-before-login", false);
     accepted(&mut w, "account.login", json!({}));
@@ -172,7 +179,7 @@ fn async_https_account_lifecycle_controls_update_install_and_restart() {
     assert_eq!(cancelled["event"], "login_pending");
     wait(&w, |s| s["account"]["loginPhase"] == "pending" && s["account"]["working"] == false);
     let pending_reason = gate(&mut w, "pending-login", true);
-    assert!(!root.join("account-identity.json").exists());
+    assert_eq!(std::fs::read(root.join("account-identity.json")).unwrap(), registered);
     hold.store(true, Ordering::Release);
     accepted(&mut w, "account.cancelLogin", json!({}));
     entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -181,7 +188,7 @@ fn async_https_account_lifecycle_controls_update_install_and_restart() {
     wait(&w, |s| s["account"]["working"] == false);
     fixture.confirm(&cancelled, false);
     gate(&mut w, "cancelled-login-quiescent", false);
-    assert!(!root.join("account-identity.json").exists());
+    assert_eq!(std::fs::read(root.join("account-identity.json")).unwrap(), registered);
     accepted(&mut w, "account.login", json!({}));
     fixture.confirm(&fixture.receive(), true);
     wait(&w, |s| s["account"]["signed"] == true && s["account"]["working"] == false);
@@ -195,6 +202,7 @@ fn async_https_account_lifecycle_controls_update_install_and_restart() {
     if w.runtime_available {
         let other = root.join("controller");
         std::fs::create_dir(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut c = workbench(&other, &fixture.config, None);
         download(&mut c);
         accepted(&mut w, "account.code", json!({}));
@@ -216,7 +224,7 @@ fn async_https_account_lifecycle_controls_update_install_and_restart() {
     wait(&w, |s| s["account"]["working"] == false && s["account"]["signed"] == false);
     gate(&mut w, "logout-complete-quiescent", false);
     assert_eq!(*leases.lock().unwrap(), 0);
-    assert!(!w.account.needs_monitor());
+    assert!(w.account.needs_monitor()); // Device-code presence remains available after logout.
     let reply = command(&mut w, "update.restart", json!({}));
     assert_eq!(reply["ok"], false);
     assert_eq!(reply["state"]["error"], "系统尚未确认安装完成");

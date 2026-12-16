@@ -380,7 +380,7 @@ mod tests {
         let initial = store.load().unwrap();
         assert!(!path.exists());
         let first = serde_json::json!({"version":1,"devices":[{
-            "name":"首次配对设备","address":"192.0.2.94","profile":"balanced",
+            "name":"首次配对设备","address":"192.168.2.94","profile":"balanced",
             "native_host_uuid":"approved-host-identity"}]});
         store.commit(&initial, first).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
