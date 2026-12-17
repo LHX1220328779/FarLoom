@@ -8,6 +8,8 @@
 | 根源码重建 | build/office-trial-root-20261216-r2 | 前端、工作台、Viewer 从根源码构建，双端打包解包与 --check 通过，未实测 |
 | H1-r3 | build/office-trial-20261216-h1-r3 | 得焦、超时、恢复改动后重建双端，61 项 Rust 测试及两项查看器输入回归通过，真实办公和性能待验 |
 | H1-r4 | build/office-trial-20261216-h1-r4 | 跨短暂重连保留预算，双端重建解包和核心 42 项既有测试通过，真实办公和性能待验 |
+| H1-r5/r6/r6b | build/office-trial-20261217-h1-r6b 与 build/office-real-20261216-h1-r5 | 真实中文、同文档6秒短断后可读画面与输入、保存重开、停止释键；外层有线。恢复时刻与无效第一轮见 H1-R6.md，11档未验 |
+| r6 实拍定位 | 上述实机目录的 video-120-r6-* | 同UVG120比较FFplay/mpv与直接/区域复制读屏，提交和内容分开，不是300秒实体验收 |
 | 整理前快照 | farloom-office-preview/build/office-h1/before 与 handoff.* | 原模型改动归属和回退现场，原产品 .git 也保留 |
 | G5 办公 | farloom-session-baseline/evidence/physical-20261215-g | 有线实际编辑、滚轮、中文、保存重开和主动停止，具体操作及产物见各记录 |
 | 300 秒实拍 | farloom-session-baseline/evidence/physical-20261215-d | 相关 1080p30 可见新帧 P05 为 27，提交计数约 30、不同刷新计数约 29，三者分开解释 |
@@ -16,7 +18,7 @@
 | 网络路径 | farloom-office-lab/runs | 按两端接口及媒体实际流量判定网络场景，旧 Tailscale 热点预检曾走有线 |
 | 上游研究 | 技术调研与实测记录.md | 带版本和来源的历史研究，当前采用前需按具体问题核对上游 |
 
-既有只读预检脚本为 farloom-session-baseline/evidence/physical-20261215-present/snapshot.sh，依赖本机 physical/remote、X11 会话和机器地址。看门入口为 farloom-office-lab/wired-firewall.py，需要被控管理员明确开启短时临时 nft 窗口，Ctrl+C 后须看到 Removed 并复查规则及产品进程。其 --office-gap 是未实测草案，不作为已验证自动恢复条件。
+既有只读预检脚本为 farloom-session-baseline/evidence/physical-20261215-present/snapshot.sh，依赖本机 physical/remote、X11 会话和机器地址。看门入口为 farloom-office-lab/wired-firewall.py，需要被控管理员开启临时 nft 窗口，退出后确认 Removed 并复查规则及产品进程。r6 已通过该工具的受限单次 socket 触发真实6秒断流，本次内存调用按实际Tailscale媒体地址和接口限定范围，原工具默认有线参数不能直接套用。具体记录见 [r6](H1-R6.md)。
 
 复跑办公使用 [H1 正常入口](../packaging/office-trial/H1.md)，在真实编辑器打开项目文档和 CSV 的副本。保留同一应用进程与文档，记录短断前后首张可读新画面、首次有效点击键入的返画、被控停止及释键结果。保存副本并重开核对，结束关闭允许控制并退出双方。所有临时资源按本轮实际创建情况回收。
 

@@ -34,6 +34,8 @@ if args.h1:
     host=controller
     workbench=h1_build/'target/release/farloom-workbench'
     viewer=h1_build/'viewer/farloom-noqt-viewer'
+    sdl=h1_build/'sdl2/libSDL2-2.0.so.0'
+    if not sdl.is_file():raise SystemExit('Build the patched SDL with build-h1.sh before packaging H1')
 else:
     g3=repo.parent/'farloom-session-baseline/evidence/physical-20261215-g/native1/verified.sha256'
     sp.run(['sha256sum','--quiet','-c',g3],cwd=src,check=True)
@@ -55,6 +57,8 @@ for role,base in [('host',host),('controller',controller)]:
     origin=base/'opt/farloom'
     for part in ['lib','libexec','release.json']:
         copy(origin/part,runtime/part)
+    if args.h1:
+        copy(sdl,runtime/'lib/libSDL2-2.0.so.0')
     (runtime/'bin').mkdir()
     if role=='controller' or args.h1:
         copy(src/'SDL2-LICENSE.txt',runtime/'SDL2-LICENSE.txt')

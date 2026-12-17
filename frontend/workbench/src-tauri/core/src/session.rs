@@ -35,14 +35,21 @@ const RECOVERY_LIMIT: Duration = Duration::from_secs(12);
 // common-c reports socket loss as -1 or the socket errno, and missing
 // video as -100/-101. Other positive values can be host termination reasons.
 fn media_interrupted(event: &Value) -> bool {
+    let transport_error = |code: &Value| matches!(
+        code.as_i64().and_then(|v| i32::try_from(v).ok()),
+        Some(-1 | libc::ENETDOWN | libc::ENETUNREACH | libc::ENETRESET
+            | libc::ECONNABORTED | libc::ECONNRESET | libc::ETIMEDOUT | libc::EHOSTUNREACH
+            | libc::EPIPE | libc::ENOTCONN | libc::ECONNREFUSED)
+    );
     match event["reason"].as_str() {
         Some("Video progress timed out") => true,
-        Some("Media connection terminated") => matches!(
-            event["termination_code"].as_i64().and_then(|v| i32::try_from(v).ok()),
-            Some(-1 | -100 | -101 | libc::ENETDOWN | libc::ENETUNREACH | libc::ENETRESET
-                | libc::ECONNABORTED | libc::ECONNRESET | libc::ETIMEDOUT | libc::EHOSTUNREACH
-                | libc::EPIPE | libc::ENOTCONN | libc::ECONNREFUSED)
-        ),
+        Some("Media connection terminated") => transport_error(&event["termination_code"])
+            || matches!(event["termination_code"].as_i64(), Some(-100 | -101)),
+        // Pinned common-C stages: resolution, RTSP, control init/start,
+        // input start. Decoder, renderer and audio failures stay explicit.
+        // begin_recovery also requires an existing authorized desktop.
+        Some("Media connection failed") => matches!(event["connection_stage"].as_i64(), Some(2 | 4 | 5 | 8 | 11))
+            && transport_error(&event["connection_error"]),
         _ => false,
     }
 }

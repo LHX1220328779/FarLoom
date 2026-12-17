@@ -1,10 +1,10 @@
 # H1 真实办公复跑
 
-只在两台已授权 Ubuntu 的实际登录 X11 桌面执行。测试前确认双方空闲、实体屏可用、管理连接持续在线和本轮网络使用授权。当前开发机有线接口缺少 192.168.253.249，到被控 192.168.253.250 走 Mihomo，尚不能据此启动有线试用。
+只在两台已授权 Ubuntu 的实际登录 X11 桌面执行。测试前核对双方空闲、实体屏、管理连接和当前网络授权。r6 已使用恢复的实体有线管理和正常 Tailscale 产品入口完成办公及短断诊断，具体事实见 docs/H1-R6.md。下一轮按当时实际状态检查，不能把历史地址、进程或旧窗口当作当前条件。
 
 ## 实际入口
 
-当前双端在 build/office-trial-20261216-h1-r4，已有原包及解包目录，H1-r3 保留供回退。被控使用 host 包，主控使用 controller 包。分别在包目录先执行 ./host --check 或 ./controller --check。配置文件由各自已有 FARLOOM_ACCOUNT_PROVIDER_CONFIG 或原配置目录提供，不能从日志或仓库提取身份代替授权。
+当前双端在 build/office-trial-20261217-h1-r6b，已有原包及解包目录，r6、r5、r4及 G5 保留。被控使用 host 包，主控使用 controller 包。分别在包目录先执行 ./host --check 或 ./controller --check。配置文件由各自已有 FARLOOM_ACCOUNT_PROVIDER_CONFIG 或原配置目录提供，不能从日志或仓库提取身份代替授权。
 
 普通使用从已配置的 Tailscale 路径启动 ./host 与 ./controller。只有本轮有线窗口确实就绪后，双方才加 --path wired。此模式不改变路由，启动器核对已存在的地址与被控短时防火墙租约。实际媒体地址、接口和流量另行记录。
 
@@ -24,7 +24,7 @@ timeout --signal=TERM --kill-after=5s 900s ./host --path wired
 
 ## 看门与回收
 
-既有只读预检为 farloom-session-baseline/evidence/physical-20261215-present/snapshot.sh，依赖两台机器既有 SSH 与桌面环境。双端确认后，看门入口为 farloom-office-lab/wired-firewall.py，需被控管理员开启 20 分钟临时 nft 窗口。--office-gap 草案仅用于本轮明确批准的 6 秒产品链路中断，尚无实机验证结果。
+既有只读预检为 farloom-session-baseline/evidence/physical-20261215-present/snapshot.sh，依赖既有 SSH 与桌面环境。看门工具为 farloom-office-lab/wired-firewall.py，临时规则操作需要管理员。r6 以该工具的单次 socket 和内核6秒超时实际断流，按本次 Tailscale 接口、地址对和产品端口限定范围，管理 SSH 与目录排除。工具默认有线参数不能证明其他媒体路径短断，复跑前按实际路径核对，并保留可靠自动到期和清理。
 
 结束先由被控关闭允许控制，再正常退出双方，关闭本轮 gedit 和播放器，保存副本及结果。核实新启动的 Workbench、Viewer、Sunshine、测试播放器已退出、按键和鼠标释放、媒体监听关闭。不要按名称杀死其他程序。父进程异常退出时已有原生组件使用父进程死亡信号退出，仍须实查实际应用与残留。
 

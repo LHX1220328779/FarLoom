@@ -138,7 +138,7 @@ def main():
             with setting.open('x') as f:f.write(selected+'\n')
         require(setting.read_text().strip()==selected,'本试用配置的接入网络已改变，请核对被控端设置后重试。')
         if not os.access('/dev/uinput',os.W_OK):print('本用户无法写入 /dev/uinput，请核对原有键鼠权限。',flush=True)
-    print('设备目录已应答。仍需设备码授权和媒体首帧，若无回程请断开，恢复后取新码重连。',flush=True)
+    print('设备目录已应答。请在界面完成设备码授权。短断后仅在原授权有效时恢复，主动停止后需重新授权。',flush=True)
     os.execve(binary,[str(binary)],env)
 
 if __name__=='__main__':

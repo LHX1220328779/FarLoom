@@ -7,7 +7,7 @@
 +#include "SDL_timer.h"
  
 -#define FCITX_DBUS_SERVICE "org.freedesktop.portal.Fcitx"
-+/* FarLoom modification for the embedded Linux Viewer. Fcitx 4 exposes
++/* FarLoom modification for the Linux Viewer. Fcitx 4 exposes
 +   its configured triggers through CreateICv3 and reports inactive and
 +   active separately. Use a single context, never replay a filtered key. */
 +#define FCITX4_SERVICE "org.fcitx.Fcitx"
@@ -43,7 +43,7 @@
 +    dbus_bool_t running = 0, enabled = 0;
 +    Sint32 pid = getpid(), id = -1;
 +    char path[64];
-+    if (!SDL_getenv("FARLOOM_VIEWER_X11_PARENT") || !appname ||
++    if (!appname ||
 +        !SDL_DBus_CallMethod(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS, DBUS_INTERFACE_DBUS, "NameHasOwner",
 +            DBUS_TYPE_STRING, &service, DBUS_TYPE_INVALID, DBUS_TYPE_BOOLEAN, &running, DBUS_TYPE_INVALID) || !running ||
 +        !SDL_DBus_CallMethod(service, "/inputmethod", FCITX4_INTERFACE, "CreateICv3",

@@ -29,7 +29,7 @@ void Session::stageStarting(int stage) {
     if (active_->stopping_) {LiInterruptConnection(); return;}
     active_->event("stage",{{"stage",LiGetStageName(stage)}});
 }
-void Session::stageFailed(int,int error) {active_->stageError_=error;}
+void Session::stageFailed(int stage,int error) {active_->failedStage_=stage; active_->stageError_=error;}
 void Session::discardLog(const char*,...) {} // Never expose RTSP authorization material.
 void Session::connectionStarted() {active_->connected_=true;}
 void Session::connectionTerminated(int error) {active_->terminationCode_=error; active_->terminated_=true;}
@@ -390,6 +390,7 @@ void Session::stop(std::string reason,bool failure) {
     updateTextInput();
     SDL_CaptureMouse(SDL_FALSE);
     event("stopping",{{"reason",reason_},{"termination_code",terminationCode_.load()},
+          {"connection_stage",failedStage_.load()},{"connection_error",stageError_.load()},
           {"held",input_.heldCount()},{"release_queued",released},
           {"delivery_confirmed",false},{"remote_app_quit_requested",false}});
     // Releases are enqueued first; common-C drains its input queue at stop.
@@ -567,7 +568,7 @@ int Session::run() {
     cleanup();
     const bool cancelled=!failed_ && (!rendered_ || reason_=="cancelled");
     event(failed_?"failed":cancelled?"cancelled":"disconnected",{{"reason",reason_},{"code",failed_?3:cancelled?4:0},
-          {"connection_error",stageError_.load()},{"termination_code",terminationCode_.load()},
+          {"connection_stage",failedStage_.load()},{"connection_error",stageError_.load()},{"termination_code",terminationCode_.load()},
           {"rendered_frames",renderedFrames_},{"held",input_.heldCount()},{"resources_released",true},{"remote_app_quit_requested",false}});
     writer_.finish();
     return writer_.failed()?5:failed_?3:cancelled?4:0;

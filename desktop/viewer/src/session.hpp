@@ -104,6 +104,6 @@ private:
     ContentMarker currentMarker_{};
     std::thread connection_;
     std::atomic<bool> stopping_{false}, startDone_{false}, connected_{false}, terminated_{false};
-    std::atomic<int> startResult_{-1}, terminationCode_{0}, stageError_{0};
+    std::atomic<int> startResult_{-1}, terminationCode_{0}, stageError_{0}, failedStage_{STAGE_NONE};
 };
 } // namespace viewer
