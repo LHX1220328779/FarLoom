@@ -703,8 +703,11 @@ impl Session {
                         for key in ["sample_sequence","sample_duration_ms","render_fps","decoded_fps",
                             "submitted_decode_units","rendered_frames","mailbox_dropped_frames",
                             "network_drop_pct","physical_scanout_fps","unique_content_fps",
-                            "last_decoded_age_ms","paint_calls","texture_redraws"] {
+                            "last_decoded_age_ms","paint_calls","texture_redraws","display_refresh_hz"] {
                             if event[key].is_number() || event[key].is_null() { sample[key] = event[key].clone(); }
+                        }
+                        for key in ["vsync_requested","vsync_request_accepted"] {
+                            if event[key].is_boolean() { sample[key] = event[key].clone(); }
                         }
                         self.diagnostic_media = sample;
                     }

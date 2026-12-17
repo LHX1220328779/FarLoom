@@ -37,5 +37,5 @@ export PKG_CONFIG_PATH="$build/pc:$PKG_CONFIG_PATH"
 cmake -S desktop/viewer -B "$build/viewer" -DCMAKE_BUILD_TYPE=Release -DCMAKE_SKIP_RPATH=ON -DVIEWER_BUILD_TESTS=OFF \
   -DMOONLIGHT_COMMON_DIR="$PWD/vendor/moonlight-common-c" -DJSON_INCLUDE_DIR="$PWD/vendor/nlohmann-json/single_include"
 cmake --build "$build/viewer" --target farloom-noqt-viewer --parallel 4
-/usr/bin/python3 -IB packaging/office-trial/build.py --h1 --version "${FARLOOM_TRIAL_VERSION:-dev418-office-h1-r7-candidate}" "$out"
+/usr/bin/python3 -IB packaging/office-trial/build.py --h1 --version "${FARLOOM_TRIAL_VERSION:-dev418-office-h1-r7a-candidate}" "$out"
 printf 'H1 %s\n' "$out"
