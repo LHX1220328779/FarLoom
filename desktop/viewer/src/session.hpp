@@ -32,6 +32,7 @@ private:
     void fenceInput();
     void updateTextInput();
     void updateCursor();
+    void updatePresentation();
     void collectClipboard();
     bool paint(uint64_t decodedSequence=0,int64_t pts=AV_NOPTS_VALUE);
     void statistics(int64_t nowMs,bool final=false);
@@ -67,6 +68,8 @@ private:
     SDL_Renderer* renderer_=nullptr;
     SDL_Texture* texture_=nullptr;
     bool repaintPending_=false;
+    int displayRefresh_=0;
+    bool vsyncRequested_=false,vsyncRequestAccepted_=false;
     int textureFormat_=AV_PIX_FMT_NONE;
     Uint32 frameReadyEvent_=Uint32(-1), frameReadyWindow_=0;
     std::atomic<bool> frameWakeQueued_{false};

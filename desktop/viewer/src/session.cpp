@@ -201,6 +201,18 @@ Viewport Session::viewport() const {
     int w=0,h=0; SDL_GetWindowSize(window_,&w,&h);
     return fitViewport(w,h,config_.stream.width,config_.stream.height);
 }
+void Session::updatePresentation() {
+    if (!window_ || !renderer_) return;
+    SDL_DisplayMode mode{};
+    const int display=SDL_GetWindowDisplayIndex(window_);
+    displayRefresh_=display>=0 && SDL_GetCurrentDisplayMode(display,&mode)==0 ? mode.refresh_rate : 0;
+    // Match a 60/60 (or 120/120) stream to the display's refresh boundary.
+    // Independent arrival timing can otherwise replace one frame twice inside
+    // a refresh and leave the next refresh unchanged. Keep immediate presents
+    // for unmatched rates, including the existing 120 FPS / 165 Hz path.
+    vsyncRequested_=displayRefresh_>0 && std::abs(displayRefresh_-config_.stream.fps)<=1;
+    vsyncRequestAccepted_=SDL_RenderSetVSync(renderer_,vsyncRequested_?1:0)==0;
+}
 void Session::sdlEvent(const SDL_Event& e) {
     if (frameReadyEvent_!=Uint32(-1) && e.type==frameReadyEvent_) {
         if (e.user.windowID==frameReadyWindow_) frameWakeQueued_=false;
@@ -251,6 +263,9 @@ void Session::sdlEvent(const SDL_Event& e) {
             }
             input_.setFocused(true);
             event("input_state",{{"focused",true},{"enabled",input_.enabled()}});
+        } else if(e.window.event==SDL_WINDOWEVENT_DISPLAY_CHANGED) {
+            updatePresentation();
+            repaintPending_=true;
         } else if(e.window.event==SDL_WINDOWEVENT_EXPOSED || e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event==SDL_WINDOWEVENT_RESTORED) {
             // Resize and expose can arrive together. Finish dispatching input
             // before presenting once, preferring a fresh decoded frame.
@@ -337,6 +352,8 @@ void Session::statistics(int64_t now,bool final) {
         {"decoded_fps",seconds>0?Json(double(decoded-lastDecoded_)/seconds):Json(nullptr)},
         {"submitted_decode_units",submitted-lastSubmitted_},{"rendered_frames",renderedFrames_-lastRendered_},
         {"mailbox_dropped_frames",superseded-lastSuperseded_},{"network_drop_pct",nullptr},{"negotiated",negotiated()},
+        {"display_refresh_hz",displayRefresh_>0?Json(displayRefresh_):Json(nullptr)},
+        {"vsync_requested",vsyncRequested_},{"vsync_request_accepted",vsyncRequestAccepted_},
         {"sample_final",final},{"sample_start_us",std::to_string(lastStatsUs_)},{"sample_end_us",std::to_string(endUs)},
         {"clock","CLOCK_MONOTONIC_us"},{"presentation_evidence","SDL_RenderPresent_returned"},
         {"physical_scanout_fps",nullptr},{"unique_content_fps",nullptr},{"capture_frame_id",nullptr},
@@ -466,6 +483,7 @@ int Session::run() {
         X11Surface surface(window_);
         SDL_RendererInfo info{};
         if (SDL_GetRendererInfo(renderer_,&info)==0 && info.name) rendererName_=info.name;
+        updatePresentation();
         SDL_StopTextInput();
         input_.setTextMode(true); // Desktop text uses the user's system IME by default.
         event("text_input_state",{{"enabled",true}});
