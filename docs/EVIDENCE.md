@@ -11,7 +11,7 @@
 | H1-r5/r6/r6b | build/office-trial-20261217-h1-r6b 与 build/office-real-20261216-h1-r5 | 真实中文、同文档6秒短断后可读画面与输入、保存重开、停止释键；外层有线。恢复时刻与无效第一轮见 H1-R6.md，11档未验 |
 | r6 实拍定位 | 上述实机目录的 video-120-r6-* | 同UVG120比较FFplay/mpv与直接/区域复制读屏，提交和内容分开，不是300秒实体验收 |
 | r6b 小窗诊断 | 上述实机目录的 small-r6b-100s 与 cleanup-small-r6b.json | 获准三分钟，总占用117.53秒，1280×720客户区、1080p60流、100秒首次内容P05为38，未达目标；真实输入已保存，产品与输入已清理 |
-| r7/r7a 呈现候选 | build/office-trial-20261217-h1-r7a-candidate 与 docs/H1-R7.md，r7原包保留 | 接近目标帧率的显示刷新率才请求同步，Viewer构建、两项既有输入回归和双端自检通过；r7a补齐正常工作台诊断状态，同负载收益未验 |
+| r7/r7a 呈现候选 | build/office-trial-20261217-h1-r7a-candidate 与 docs/H1-R7.md，r7原包保留 | 构建、输入回归和双端自检通过。r7a另获三分钟小窗，确认SDL接受60Hz同步；观察器提前退出，48个完整秒内容P05为42，未达标，稳定收益和输入代价未证实 |
 | 整理前快照 | farloom-office-preview/build/office-h1/before 与 handoff.* | 原模型改动归属和回退现场，原产品 .git 也保留 |
 | G5 办公 | farloom-session-baseline/evidence/physical-20261215-g | 有线实际编辑、滚轮、中文、保存重开和主动停止，具体操作及产物见各记录 |
 | 300 秒实拍 | farloom-session-baseline/evidence/physical-20261215-d | 相关 1080p30 可见新帧 P05 为 27，提交计数约 30、不同刷新计数约 29，三者分开解释 |
