@@ -4,23 +4,15 @@ cd "$(dirname "$0")/../.." || exit 1
 set -euo pipefail
 umask 077
 build=${FARLOOM_BUILD_DIR:-"$PWD/build/office-h1"}
-deps=${FARLOOM_DEPS_DIR:-"$PWD/farloom-dev411-pairing/deps"}
-if [[ ! -d "$deps" && -d ../farloom-dev411-pairing/deps ]]; then
-  deps="$PWD/../farloom-dev411-pairing/deps"
-fi
-runtime=${FARLOOM_RUNTIME_BUILD_DIR:-"$PWD/farloom-office-preview/build"}
-if [[ ! -d "$runtime" ]]; then runtime="$PWD/build"; fi
+deps=${FARLOOM_DEPS_DIR:-"$PWD/deps"}
+runtime=${FARLOOM_RUNTIME_BUILD_DIR:-"$PWD/build"}
 export FARLOOM_BUILD_DIR="$build" FARLOOM_RUNTIME_BUILD_DIR="$runtime"
 export CARGO_TARGET_DIR="$build/target" CARGO_HOME="$build/cargo" TMPDIR="$build/tmp"
 export PATH="$deps/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
 mkdir -p "$build/sdl2-source"
 sdl_archive="$build/SDL2-2.32.10.tar.gz"
 if [[ ! -f "$sdl_archive" ]]; then
-  if [[ -f "$runtime/physical-20261215-c/SDL2-2.32.10.tar.gz" ]]; then
-    cp "$runtime/physical-20261215-c/SDL2-2.32.10.tar.gz" "$sdl_archive"
-  else
-    curl --fail --location --output "$sdl_archive" https://www.libsdl.org/release/SDL2-2.32.10.tar.gz
-  fi
+  curl --fail --location --output "$sdl_archive" https://www.libsdl.org/release/SDL2-2.32.10.tar.gz
 fi
 tar -xzf "$sdl_archive" --strip-components=1 -C "$build/sdl2-source"
 patch -d "$build/sdl2-source" -p1 < desktop/viewer/sdl2-2.32.10-fcitx4.patch

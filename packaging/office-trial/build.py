@@ -3,10 +3,9 @@ from pathlib import Path
 import argparse,json,hashlib,os,shutil,subprocess as sp,tempfile
 here=Path(__file__).resolve().parent
 repo=here.parents[1];build=repo/'build'
-runtime_build=Path(os.environ.get('FARLOOM_RUNTIME_BUILD_DIR',str(repo/'farloom-office-preview/build')))
-if not runtime_build.is_dir():runtime_build=build
+runtime_build=Path(os.environ.get('FARLOOM_RUNTIME_BUILD_DIR',str(build)))
 h1_build=Path(os.environ.get('FARLOOM_BUILD_DIR',str(build/'office-h1')))
-workspace=repo if (repo/'farloom-office-lab').exists() else repo.parent
+workspace=repo
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('output',type=Path)
 parser.add_argument('--h1',action='store_true',help='Package the native Workbench and Viewer built by build-h1.sh')
@@ -37,7 +36,7 @@ if args.h1:
     sdl=h1_build/'sdl2/libSDL2-2.0.so.0'
     if not sdl.is_file():raise SystemExit('Build the patched SDL with build-h1.sh before packaging H1')
 else:
-    g3=repo.parent/'farloom-session-baseline/evidence/physical-20261215-g/native1/verified.sha256'
+    g3=workspace/'farloom-session-baseline/evidence/physical-20261215-g/native1/verified.sha256'
     sp.run(['sha256sum','--quiet','-c',g3],cwd=src,check=True)
     sp.run(['sha256sum','--quiet','-c',repo/'frontend/workbench/src-tauri/src/gtwall/ui.sha256'],cwd=src/'gtwall/ui',check=True)
     workbench=host/'opt/farloom/bin/farloom-workbench'

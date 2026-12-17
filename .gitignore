@@ -21,15 +21,12 @@ __pycache__/
 *.so.*
 *.o
 # Preserved local source, history, dependency caches and raw machine evidence.
-/farloom-office-preview/
-/farloom-dev411-pairing/
 /farloom-session-baseline/
 /farloom-office-lab/
-/farloom-codec-lab/
 /farloom-transport-lab/
-/farloom-latest-audit/
 /gtwall-native-lab/
 /gtwall-vendor-review/
+/deps/
 account-provider.json
 account-identity.json
 device-provider.json
